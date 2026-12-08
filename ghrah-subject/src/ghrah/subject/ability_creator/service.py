@@ -32,6 +32,8 @@ from ghrah.ability.package.generate import (
 )
 from ghrah.ability.package.installer import AbilityInstaller, InstallerError
 from ghrah.ability.package.provider import validate_source_tree
+from ghrah.protocol.agent_control import AgentTemplateCreateRequest
+from pydantic import ValidationError
 
 from ghrah.subject.ability_creator.generate import (
     ArtifactError,
@@ -76,6 +78,42 @@ def _mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 def _artifact_error(error: ArtifactError) -> CreatorError:
     return CreatorError("invalid_spec", error.message, path=error.path)
+
+
+def _store_acceptance(request: Mapping[str, Any]) -> dict[str, Any]:
+    """渲染出的模板，模板库收不收、能不能据此建出 Agent。
+
+    先用模板库登记时的同一个协议模型校验——渲染和保存必须认同一套规则，否则会出现
+    「author_template 说通过、用户也确认了，save_template 才拒绝」（真机上发生过：
+    成员引用的 ability_type 填成 skill、member 写成简写）。用户确认过的模板按流程要
+    原样保存，所以这类错误必须在渲染这一站就拦住。
+
+    再补一条模板库不拦、但建 Agent 时会出事的：外部包的成员必须带版本号。模板库的
+    模型对外部成员的 version 为空是放行的，可 Agent 启动时按「包 + 版本」去找定义，
+    没有版本号就不知道该用哪个；同一个包装了多个版本时尤其如此。
+    """
+    try:
+        AgentTemplateCreateRequest.model_validate(request)
+    except ValidationError as error:
+        first = error.errors(include_url=False)[0]
+        where = ".".join(str(part) for part in first["loc"])
+        return {
+            "name": "store_accepts",
+            "ok": False,
+            "detail": f"{where}: {first['msg']}（这样的成员引用模板库不会收，请改成合法的写法）",
+        }
+    for index, item in enumerate(request.get("available_members") or []):
+        if item.get("ability_type") == "external" and not str(item.get("version") or "").strip():
+            return {
+                "name": "store_accepts",
+                "ok": False,
+                "detail": (
+                    f"available_members.{index}.version: 外部包的成员必须带版本号"
+                    f"（当前为空）。请填上 {item.get('namespace')}.{item.get('name')} 的版本号，"
+                    '例如 "0.1.0"；不确定就问用户，不要猜'
+                ),
+            }
+    return {"name": "store_accepts", "ok": True, "detail": "模板库可以接受这份模板"}
 
 
 def _render_header(header: Mapping[str, str]) -> str:
@@ -323,6 +361,7 @@ class CreatorService:
                 "detail": f"max_iterations={request['context_policy']['max_iterations']}",
             }
         )
+        checks.append(_store_acceptance(request))
         return {
             "template": request,
             "passed": all(item["ok"] for item in checks),

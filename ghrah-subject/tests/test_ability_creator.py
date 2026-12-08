@@ -882,3 +882,99 @@ def test_workflow_skill_no_longer_makes_the_user_supply_endpoint_or_version() ->
     # 参数表里不该再把 expected_revision 列为要填的项
     table_rows = [line for line in text.splitlines() if line.startswith("| `expected_revision`")]
     assert table_rows == [], table_rows
+
+
+# ───────────────────────── 渲染与保存认同一套规则 ─────────────────────────
+#
+# 背景（2026-12-08 真机）：author_template 返回 passed=true，用户确认了，
+# save_template 才拒绝——成员引用的 ability_type 填成 skill、member 写成简写。
+# 用户确认过的模板按流程要原样保存，所以这类错误必须在渲染这一站拦住。
+
+
+def _ppt_member(**override: Any) -> dict[str, Any]:
+    member: dict[str, Any] = {
+        "namespace": "wylam",
+        "name": "ppt_studio",
+        "member": "wylam.ppt_studio.ppt-design",
+        "type": "skill",
+        "version": "0.1.0",
+        "ability_type": "external",
+    }
+    member.update(override)
+    return member
+
+
+async def test_render_rejects_a_member_reference_the_store_would_refuse(
+    tmp_path: Path,
+) -> None:
+    """用真机上构造 Agent 实际发出的那条坏成员：渲染必须不通过，并指明是哪个字段。
+
+    修复前：渲染只查控制成员和迭代次数，这一条能一路 passed=true，到保存才失败。
+    """
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    payload = _template_payload({"endpoint_name": "glm-5.4"})
+    payload["template"]["available_members"].append(
+        _ppt_member(member="ppt-design", ability_type="skill", version=None)
+    )
+    result = await service.validate_template(payload)
+    assert result["passed"] is False
+    failed = next(item for item in result["checks"] if item["name"] == "store_accepts")
+    assert failed["ok"] is False
+    # 错误要能指路：第几个成员、哪个字段
+    assert "available_members.2" in failed["detail"]
+    assert "ability_type" in failed["detail"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"member": "ppt-design"},
+        {"ability_type": "skill"},
+        {"ability_type": "operation"},
+        {"version": None},
+        {"version": ""},
+        {"member": "wylam.other.ppt-design"},
+    ],
+)
+async def test_each_common_member_reference_mistake_is_caught_at_render_time(
+    tmp_path: Path, override: dict[str, Any]
+) -> None:
+    """技能里列的「最常写错的三个地方」逐个都能在渲染时拦住。
+
+    其中 version 为空这一条模板库自己是放行的，是这里额外补的规则：外部成员不带
+    版本号，Agent 启动时不知道该用包的哪个版本。
+    """
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    payload = _template_payload({"endpoint_name": "glm-5.4"})
+    payload["template"]["available_members"].append(_ppt_member(**override))
+    result = await service.validate_template(payload)
+    assert result["passed"] is False, override
+    assert any(item["name"] == "store_accepts" and not item["ok"] for item in result["checks"])
+
+
+async def test_a_correctly_written_member_passes_both_render_and_the_store(
+    tmp_path: Path,
+) -> None:
+    """写对了的成员：渲染通过，并且同一个模型也确实收——两边认的是同一套规则。"""
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    payload = _template_payload({"endpoint_name": "glm-5.4"})
+    payload["template"]["available_members"].append(_ppt_member())
+    result = await service.validate_template(payload)
+    assert result["passed"] is True, result["checks"]
+    assert all(item["ok"] for item in result["checks"])
+    AgentTemplateCreateRequest.model_validate(result["template"])  # 模板库会收
+
+
+def test_workflow_skill_explains_how_to_write_a_member_reference() -> None:
+    """技能里要写清成员引用的六个字段，以及「store_accepts 不过是自己的写法问题」。"""
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for field in ("namespace", "name", "member", "type", "version", "ability_type"):
+        assert (
+            f"`{field}`"
+            in text.split("一个外部 Skill 成员的完整例子")[0].split("成员引用有六个字段")[-1]
+        )
+    assert "不能填 `skill`" in text  # ability_type 的典型错法被点名
+    assert "store_accepts" in text
+    assert "不是用户的需求问题" in text

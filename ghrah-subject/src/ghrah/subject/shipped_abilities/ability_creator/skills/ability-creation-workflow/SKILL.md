@@ -235,13 +235,34 @@ available_members: [ ...成员引用数组... ]
 {"namespace": "ghrah", "name": "core", "member": "ghrah.core.end_task", "type": "operation", "version": null, "ability_type": "kernel"}
 ```
 
-再加上用户要的成员。安装结果里的 `member_records` 可以直接用，不用手拼。
+再加上用户要的成员。成员引用有六个字段，**每个都要填对**，模板库会逐条校验：
+
+| 字段 | 填什么 | 例 |
+| --- | --- | --- |
+| `namespace` | 包的命名空间 | `wylam` |
+| `name` | 包名 | `ppt_studio` |
+| `member` | **三段全名**：`命名空间.包名.成员键`。不能只写最后一段 | `wylam.ppt_studio.ppt-design` |
+| `type` | `skill`、`operation` 或 `mcp` | `skill` |
+| `version` | 外部包填它的版本号字符串；内置包（`ghrah.*`）填 `null` | `"0.1.0"` |
+| `ability_type` | 外部包填 `external`，内置包填 `kernel`。**不是成员类型**，不能填 `skill` | `external` |
+
+一个外部 Skill 成员的完整例子：
+
+```json
+{"namespace": "wylam", "name": "ppt_studio", "member": "wylam.ppt_studio.ppt-design", "type": "skill", "version": "0.1.0", "ability_type": "external"}
+```
+
+最常写错的三个地方：`member` 只写了最后一段；`ability_type` 填成了 `skill` 或 `operation`；`version` 忘了填。
+
+这个成员如果是你在本次对话里用 `install_package` 装的，直接用安装结果里的 `member_records`，那是现成的正确写法。如果不是你装的（比如用户说「已经装好了」），就按上面的表手拼；不确定版本号时如实问用户，不要猜一个填进去。
 
 **`max_iterations` 必须是正整数**，建议 30。不要用 -1。
 
 把 `author_template` 返回的 `template` 完整展示给用户，连同 `checks`。然后说：**「请审阅模板。回复"确认 Spec"我就继续；要改请直接说改哪里。」**
 
 如果 `checks` 里有 `control_members` 不通过，说明漏了控制成员，补上重新调用 `author_template`。
+
+如果 `checks` 里有 `store_accepts` 不通过：是成员引用的写法有问题，模板库不会收这份模板。`detail` 里写了是第几个成员的哪个字段错、错在哪。这是你自己的写法问题，**不是用户的需求问题**——按上面的字段表改对后重新调用 `author_template`，不要把这段报错原样丢给用户，也不要跳过它去保存。只有当你不确定某个成员的版本号时，才就这一点问用户。
 
 如果工具返回 `unknown_endpoint`：用户给的端点名在实例里不存在（区分大小写）。把错误里列出的可用端点原样告诉用户，请他从中选一个，然后改成 `{"endpoint_name": "<选中的>"}` 重新调用。**不要试着改大小写去凑**，也不要跳过这一步直接保存。
 
