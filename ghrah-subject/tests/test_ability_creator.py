@@ -606,29 +606,49 @@ def test_workflow_skill_builds_before_it_validates() -> None:
 # 版本号则因为项目活动频繁，用户查到的值转眼就过期。这两样本不该让用户管。
 
 
-class _Catalog:
-    """假的 Core 目录：只实现 agents.config。"""
+class _CorePort:
+    """假的按项目 Core 端口，形状照真实的来：dispatch(命令, 载荷) 回 {success, data}。
+
+    只认 ``get_agent_config``，回执的 data 是 ``AgentConfigView`` 的字典形态。
+    刻意不提供别的属性：这样若实现去调一个真实端口上不存在的入口，测试会像真机
+    一样失败，而不是被一个「什么都有」的假对象放过去。
+    """
 
     def __init__(self, endpoints: dict[str, str]) -> None:
         self._endpoints = endpoints
+        self.commands: list[tuple[str, dict[str, Any]]] = []
 
-    @property
-    def agents(self) -> _Catalog:
-        return self
+    async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.commands.append((command, payload))
+        if command != "get_agent_config":
+            return {"success": False, "data": None, "error": f"unknown command: {command}"}
+        name = self._endpoints.get(str(payload.get("agent_id") or ""))
+        if name is None:
+            return {"success": False, "data": None, "error": "not found"}
+        return {
+            "success": True,
+            "data": {"agent_id": payload["agent_id"], "model": {"endpoint_name": name}},
+            "error": None,
+        }
 
-    async def config(self, *, agent_id: str) -> SimpleNamespace:
-        name = self._endpoints.get(agent_id)
-        return SimpleNamespace(model=SimpleNamespace(endpoint_name=name))
+
+class _CorePorts:
+    def __init__(self, endpoints: dict[str, str]) -> None:
+        self._port = _CorePort(endpoints)
+
+    def for_project(self, project_id: str) -> _CorePort:
+        assert project_id, "project_id required"
+        return self._port
 
 
-class _ContextWithCatalog(_Context):
-    def __init__(self, store: TemplateStore, catalog: Any) -> None:
+class _ContextWithCore(_Context):
+    def __init__(self, store: TemplateStore, core_ports: Any) -> None:
         super().__init__(store)
-        self._catalog = catalog
+        self._core_ports = core_ports
 
     def get(self, name: str) -> Any:
-        if name == "core.catalog":
-            return self._catalog
+        if name == "core.port":
+            return self._core_ports
         return super().get(name)
 
 
@@ -662,10 +682,10 @@ def _template_payload(model: dict[str, Any], **extra: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-async def unit_with_catalog(
+async def unit_with_core(
     tmp_path: Path,
 ) -> AsyncIterator[tuple[AbilityCreatorUnit, CommandContext, TemplateStore]]:
-    """挂了假 Core 目录的单元，端点目录是一个只含 glm-5.4 的临时库。
+    """挂了假 Core 端口的单元，端点目录是一个只含 glm-5.4 的临时库。
 
     端点目录用真实的临时库而不是替换内部函数：这样夹具不依赖任何「新代码才有的
     名字」，同一份测试在修复前后都能初始化，反向验证时看到的才是断言失败。
@@ -685,24 +705,24 @@ async def unit_with_catalog(
     await store.start()
     try:
         creator = AbilityCreatorUnit(config)
-        await creator.init(_ContextWithCatalog(store, _Catalog({"builder-1": "glm-5.4"})))
+        await creator.init(_ContextWithCore(store, _CorePorts({"builder-1": "glm-5.4"})))
         yield creator, CommandContext(CommandSource.CORE, "req-1", None, None), store
     finally:
         await store.stop()
 
 
 async def test_template_inherits_the_calling_agents_endpoint_when_none_is_given(
-    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+    unit_with_core: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
 ) -> None:
     """没给端点名：沿用调用方 Agent 自己在用的，不让用户报。
 
     修复前：``model`` 里没有 endpoint_name 会直接渲染出一个没有模型的模板，
     保存能过，但建出的 Agent 起不来。
     """
-    creator, ctx, _ = unit_with_catalog
+    creator, ctx, _ = unit_with_core
     receipt = await creator.handle_command(
         "ability_creator_template_render",
-        _template_payload({}, caller_agent_id="builder-1"),
+        _template_payload({}, caller_agent_id="builder-1", caller_project_id="proj-1"),
         ctx,
     )
     assert receipt["success"], receipt
@@ -712,17 +732,19 @@ async def test_template_inherits_the_calling_agents_endpoint_when_none_is_given(
 
 
 async def test_unknown_endpoint_is_rejected_before_rendering_with_the_available_ones_listed(
-    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+    unit_with_core: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
 ) -> None:
     """给了端点名但实例里没有（含大小写不对）：渲染前拦住，并列出可用的。
 
     修复前：不校验，GLM-5.4 能一路保存并建出 Agent，直到给它发消息才报
     「model_endpoints 资源未找到」。
     """
-    creator, ctx, _ = unit_with_catalog
+    creator, ctx, _ = unit_with_core
     receipt = await creator.handle_command(
         "ability_creator_template_render",
-        _template_payload({"endpoint_name": "GLM-5.4"}, caller_agent_id="builder-1"),
+        _template_payload(
+            {"endpoint_name": "GLM-5.4"}, caller_agent_id="builder-1", caller_project_id="proj-1"
+        ),
         ctx,
     )
     assert receipt["success"] is False
@@ -734,13 +756,15 @@ async def test_unknown_endpoint_is_rejected_before_rendering_with_the_available_
 
 
 async def test_a_valid_endpoint_name_is_kept_as_given(
-    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+    unit_with_core: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
 ) -> None:
     """用户明确指定且名字正确：原样采用，不算继承。"""
-    creator, ctx, _ = unit_with_catalog
+    creator, ctx, _ = unit_with_core
     receipt = await creator.handle_command(
         "ability_creator_template_render",
-        _template_payload({"endpoint_name": "glm-5.4"}, caller_agent_id="builder-1"),
+        _template_payload(
+            {"endpoint_name": "glm-5.4"}, caller_agent_id="builder-1", caller_project_id="proj-1"
+        ),
         ctx,
     )
     assert receipt["success"], receipt
@@ -749,13 +773,13 @@ async def test_a_valid_endpoint_name_is_kept_as_given(
 
 
 async def test_missing_endpoint_and_unknown_caller_is_reported_not_guessed(
-    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+    unit_with_core: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
 ) -> None:
     """既没给端点名、也读不到调用方的端点：明确报错并列出可用的，不编一个。"""
-    creator, ctx, _ = unit_with_catalog
+    creator, ctx, _ = unit_with_core
     receipt = await creator.handle_command(
         "ability_creator_template_render",
-        _template_payload({}, caller_agent_id="nobody"),
+        _template_payload({}, caller_agent_id="nobody", caller_project_id="proj-1"),
         ctx,
     )
     assert receipt["success"] is False

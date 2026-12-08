@@ -10,6 +10,7 @@ from typing import Any
 
 from _shared import (  # type: ignore[import-not-found]
     caller_agent_id,
+    caller_project_id,
     port_or_failure,
     receipt_to_result,
     success,
@@ -64,7 +65,11 @@ async def execute(call: Any, services: Any) -> ActionResult:
         return port
     receipt = await port.dispatch(
         "ability_creator_template_render",
-        {"template": dict(call.arguments), "caller_agent_id": caller_agent_id(call)},
+        {
+            "template": dict(call.arguments),
+            "caller_agent_id": caller_agent_id(call),
+            "caller_project_id": caller_project_id(call),
+        },
     )
     if not isinstance(receipt, dict) or not receipt.get("success"):
         return receipt_to_result(receipt if isinstance(receipt, dict) else {})

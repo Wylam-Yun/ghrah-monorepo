@@ -20,7 +20,11 @@ from ghrah.protocol.agent_control import AgentTemplateCreateRequest
 from pydantic import ValidationError
 
 from ghrah.subject.ability_creator.service import CreatorError, CreatorService
-from ghrah.subject.runtime.service_keys import CORE_CATALOG_SERVICE, TEMPLATE_STORE
+from ghrah.subject.runtime.service_keys import (
+    CORE_CATALOG_SERVICE,
+    CORE_PORT_SERVICE,
+    TEMPLATE_STORE,
+)
 from ghrah.subject.template_store.service import AgentTemplateService
 from ghrah.subject.unit.base import CommandContext, RouteSpec, SubjectUnit, UnitMeta
 
@@ -84,13 +88,14 @@ class AbilityCreatorUnit(SubjectUnit):
         self._templates: AgentTemplateService | None = None
         self._service: CreatorService | None = None
         self._catalog: Any | None = None
+        self._core_ports: Any | None = None
         install_root = getattr(getattr(config, "ability", None), "install_root", None)
         data_dir = Path(getattr(getattr(config, "persistence", None), "db_path", "")).parent
         self._draft_root = data_dir / "ability-creator" if data_dir.name else Path()
         self._install_root = Path(install_root) if install_root else None
         self._meta = UnitMeta(
             name="ability_creator",
-            requires=frozenset({TEMPLATE_STORE, CORE_CATALOG_SERVICE}),
+            requires=frozenset({TEMPLATE_STORE, CORE_CATALOG_SERVICE, CORE_PORT_SERVICE}),
             routes=RouteSpec(commands=ABILITY_CREATOR_COMMANDS),
         )
 
@@ -111,6 +116,7 @@ class AbilityCreatorUnit(SubjectUnit):
             raise RuntimeError("AbilityCreatorUnit requires the agent template store")
         self._templates = AgentTemplateService(store)
         self._catalog = ctx.get(CORE_CATALOG_SERVICE.name)
+        self._core_ports = ctx.get(CORE_PORT_SERVICE.name)
         self._service = CreatorService(draft_root=self._draft_root, install_root=self._install_root)
         logger.info(
             "ability creator commands mounted (draft_root=%s, install_root=%s)",
@@ -122,21 +128,30 @@ class AbilityCreatorUnit(SubjectUnit):
         self._service = None
         self._templates = None
         self._catalog = None
+        self._core_ports = None
         self._ctx = None
 
-    async def _endpoint_of(self, agent_id: str) -> str | None:
+    async def _endpoint_of(self, project_id: str, agent_id: str) -> str | None:
         """读某个 Agent 生效的模型端点名；读不到返回 ``None``。
 
-        配置权威在 Core 的实例快照，Subject 不持有模型配置，只能经目录服务回读。
+        配置权威在 Core 的实例快照，Subject 不持有模型配置，只能回读。走的是按项目的
+        Core 端口上的 ``get_agent_config`` 命令——``core.catalog`` 那个服务只有能力包
+        相关的读面，没有 Agent 配置。
         """
-        if not agent_id or self._catalog is None:
+        if not agent_id or not project_id or self._core_ports is None:
             return None
         try:
-            view = await self._catalog.agents.config(agent_id=agent_id)
+            port = self._core_ports.for_project(project_id)
+            receipt = await port.dispatch("get_agent_config", {"agent_id": agent_id})
         except Exception:  # noqa: BLE001 - 回读失败按「不知道」处理，由调用方决定怎么兜底
             logger.warning("ability creator: 读取 Agent %s 的模型端点失败", agent_id, exc_info=True)
             return None
-        return getattr(getattr(view, "model", None), "endpoint_name", None) or None
+        if not isinstance(receipt, dict) or not receipt.get("success"):
+            return None
+        data = receipt.get("data") or {}
+        model = data.get("model") if isinstance(data, dict) else None
+        name = model.get("endpoint_name") if isinstance(model, dict) else None
+        return name or None
 
     async def handle_command(
         self,
@@ -188,7 +203,8 @@ class AbilityCreatorUnit(SubjectUnit):
         known = _endpoint_names(self._config)
         if given is None or (isinstance(given, str) and not given.strip()):
             caller = str(payload.get("caller_agent_id") or "")
-            inherited = await self._endpoint_of(caller)
+            project = str(payload.get("caller_project_id") or "")
+            inherited = await self._endpoint_of(project, caller)
             if inherited is None:
                 return _fail(
                     "模板没有指定模型端点，也没能读到当前 Agent 使用的端点。"

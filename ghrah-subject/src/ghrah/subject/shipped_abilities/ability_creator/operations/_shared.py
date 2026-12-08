@@ -38,6 +38,11 @@ def caller_agent_id(call: Any) -> str:
     return getattr(getattr(call, "identity", None), "agent", "") or ""
 
 
+def caller_project_id(call: Any) -> str:
+    """调用方所在项目的标识，同样取自受信身份；读不到时返回空串。"""
+    return getattr(getattr(call, "identity", None), "project_id", "") or ""
+
+
 def port_or_failure(services: Any) -> Any | ActionResult:
     """取 HOST_COMMAND_PORT；未接线时返回 FAILURE（不抛异常）。"""
     port = services.get(HOST_COMMAND_PORT) if services is not None else None
