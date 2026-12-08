@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -70,6 +71,50 @@ _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS: dict[str, frozenset[str]] = {
     f"{PROJECT_AGENT_MANAGE_INSTANCE_ID}/get_project_agent": frozenset(
         {CommandType.PROJECT_GET.value}
     ),
+}
+
+# ability_creator：预装包版本号（与 shipped_abilities/ability_creator/ability.yaml 一致）。
+ABILITY_CREATOR_PACKAGE = "ghrah.ability_creator"
+ABILITY_CREATOR_VERSION = "0.1.0"
+
+
+def _versioned_instance_id(package: str, version: str) -> str:
+    """按 Core 的规则算出带版本的实例键（``<包名换横线>-v-<摘要>``）。
+
+    外部包按版本登记时，Core 用 ``sha256("<package>@<version>")`` 生成实例键；
+    这里用标准库复算同一规则，避免为了取一个字符串而依赖 Core 内部模块。
+    """
+    digest = hashlib.sha256(f"{package}@{version}".encode()).hexdigest()
+    return f"{package.replace('.', '-')[:61]}-v-{digest}"
+
+
+def _ability_creator_host_command_grants() -> dict[str, frozenset[str]]:
+    """ability_creator 各成员可派发的宿主命令；带版本与不带版本两种实例键都登记。"""
+    member_commands: dict[str, frozenset[str]] = {
+        "create_draft": frozenset({"ability_creator_draft_create"}),
+        "author_skill": frozenset({"ability_creator_skill_write"}),
+        "author_operation": frozenset({"ability_creator_operation_write"}),
+        "author_template": frozenset({"ability_creator_template_render"}),
+        "validate_artifact": frozenset({"ability_creator_validate"}),
+        "build_package": frozenset({"ability_creator_package_build"}),
+        "install_package": frozenset({"ability_creator_package_install"}),
+        "save_template": frozenset({"agent_template_create"}),
+        "instantiate_agent": frozenset({CommandType.PROJECT_ADD_AGENT.value}),
+    }
+    instance_ids = (
+        ABILITY_CREATOR_PACKAGE.replace(".", "-"),
+        _versioned_instance_id(ABILITY_CREATOR_PACKAGE, ABILITY_CREATOR_VERSION),
+    )
+    return {
+        f"{instance_id}/{member}": commands
+        for instance_id in instance_ids
+        for member, commands in member_commands.items()
+    }
+
+
+_HOST_COMMAND_GRANTS: dict[str, frozenset[str]] = {
+    **_PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS,
+    **_ability_creator_host_command_grants(),
 }
 
 logger = logging.getLogger(__name__)
@@ -658,7 +703,7 @@ def default_core_unit_factory(
             ability_filesystem_roots=config.ability.filesystem_roots,
             mcp=config.mcp,
             llm_factory=llm_factory,
-            host_command_grants=_PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS,
+            host_command_grants=_HOST_COMMAND_GRANTS,
             # 启动授权策略：把 manifest 声明的能力包转成授权事实。
             ability_grant_policy=config.ability_grant_policy,
             # Room 投影器：房间状态归 Subject，Core 只回调。

@@ -1,0 +1,492 @@
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""ability_creator 能力包验收：包本身、生成器、宿主侧服务与命令面。
+
+只覆盖 ``ghrah.ability_creator`` 及其宿主侧实现，不依赖模型或运行中的实例。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import yaml
+from ghrah.ability.access.startup import _instance_id
+from ghrah.ability.package.generate import check
+from ghrah.ability.package.provider import validate_source_tree
+from ghrah.protocol.agent_control import AgentTemplateCreateRequest
+
+from ghrah.subject.ability_creator.generate import (
+    RECIPES,
+    ArtifactError,
+    render_operation_module,
+    render_skill_markdown,
+    render_template_request,
+)
+from ghrah.subject.ability_creator.service import CreatorService
+from ghrah.subject.core_cluster.registry import (
+    _HOST_COMMAND_GRANTS,
+    _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS,
+    ABILITY_CREATOR_PACKAGE,
+    ABILITY_CREATOR_VERSION,
+)
+from ghrah.subject.template_store.store import TemplateStore
+from ghrah.subject.unit.base import CommandContext, CommandSource
+from ghrah.subject.units.ability_creator import ABILITY_CREATOR_COMMANDS, AbilityCreatorUnit
+
+REPO = Path(__file__).resolve().parents[2]
+PACKAGE = (
+    REPO / "ghrah-subject" / "src" / "ghrah" / "subject" / "shipped_abilities" / "ability_creator"
+)
+
+SKILL_SPEC: dict[str, Any] = {
+    "key": "login-triage",
+    "description": "登录故障分诊说明：收集现象后给排查步骤，只给建议不做账号操作。",
+    "title": "登录故障分诊",
+    "tags": ["it", "triage"],
+    "body": "# 登录故障分诊\n\n先问清现象、设备、时间、是否多人。只给建议。\n",
+}
+OPERATION_SPEC: dict[str, Any] = {
+    "key": "normalize_title",
+    "recipe": "normalize_text",
+    "title": "规范化工单标题",
+    "summary": "去掉标题首尾空白并合并内部空白。",
+    "tags": ["ticket"],
+}
+PACKAGE_SPEC: dict[str, Any] = {
+    "namespace": "demo",
+    "name": "triage",
+    "version": "0.1.0",
+    "title": "IT 登录故障分诊",
+    "description": "分诊用的 Skill 与 Operation",
+}
+CONTROL_MEMBERS = [
+    {
+        "namespace": "ghrah",
+        "name": "core",
+        "member": "ghrah.core.conversation",
+        "type": "operation",
+        "version": None,
+        "ability_type": "kernel",
+    },
+    {
+        "namespace": "ghrah",
+        "name": "core",
+        "member": "ghrah.core.end_task",
+        "type": "operation",
+        "version": None,
+        "ability_type": "kernel",
+    },
+]
+
+#: 包里应当有的工具；名字变了这里必须跟着变，SKILL.md 同理。
+EXPECTED_OPERATIONS = {
+    "create_draft",
+    "author_skill",
+    "author_operation",
+    "author_template",
+    "validate_artifact",
+    "build_package",
+    "install_package",
+    "save_template",
+    "instantiate_agent",
+}
+
+
+# ───────────────────────── 包本身 ─────────────────────────
+
+
+def _definition() -> dict[str, Any]:
+    return yaml.safe_load((PACKAGE / "ability.yaml").read_text(encoding="utf-8"))
+
+
+def test_package_builds_and_index_is_current() -> None:
+    """严格构建通过，且磁盘上的 members 与声明一致（幂等）。"""
+    check(PACKAGE, shipped=True)
+    definition = _definition()
+    assert definition["identity"] == {
+        "namespace": "ghrah",
+        "name": "ability_creator",
+        "version": ABILITY_CREATOR_VERSION,
+    }
+    assert definition["format"] == "ghrah.ability-definition"
+    assert definition["schema_version"] == "2"
+
+
+def test_package_declares_every_tool_and_the_workflow_skill() -> None:
+    members = _definition()["members"]
+    operations = {m["member"].rsplit(".", 1)[-1] for m in members if m["type"] == "operation"}
+    skills = {m["member"].rsplit(".", 1)[-1] for m in members if m["type"] == "skill"}
+    assert operations == EXPECTED_OPERATIONS
+    assert skills == {"ability-creation-workflow"}
+
+
+def test_every_operation_passes_the_install_time_abi_precheck() -> None:
+    """安装期预检会加载每个 Operation；全部必须通过。"""
+    validate_source_tree(PACKAGE)
+
+
+@pytest.mark.parametrize("tool", sorted(EXPECTED_OPERATIONS))
+def test_state_changing_tools_require_human_approval(tool: str) -> None:
+    """三个会改状态的工具必须声明人工审批，其余不声明。"""
+    member = next(m for m in _definition()["members"] if m["member"].endswith("." + tool))
+    hitl = bool((member["data"].get("permissions") or {}).get("require_hitl"))
+    assert hitl == (tool in {"install_package", "save_template", "instantiate_agent"})
+
+
+def test_workflow_skill_states_the_stop_points() -> None:
+    """SKILL.md 必须写清四个停止点和用户要回复的话。"""
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for reply in ("确认 Spec", "确认安装", "确认保存", "确认创建"):
+        assert reply in text
+    for tool in EXPECTED_OPERATIONS:
+        assert f"`{tool}`" in text
+    frontmatter = text.split("---\n", 2)[1]
+    assert "必须先读完本技能" in frontmatter
+
+
+def test_skill_text_matches_real_tool_parameters() -> None:
+    """SKILL.md 里点名的参数必须是工具真实接受的参数。"""
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    operations = PACKAGE / "operations"
+    sys.path.insert(0, str(operations))
+    try:
+        for tool in sorted(EXPECTED_OPERATIONS):
+            spec = importlib.util.spec_from_file_location(
+                f"_creator_{tool}", operations / f"{tool}.py"
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            documented = {
+                name
+                for name in module.Input.model_json_schema()["properties"]
+                if f"`{name}`" in text
+            }
+            missing = set(module.Input.model_json_schema()["required"]) - documented
+            assert not missing, f"{tool} 的必填参数未写进 SKILL.md: {missing}"
+    finally:
+        sys.path.remove(str(operations))
+
+
+# ───────────────────────── 生成器 ─────────────────────────
+
+
+def test_skill_markdown_has_valid_frontmatter() -> None:
+    text = render_skill_markdown(SKILL_SPEC)
+    assert text.startswith("---\n")
+    header, body = text[4:].split("\n---\n", 1)
+    meta = yaml.safe_load(header)
+    assert meta["name"] == SKILL_SPEC["key"]
+    assert meta["description"] == SKILL_SPEC["description"]
+    assert body.strip().startswith("# 登录故障分诊")
+
+
+@pytest.mark.parametrize(
+    ("patch", "path"),
+    [
+        ({"key": "Bad_Key"}, "key"),
+        ({"key": "x" * 65}, "key"),
+        ({"description": "  "}, "description"),
+        ({"description": "长" * 1025}, "description"),
+        ({"body": ""}, "body"),
+    ],
+)
+def test_skill_spec_rejects_invalid_input(patch: dict[str, Any], path: str) -> None:
+    with pytest.raises(ArtifactError) as caught:
+        render_skill_markdown({**SKILL_SPEC, **patch})
+    assert caught.value.path == path
+
+
+def test_operation_is_rendered_from_a_fixed_recipe_only() -> None:
+    source = render_operation_module(OPERATION_SPEC)
+    assert "normalize_text" in RECIPES
+    # 函数体来自固定模板：调用方给的文字只作为字符串常量出现，不能变成可执行代码。
+    assert source.count("async def execute") == 1
+    assert '" ".join(args.text.split())' in source
+    with pytest.raises(ArtifactError) as caught:
+        render_operation_module({**OPERATION_SPEC, "recipe": "arbitrary_python"})
+    assert caught.value.path == "recipe"
+    with pytest.raises(ArtifactError):
+        render_operation_module({**OPERATION_SPEC, "key": "execute_tool"})
+
+
+def test_generated_operation_runs_and_normalizes_text() -> None:
+    source = render_operation_module(OPERATION_SPEC)
+    namespace: dict[str, Any] = {}
+    exec(compile(source, "normalize_title.py", "exec"), namespace)  # noqa: S102
+    call = SimpleNamespace(arguments={"text": "  登录   失败  "})
+    import asyncio
+
+    result = asyncio.run(namespace["execute"](call, None))
+    assert result.outcome.value == "success"
+    assert result.data == {"text": "登录 失败"}
+
+
+def test_template_request_requires_control_members_and_iteration_cap() -> None:
+    spec = _template_spec(CONTROL_MEMBERS)
+    request = render_template_request(spec)
+    assert request["context_policy"]["max_iterations"] == 30
+    AgentTemplateCreateRequest.model_validate(request)  # 形状符合协议
+    with pytest.raises(ArtifactError) as caught:
+        render_template_request(_template_spec(CONTROL_MEMBERS[1:]))
+    assert caught.value.path == "available_members"
+    with pytest.raises(ArtifactError) as caught:
+        render_template_request({**spec, "context_policy": {"max_iterations": -1}})
+    assert caught.value.path == "context_policy.max_iterations"
+
+
+def _template_spec(members: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "metadata": {"namespace": "local", "name": "login_triage", "title": "IT 登录故障分诊"},
+        "model": {"endpoint_name": "glm-5.4"},
+        "prompt": {"system_prompt": "你是 IT 服务台分诊助手。"},
+        "context_policy": {"max_iterations": 30},
+        "available_members": members,
+    }
+
+
+# ───────────────────────── 宿主白名单 ─────────────────────────
+
+
+def test_allowlist_covers_every_tool_under_the_versioned_instance_id() -> None:
+    """外部包按版本登记，白名单必须用带版本的实例键才能对上。"""
+    versioned = _instance_id(ABILITY_CREATOR_PACKAGE, ABILITY_CREATOR_VERSION)
+    ours = {k: v for k, v in _HOST_COMMAND_GRANTS.items() if "ability_creator" in k}
+    assert len(ours) == 2 * len(EXPECTED_OPERATIONS)
+    for tool in EXPECTED_OPERATIONS:
+        assert f"{versioned}/{tool}" in ours
+        assert ours[f"{versioned}/{tool}"]
+    assert _HOST_COMMAND_GRANTS["ghrah-ability_creator/instantiate_agent"] == {"project_add_agent"}
+
+
+def test_existing_package_allowlist_is_untouched() -> None:
+    assert all(
+        _HOST_COMMAND_GRANTS[k] == v for k, v in _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS.items()
+    )
+
+
+# ───────────────────────── 宿主侧服务与命令面 ─────────────────────────
+
+
+class _Context:
+    def __init__(self, store: TemplateStore) -> None:
+        self._store = store
+
+    def get(self, name: str) -> Any:
+        return self._store if name == "agent_template_store" else None
+
+
+@pytest.fixture
+async def unit(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[AbilityCreatorUnit, CommandContext, TemplateStore]]:
+    config = SimpleNamespace(
+        ability=SimpleNamespace(install_root=str(tmp_path / "ability")),
+        persistence=SimpleNamespace(db_path=str(tmp_path / "data" / "subject.db")),
+    )
+    store = TemplateStore(config.persistence.db_path)
+    await store.start()
+    try:
+        creator = AbilityCreatorUnit(config)
+        await creator.init(_Context(store))
+        yield creator, CommandContext(CommandSource.CORE, "req-1", None, None), store
+    finally:
+        await store.stop()
+
+
+async def _call(
+    unit: AbilityCreatorUnit, ctx: CommandContext, command: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    receipt = await unit.handle_command(command, payload, ctx)
+    assert set(receipt) == {"success", "data", "error", "code"} or set(receipt) == {
+        "success",
+        "data",
+        "error",
+    }, receipt
+    return receipt
+
+
+async def test_declared_commands_match_the_package_tools(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    creator, _, _ = unit
+    assert creator.meta.routes.commands == ABILITY_CREATOR_COMMANDS
+    assert "agent_template_create" in ABILITY_CREATOR_COMMANDS
+
+
+async def test_three_artifacts_flow_end_to_end(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore], tmp_path: Path
+) -> None:
+    """今天的三条测试任务：Skill、Operation、模板（含登记）。"""
+    creator, ctx, store = unit
+    draft = await _call(creator, ctx, "ability_creator_draft_create", {"package": PACKAGE_SPEC})
+    assert draft["success"], draft
+    draft_id = draft["data"]["draft_id"]
+
+    skill = await _call(
+        creator, ctx, "ability_creator_skill_write", {"draft_id": draft_id, "skill": SKILL_SPEC}
+    )
+    assert skill["success"], skill
+    assert skill["data"]["member"] == "demo.triage.login-triage"
+
+    operation = await _call(
+        creator,
+        ctx,
+        "ability_creator_operation_write",
+        {"draft_id": draft_id, "operation": OPERATION_SPEC},
+    )
+    assert operation["success"], operation
+    assert operation["data"]["member"] == "demo.triage.normalize_title"
+
+    built = await _call(creator, ctx, "ability_creator_package_build", {"draft_id": draft_id})
+    assert built["success"] and built["data"]["changed"], built
+
+    for kind, key in (("skill", "login-triage"), ("operation", "normalize_title")):
+        validated = await _call(
+            creator,
+            ctx,
+            "ability_creator_validate",
+            {"draft_id": draft_id, "artifact_type": kind, "member_key": key},
+        )
+        assert validated["success"] and validated["data"]["passed"], validated
+        assert all(item["ok"] for item in validated["data"]["checks"])
+
+    installed = await _call(creator, ctx, "ability_creator_package_install", {"draft_id": draft_id})
+    assert installed["success"], installed
+    assert installed["data"]["full_name"] == "demo.triage"
+    assert not installed["data"]["already_installed"]
+    slot = tmp_path / "ability" / "demo" / "triage" / "0.1.0"
+    assert (slot / "skills" / "login-triage" / "SKILL.md").is_file()
+    assert (slot / "operations" / "normalize_title.py").is_file()
+    assert (slot.parent / "0.1.0.lock.yaml").is_file()
+
+    again = await _call(creator, ctx, "ability_creator_package_install", {"draft_id": draft_id})
+    assert again["success"] and again["data"]["already_installed"]
+
+    records = installed["data"]["member_records"]
+    rendered = await _call(
+        creator,
+        ctx,
+        "ability_creator_template_render",
+        {"template": _template_spec(CONTROL_MEMBERS + records)},
+    )
+    assert rendered["success"] and rendered["data"]["passed"], rendered
+
+    saved = await _call(
+        creator, ctx, "agent_template_create", {"template": rendered["data"]["template"]}
+    )
+    assert saved["success"], saved
+    assert saved["data"]["revision"] == 1
+
+    record = await store.get(saved["data"]["template_id"])
+    config = record.config()
+    assert len(config.available_members) == 4
+    assert config.model.endpoint_name == "glm-5.4"
+    assert config.context_policy.max_iterations == 30
+
+
+@pytest.mark.parametrize(
+    ("label", "command", "payload", "code"),
+    [
+        (
+            "保留命名空间",
+            "ability_creator_draft_create",
+            {"package": {"namespace": "ghrah", "name": "x", "version": "0.1.0"}},
+            "reserved_namespace",
+        ),
+        (
+            "版本号非法",
+            "ability_creator_draft_create",
+            {"package": {"namespace": "demo", "name": "x", "version": "1.0"}},
+            "invalid_spec",
+        ),
+        (
+            "草稿不存在",
+            "ability_creator_validate",
+            {"draft_id": "nope", "artifact_type": "skill"},
+            "draft_not_found",
+        ),
+        (
+            "路径穿越",
+            "ability_creator_validate",
+            {"draft_id": "../../etc", "artifact_type": "skill"},
+            "draft_not_found",
+        ),
+        (
+            "未知配方",
+            "ability_creator_operation_write",
+            {
+                "draft_id": "x",
+                "operation": {
+                    "key": "k",
+                    "recipe": "arbitrary_python",
+                    "title": "t",
+                    "summary": "s",
+                },
+            },
+            "draft_not_found",
+        ),
+        ("未知命令", "no_such_command", {}, "unknown_command"),
+        (
+            "模板成员全名不一致",
+            "agent_template_create",
+            {
+                "template": {
+                    "metadata": {"namespace": "local", "name": "x"},
+                    "available_members": [
+                        {"namespace": "demo", "name": "triage", "member": "demo.other.thing"}
+                    ],
+                }
+            },
+            "invalid_request",
+        ),
+    ],
+)
+async def test_invalid_requests_are_rejected_with_a_code(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+    label: str,
+    command: str,
+    payload: dict[str, Any],
+    code: str,
+) -> None:
+    creator, ctx, _ = unit
+    receipt = await _call(creator, ctx, command, payload)
+    assert receipt["success"] is False, label
+    assert receipt["code"] == code, (label, receipt)
+    assert receipt["error"]
+
+
+def test_creator_service_builds_a_real_package(tmp_path: Path) -> None:
+    """服务层脱离单元也能工作：草稿 → 构建 → 校验 → 安装。"""
+    import asyncio
+
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=tmp_path / "ability")
+
+    async def run() -> None:
+        draft = await service.create_draft({"package": PACKAGE_SPEC})
+        draft_id = draft["draft_id"]
+        await service.write_skill({"draft_id": draft_id, "skill": SKILL_SPEC})
+        await service.write_operation({"draft_id": draft_id, "operation": OPERATION_SPEC})
+        result = await service.write_manifest({"draft_id": draft_id})
+        assert result["changed"]
+        validated = await service.validate(
+            {"draft_id": draft_id, "artifact_type": "operation", "member_key": "normalize_title"}
+        )
+        assert validated["passed"]
+        installed = await service.install({"draft_id": draft_id})
+        assert installed["full_name"] == "demo.triage"
+
+    asyncio.run(run())

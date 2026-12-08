@@ -1,0 +1,316 @@
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""ability_creator 的纯文本生成：Spec → SKILL.md / Operation 源码 / 模板请求体。
+
+本模块只做字符串渲染与形状校验，不读写磁盘、不访问网络、不调用宿主。写盘、
+构建与安装由 :mod:`ghrah.subject.ability_creator.service` 承接。
+
+Operation 一律由**固定配方**渲染：调用方只提供配方标识与类型化参数，函数体来自
+本模块内的模板，不接受调用方提交的 Python 源码。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = [
+    "RESERVED_NAMESPACES",
+    "REQUIRED_CONTROL_MEMBERS",
+    "ArtifactError",
+    "Recipe",
+    "normalize_text_recipe",
+    "render_operation_module",
+    "render_skill_markdown",
+    "render_template_request",
+    "validate_operation_spec",
+    "validate_skill_spec",
+    "validate_template_spec",
+]
+
+
+OPERATION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+SKILL_KEY_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+SEMVER_PATTERN = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+TEMPLATE_NAMESPACE_PATTERN = re.compile(r"^[a-z][a-z0-9_.]*[a-z0-9]$")
+TEMPLATE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+PACKAGE_PART_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+DESCRIPTION_MAX_CHARS = 1024
+
+#: 用户通道不得安装的命名空间（``mcp`` 留给快照，``ghrah`` 留给内置包与发行版预装）。
+RESERVED_NAMESPACES: frozenset[str] = frozenset({"ghrah", "mcp"})
+
+#: 新模板必须显式包含的循环收尾成员；缺失会导致纯文本回复后轮次永不收尾。
+REQUIRED_CONTROL_MEMBERS: tuple[str, ...] = (
+    "ghrah.core.conversation",
+    "ghrah.core.end_task",
+)
+
+DEFAULT_MAX_ITERATIONS = 30
+
+
+class ArtifactError(ValueError):
+    """Spec 不满足产物契约；``path`` 指向出问题的字段。"""
+
+    def __init__(self, path: str, message: str) -> None:
+        super().__init__(f"{path}: {message}")
+        self.path = path
+        self.message = message
+
+
+def _require_str(spec: Mapping[str, Any], key: str, *, max_length: int = 4096) -> str:
+    value = spec.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ArtifactError(key, "必须是非空字符串")
+    if len(value) > max_length:
+        raise ArtifactError(key, f"长度 {len(value)} 超过上限 {max_length}")
+    return value
+
+
+def _optional_str_list(spec: Mapping[str, Any], key: str, *, max_items: int = 32) -> list[str]:
+    value = spec.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ArtifactError(key, "必须是字符串数组")
+    if len(value) > max_items:
+        raise ArtifactError(key, f"数量 {len(value)} 超过上限 {max_items}")
+    return value
+
+
+# ─────────────────────────────── Skill ───────────────────────────────
+
+
+def validate_skill_spec(spec: Mapping[str, Any]) -> None:
+    """校验 Skill Spec 的形状；不合法即抛 :class:`ArtifactError`。"""
+    key = spec.get("key")
+    if not isinstance(key, str) or not SKILL_KEY_PATTERN.fullmatch(key) or len(key) > 64:
+        raise ArtifactError("key", "须为小写字母或数字、以单个连字符分段，且不超过 64 字符")
+    _require_str(spec, "description", max_length=DESCRIPTION_MAX_CHARS)
+    if "title" in spec and spec["title"] is not None:
+        _require_str({"title": spec["title"]}, "title", max_length=128)
+    _optional_str_list(spec, "tags", max_items=16)
+    _require_str(spec, "body")
+
+
+def render_skill_markdown(spec: Mapping[str, Any]) -> str:
+    """把 Skill Spec 渲染成 ``SKILL.md`` 全文（frontmatter + 正文）。"""
+    validate_skill_spec(spec)
+    title = spec.get("title") or spec["key"]
+    tags = _optional_str_list(spec, "tags", max_items=16)
+    description = " ".join(spec["description"].split())
+    lines: list[str] = [
+        "---",
+        f"name: {spec['key']}",
+        f"description: {json.dumps(description, ensure_ascii=False)}",
+    ]
+    lines.append("metadata:")
+    lines.append(f"  title: {json.dumps(str(title), ensure_ascii=False)}")
+    if tags:
+        rendered_tags = ", ".join(json.dumps(tag, ensure_ascii=False) for tag in tags)
+        lines.append(f"  tags: [{rendered_tags}]")
+    lines.append("---")
+    lines.append("")
+    lines.append(spec["body"].strip("\n"))
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ─────────────────────────────── Operation ───────────────────────────────
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """一个固定配方：它声明输入输出字段，实现由 :func:`render_operation_module` 渲染。"""
+
+    recipe_id: str
+    title: str
+    summary: str
+    input_field: str
+    output_field: str
+    effect: str = "normalizes"
+
+
+#: 全部可用配方。新增配方必须在此登记；未登记的 ``recipe_id`` 一律拒绝。
+RECIPES: Mapping[str, Recipe] = {
+    "normalize_text": Recipe(
+        recipe_id="normalize_text",
+        title="文本规范化",
+        summary="去掉文本的首尾空白并合并内部连续空白；不读写文件、不访问网络。",
+        input_field="text",
+        output_field="text",
+    ),
+}
+
+
+def normalize_text_recipe(text: str) -> str:
+    """``normalize_text`` 配方的实现；调试与安装后调用共用同一函数语义。"""
+    return " ".join(text.split())
+
+
+def validate_operation_spec(spec: Mapping[str, Any]) -> Recipe:
+    """校验 Operation Spec；返回命中的配方。"""
+    key = spec.get("key")
+    if not isinstance(key, str) or not OPERATION_KEY_PATTERN.fullmatch(key):
+        raise ArtifactError("key", "须匹配 ^[a-z][a-z0-9_]{0,63}$")
+    if key in {"search_tools", "describe_tool", "execute_tool", "run_script"}:
+        raise ArtifactError("key", "与框架保留的工具名冲突")
+    recipe_id = spec.get("recipe")
+    if not isinstance(recipe_id, str) or recipe_id not in RECIPES:
+        raise ArtifactError("recipe", f"未知配方；可用配方：{sorted(RECIPES)}")
+    _require_str(spec, "title", max_length=128)
+    _require_str(spec, "summary", max_length=512)
+    _optional_str_list(spec, "tags", max_items=16)
+    return RECIPES[recipe_id]
+
+
+def render_operation_module(spec: Mapping[str, Any]) -> str:
+    """按固定配方渲染 ``operations/<key>.py`` 全文。"""
+    recipe = validate_operation_spec(spec)
+    title = spec["title"].strip()
+    summary = spec["summary"].strip()
+    tags = _optional_str_list(spec, "tags", max_items=16)
+    # 字符串一律经 JSON 编码后落到源码里，避免引号、反斜杠或换行破坏生成的模块。
+    literals = {
+        "TITLE": json.dumps(title, ensure_ascii=False),
+        "SUMMARY": json.dumps(summary, ensure_ascii=False),
+        "TAGS": json.dumps([*tags, recipe.recipe_id], ensure_ascii=False),
+    }
+    return _OPERATION_TEMPLATE.format(
+        title=literals["TITLE"],
+        summary=literals["SUMMARY"],
+        tags=literals["TAGS"],
+        input_field=recipe.input_field,
+        output_field=recipe.output_field,
+    )
+
+
+_OPERATION_TEMPLATE = '''\
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""由 ability_creator 按固定配方 normalize_text 生成；请勿手工修改函数体。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ghrah.types.results import ActionOutcome, ActionResult
+
+PERMISSIONS: dict[str, object] = {{}}
+TITLE = {title}
+SUMMARY = {summary}
+TAGS = {tags}
+EFFECTS: list[str] = []
+TIMEOUT_MS = 2_000
+RESOURCES = {{"paths": []}}
+EXPOSE = True
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    {input_field}: str = Field(max_length=4096, description="待规范化的原始文本")
+
+
+class Output(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    {output_field}: str = Field(description="规范化后的文本")
+
+
+async def execute(call: Any, services: Any) -> ActionResult:
+    """规范化输入文本的空白。"""
+    args = Input.model_validate(call.arguments)
+    normalized = " ".join(args.{input_field}.split())
+    return ActionResult(ActionOutcome.SUCCESS, {{"{output_field}": normalized}})
+'''
+
+
+# ─────────────────────────────── Agent Template ───────────────────────────────
+
+
+def validate_template_spec(spec: Mapping[str, Any]) -> None:
+    """校验模板 Spec 的形状；成员是否存在由服务层对照目录核对。"""
+    metadata = spec.get("metadata")
+    if not isinstance(metadata, Mapping):
+        raise ArtifactError("metadata", "必须是对象")
+    namespace = metadata.get("namespace")
+    name = metadata.get("name")
+    if not isinstance(namespace, str) or not TEMPLATE_NAMESPACE_PATTERN.fullmatch(namespace):
+        raise ArtifactError("metadata.namespace", "须为小写字母开头的小写字母、数字、下划线或点")
+    if not isinstance(name, str) or not TEMPLATE_NAME_PATTERN.fullmatch(name):
+        raise ArtifactError("metadata.name", "须匹配 ^[a-z][a-z0-9_]*$")
+    model = spec.get("model")
+    if not isinstance(model, Mapping) or not isinstance(model.get("endpoint_name"), str):
+        raise ArtifactError("model.endpoint_name", "创建 Agent 前必须指定模型端点")
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, Mapping):
+        raise ArtifactError("prompt", "必须是对象")
+    system_prompt = prompt.get("system_prompt")
+    if not isinstance(system_prompt, str) or not system_prompt.strip():
+        raise ArtifactError("prompt.system_prompt", "创建 Agent 前必须填写系统提示词")
+    members = spec.get("available_members")
+    if not isinstance(members, list) or not members:
+        raise ArtifactError("available_members", "至少需要一个成员")
+    # 缺循环收尾成员会让 Agent 在纯文本回复后永不结束轮次，渲染前就拦住。
+    present = {
+        item.get("member") for item in members if isinstance(item, Mapping) and item.get("member")
+    }
+    missing = [member for member in REQUIRED_CONTROL_MEMBERS if member not in present]
+    if missing:
+        raise ArtifactError("available_members", f"缺少必需的控制成员: {missing}；请补上后再渲染")
+
+    max_iterations = None
+    policy = spec.get("context_policy")
+    if isinstance(policy, Mapping):
+        max_iterations = policy.get("max_iterations")
+    if max_iterations is None or not isinstance(max_iterations, int) or max_iterations <= 0:
+        raise ArtifactError(
+            "context_policy.max_iterations", "必须设为正整数上限（不要用 -1 表示不限）"
+        )
+
+
+def render_template_request(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """把模板 Spec 渲染成 ``POST /api/v1/agent-templates`` 的请求体。"""
+    validate_template_spec(spec)
+    metadata = dict(spec["metadata"])
+    request: dict[str, Any] = {
+        "metadata": {
+            "namespace": metadata["namespace"],
+            "name": metadata["name"],
+            "title": str(metadata.get("title") or metadata["name"]),
+            "description": str(metadata.get("description") or ""),
+            "tags": _optional_str_list(metadata, "tags"),
+            "icon": "",
+            "deprecated": False,
+        },
+        "model": {
+            "endpoint_name": spec["model"]["endpoint_name"],
+            "model_overrides": spec["model"].get("model_overrides"),
+        },
+        "prompt": {"system_prompt": spec["prompt"]["system_prompt"]},
+        "context_policy": {
+            "max_iterations": int(spec["context_policy"]["max_iterations"]),
+            "communication_timeout": 300.0,
+            "window": None,
+            "overrides": None,
+        },
+        "available_members": [dict(item) for item in spec["available_members"]],
+        "permission_request": {
+            "auto_approve": [],
+            "require_approval_by_default": True,
+            "safe_extra_commands": [],
+            "safe_extra_sub_commands": None,
+        },
+        "path_request": [],
+    }
+    return request

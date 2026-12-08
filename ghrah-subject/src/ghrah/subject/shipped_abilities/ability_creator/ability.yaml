@@ -1,0 +1,663 @@
+format: ghrah.ability-definition
+schema_version: '2'
+identity:
+  namespace: ghrah
+  name: ability_creator
+  version: 0.1.0
+title: Ability Creator
+description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
+members:
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.author_operation
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Author Operation
+    description: 按固定配方生成 operations/<key>.py。只能选已有配方（normalize_text：去掉首尾空白并合并内部空白），不能自定义代码。返回成员全名，供 Agent Template 引用。
+    input_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: create_draft 返回的草稿 id
+          minLength: 1
+          type: string
+        key:
+          description: Operation 键，小写字母开头、下划线分段，如 normalize_title
+          maxLength: 64
+          minLength: 1
+          type: string
+        recipe:
+          description: 固定配方标识；当前可用：normalize_text
+          type: string
+        title:
+          description: 工具展示名
+          maxLength: 128
+          minLength: 1
+          type: string
+        summary:
+          description: 一句话说明；模型据此决定是否调用
+          maxLength: 512
+          minLength: 1
+          type: string
+        tags:
+          description: 标签
+          items:
+            type: string
+          maxItems: 16
+          type: array
+      required:
+      - draft_id
+      - key
+      - recipe
+      - title
+      - summary
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          type: string
+        path:
+          type: string
+        member:
+          description: 成员全名，形如 demo.triage.normalize_title
+          type: string
+      required:
+      - draft_id
+      - path
+      - member
+      type: object
+    tags:
+    - ability_creator
+    - operation
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 30000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/author_operation.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.author_skill
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Author Skill
+    description: 把已确认的 Skill Spec 写成 skills/<key>/SKILL.md。正文是 Markdown：写适用场景、执行步骤和期望输出。返回成员全名，供 Agent Template 引用。
+    input_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: create_draft 返回的草稿 id
+          minLength: 1
+          type: string
+        key:
+          description: Skill 键，小写字母数字、连字符分段，如 login-triage
+          maxLength: 64
+          minLength: 1
+          type: string
+        description:
+          description: 一句话说明这个 Skill 做什么
+          maxLength: 1024
+          minLength: 1
+          type: string
+        title:
+          default: ''
+          description: 展示名，留空则用 key
+          maxLength: 128
+          type: string
+        tags:
+          description: 标签
+          items:
+            type: string
+          maxItems: 16
+          type: array
+        body:
+          description: Markdown 正文（不含 frontmatter）
+          minLength: 1
+          type: string
+      required:
+      - draft_id
+      - key
+      - description
+      - body
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          type: string
+        path:
+          description: 草稿内的相对路径
+          type: string
+        member:
+          description: 成员全名，形如 demo.triage.login-triage
+          type: string
+      required:
+      - draft_id
+      - path
+      - member
+      type: object
+    tags:
+    - ability_creator
+    - skill
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 30000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/author_skill.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.author_template
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Author Template
+    description: 把 Agent Template Spec 渲染成标准模板请求体（不保存）。必须包含 ghrah.core.conversation 和 ghrah.core.end_task 两个控制成员，max_iterations 必须是正整数。返回完整请求体，供用户确认后交给 save_template。
+    input_schema:
+      additionalProperties: false
+      properties:
+        metadata:
+          additionalProperties: true
+          description: namespace/name/title/description/tags
+          type: object
+        model:
+          additionalProperties: true
+          description: endpoint_name 与可选 model_overrides
+          type: object
+        prompt:
+          additionalProperties: true
+          description: system_prompt
+          type: object
+        context_policy:
+          additionalProperties: true
+          description: max_iterations 等上下文策略
+          type: object
+        available_members:
+          description: 成员引用数组，每项含 namespace/name/member/type/version/ability_type
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+      required:
+      - metadata
+      - model
+      - prompt
+      - context_policy
+      - available_members
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        template:
+          additionalProperties: true
+          description: 标准模板请求体
+          type: object
+        passed:
+          type: boolean
+        checks:
+          description: 逐条校验结果
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+      required:
+      - template
+      - passed
+      - checks
+      type: object
+    tags:
+    - ability_creator
+    - template
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 30000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/author_template.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.build_package
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Build Package
+    description: 用 ghrah 的标准构建器处理草稿：生成 ability.yaml 的 members 索引。写完所有成员后、安装之前调用一次。
+    input_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: 草稿 id
+          minLength: 1
+          type: string
+      required:
+      - draft_id
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          type: string
+        changed:
+          type: boolean
+        files:
+          description: 草稿内的文件清单
+          items:
+            type: string
+          type: array
+      required:
+      - draft_id
+      - changed
+      - files
+      type: object
+    tags:
+    - ability_creator
+    - package
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 120000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/build_package.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.create_draft
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Create Draft
+    description: 新建一个构造草稿并确定能力包身份（namespace/name/version）。做 Skill 或 Operation 前必须先调用它拿到 draft_id。不能使用保留命名空间 ghrah 和 mcp。
+    input_schema:
+      additionalProperties: false
+      properties:
+        namespace:
+          description: 包命名空间，如 demo
+          maxLength: 64
+          minLength: 1
+          type: string
+        name:
+          description: 包名，如 triage
+          maxLength: 64
+          minLength: 1
+          type: string
+        version:
+          default: 0.1.0
+          description: 语义化版本 X.Y.Z
+          maxLength: 32
+          type: string
+        title:
+          default: ''
+          description: 包的展示名
+          maxLength: 128
+          type: string
+        description:
+          default: ''
+          description: 包的说明
+          maxLength: 1024
+          type: string
+      required:
+      - namespace
+      - name
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: 草稿 id，后续所有工具调用都要带上
+          type: string
+        package:
+          additionalProperties: true
+          description: 已确定的包身份
+          type: object
+      required:
+      - draft_id
+      - package
+      type: object
+    tags:
+    - ability_creator
+    - draft
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 30000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/create_draft.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.install_package
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Install Package
+    description: 把校验通过的草稿安装进当前实例。安装会改变实例状态，需要用户确认后调用。返回包全名、版本、摘要与可直接用于模板的成员引用数组 member_records。
+    input_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: 草稿 id
+          minLength: 1
+          type: string
+      required:
+      - draft_id
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        full_name:
+          description: 包全名，如 demo.triage
+          type: string
+        version:
+          type: string
+        package_digest:
+          type: string
+        already_installed:
+          description: 同一版本同内容已装过
+          type: boolean
+        member_records:
+          description: 成员引用数组，可直接放进模板的 available_members
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+      required:
+      - full_name
+      - version
+      - package_digest
+      - already_installed
+      - member_records
+      type: object
+    tags:
+    - ability_creator
+    - install
+    - package
+    effects:
+    - ability:install
+    permissions:
+      require_hitl: true
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 120000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/install_package.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.instantiate_agent
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Instantiate Agent
+    description: 用已登记的模板创建业务 Agent。需要模板的 template_id 与 revision、新 Agent 的名字，以及项目当前版本号 expected_revision。返回 agent_id。会改变项目状态，需要用户确认后调用。
+    input_schema:
+      additionalProperties: false
+      properties:
+        name:
+          description: 新 Agent 的显示名
+          minLength: 1
+          type: string
+        template_id:
+          description: save_template 返回的模板 id
+          minLength: 1
+          type: string
+        revision:
+          description: 模板修订号
+          minimum: 1
+          type: integer
+        expected_revision:
+          description: 项目当前版本号
+          minimum: 0
+          type: integer
+        desired_state:
+          default: running
+          description: 期望运行态
+          enum:
+          - running
+          - stopped
+          type: string
+        initial_bindings:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          default: null
+          description: 启动时绑定进模型上下文的成员全名；省略表示全部绑定
+      required:
+      - name
+      - template_id
+      - revision
+      - expected_revision
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        agent_id:
+          type: string
+        agent_name:
+          type: string
+        runtime_pending:
+          default: false
+          type: boolean
+        runtime_error:
+          default: ''
+          type: string
+      required:
+      - agent_id
+      - agent_name
+      type: object
+    tags:
+    - ability_creator
+    - agent
+    effects:
+    - project:agent-write
+    permissions:
+      require_hitl: true
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 120000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/instantiate_agent.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.save_template
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Save Template
+    description: 把用户确认过的 Agent Template 登记进当前实例的模板库。会改变实例状态，需要用户确认后调用。返回 template_id 与 revision，供 instantiate_agent 使用。
+    input_schema:
+      additionalProperties: false
+      properties:
+        template:
+          additionalProperties: true
+          description: author_template 返回并经用户确认的模板请求体
+          type: object
+      required:
+      - template
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        template_id:
+          type: string
+        revision:
+          type: integer
+        is_latest:
+          default: true
+          type: boolean
+        metadata:
+          additionalProperties: true
+          type: object
+      required:
+      - template_id
+      - revision
+      type: object
+    tags:
+    - ability_creator
+    - save
+    - template
+    effects:
+    - agent_template:write
+    permissions:
+      require_hitl: true
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 60000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/save_template.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.validate_artifact
+  type: operation
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Validate Artifact
+    description: 校验草稿里的产物。skill：严格构建 + 成员存在；operation：严格构建 + 入口 ABI 预检 + 成员存在。返回 passed 与逐条 checks；未通过时把 detail 作为失败原因修正后重验。
+    input_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          description: 草稿 id
+          minLength: 1
+          type: string
+        artifact_type:
+          description: skill 或 operation
+          type: string
+        member_key:
+          default: ''
+          description: 要检查的成员键
+          maxLength: 64
+          type: string
+      required:
+      - draft_id
+      - artifact_type
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        draft_id:
+          type: string
+        artifact_type:
+          type: string
+        passed:
+          type: boolean
+        checks:
+          description: 每项含 name/ok/detail
+          items:
+            additionalProperties: true
+            type: object
+          type: array
+      required:
+      - draft_id
+      - artifact_type
+      - passed
+      - checks
+      type: object
+    tags:
+    - ability_creator
+    - validate
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 120000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: ghrah/ability_creator/0.1.0/operations/validate_artifact.py
+- namespace: ghrah
+  name: ability_creator
+  member: ghrah.ability_creator.ability-creation-workflow
+  type: skill
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: 构造工作流程
+    description: 创建 Skill、Operation、Agent Template 或安装能力包之前，必须先读完本技能。它规定了构造 Agent 的完整工作流程、每个停止点，以及用户必须回复什么才能继续。
+    tags:
+    - ability_creator
+    - workflow
+    path: ghrah/ability_creator/0.1.0/skills/ability-creation-workflow/SKILL.md
+    media_type: text/markdown
+    assets: {}
+    references: {}
+    scripts: {}

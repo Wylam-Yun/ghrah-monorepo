@@ -32,9 +32,9 @@ async def mount_builtin_units(
     均启用）下 coexistence = 6（sandbox/ledger/workspace/taskstore/task/
     desired_state）；full 在 coexistence 基础上增加 shipped_abilities、
     websocket_observer_endpoint/core_cluster_registry/project/project_control/
-    ability_control/agent_template_control/agent_control/agentconf_control/
-    media_control/artifact_control/room/room_control/turn_control/
-    material_state/recovery，以及可选的 room_filter，共 23 个 fiber。
+    ability_control/agent_template_control/ability_creator/agent_control/
+    agentconf_control/media_control/artifact_control/room/room_control/turn_control/
+    material_state/recovery，以及可选的 room_filter，共 24 个 fiber。
     关闭 ``config.taskstore.enabled`` / ``config.room_filter.enabled`` 时对应
     unit 不挂载。**逐个挂载并等 ACTIVE**（对齐旧 engine 顺序 start 语义；
     实测并发挂载会让多个 store 同时打开同一 SQLite 文件触发 ``database is locked``）。
@@ -81,6 +81,7 @@ async def mount_builtin_units(
 
     if profile == "full":
         from ghrah.subject.units.ability_control import AbilityControlUnit
+        from ghrah.subject.units.ability_creator import AbilityCreatorUnit
         from ghrah.subject.units.agent_control import AgentControlUnit
         from ghrah.subject.units.agent_template_control import AgentTemplateControlUnit
         from ghrah.subject.units.agentconf_control import AgentconfControlUnit
@@ -119,6 +120,9 @@ async def mount_builtin_units(
                 # 模板管理面：实例级资源，REST 错误映射由 AbilityControlUnit 提供，
                 # 必须排在它之后挂载。
                 AgentTemplateControlUnit(config),
+                # 构造工作流命令面：requires TEMPLATE_STORE（模板单元之后）；
+                # 草稿写入、校验、构建、安装与模板登记都经它承接。
+                AbilityCreatorUnit(config),
                 AgentControlUnit(config),
                 AgentconfControlUnit(config),
                 # 项目级附件库：requires PROJECT_MANAGER（ProjectUnit 之后）；
