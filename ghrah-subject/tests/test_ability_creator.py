@@ -4,7 +4,7 @@
 
 """ability_creator 能力包验收：包本身、生成器、宿主侧服务与命令面。
 
-只覆盖 ``ghrah.ability_creator`` 及其宿主侧实现，不依赖模型或运行中的实例。
+只覆盖 ``local.ability_creator`` 及其宿主侧实现，不依赖模型或运行中的实例。
 """
 
 from __future__ import annotations
@@ -18,9 +18,12 @@ from typing import Any
 
 import pytest
 import yaml
+from ghrah.ability.access.backends import admission_for
 from ghrah.ability.access.startup import _instance_id
 from ghrah.ability.package.generate import check
 from ghrah.ability.package.provider import validate_source_tree
+from ghrah.ability.provider_contracts import PYTHON_CONTRACT
+from ghrah.ability.versions import capture_ability_version
 from ghrah.protocol.agent_control import AgentTemplateCreateRequest
 
 from ghrah.subject.ability_creator.generate import (
@@ -109,15 +112,37 @@ def _definition() -> dict[str, Any]:
 
 def test_package_builds_and_index_is_current() -> None:
     """严格构建通过，且磁盘上的 members 与声明一致（幂等）。"""
-    check(PACKAGE, shipped=True)
+    check(PACKAGE)
     definition = _definition()
     assert definition["identity"] == {
-        "namespace": "ghrah",
+        "namespace": "local",
         "name": "ability_creator",
         "version": ABILITY_CREATOR_VERSION,
     }
     assert definition["format"] == "ghrah.ability-definition"
     assert definition["schema_version"] == "2"
+
+
+def test_every_tool_is_admitted_by_the_runtime_backend_layer() -> None:
+    """每个 Operation 都能被准入层找到后端。
+
+    准入层按命名空间找后端：``ghrah`` 命名空间只属于内置包，放在那里的外部 Python 包
+    查不到后端，安装、授权、注册全部正常，但调用时被拒（``the backend is not supported
+    by the admission layer``）。这条断言把这类错误挡在自测阶段。
+
+    准入层读的是关系库提交后的定义（成员按类型分表），不是 ``ability.yaml`` 里的
+    v2 成员数组，所以这里走 ``capture_ability_version`` 取同一个形态。
+    """
+    version = capture_ability_version(
+        (PACKAGE / "ability.yaml").read_text(encoding="utf-8"), root=PACKAGE
+    )
+    definition = version.definition().model_dump(mode="json")
+    operations = definition["operations"]
+    assert set(operations) == EXPECTED_OPERATIONS
+    for key in operations:
+        admission = admission_for(definition, key)
+        assert admission is not None, key
+        assert admission.contract == PYTHON_CONTRACT
 
 
 def test_package_declares_every_tool_and_the_workflow_skill() -> None:
@@ -269,7 +294,7 @@ def test_allowlist_covers_every_tool_under_the_versioned_instance_id() -> None:
     for tool in EXPECTED_OPERATIONS:
         assert f"{versioned}/{tool}" in ours
         assert ours[f"{versioned}/{tool}"]
-    assert _HOST_COMMAND_GRANTS["ghrah-ability_creator/instantiate_agent"] == {"project_add_agent"}
+    assert _HOST_COMMAND_GRANTS["local-ability_creator/instantiate_agent"] == {"project_add_agent"}
 
 
 def test_existing_package_allowlist_is_untouched() -> None:

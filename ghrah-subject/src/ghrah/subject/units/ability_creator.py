@@ -4,7 +4,7 @@
 
 """AbilityCreatorUnit：接 ``ability_creator_*`` 与 ``agent_template_create`` 命令。
 
-能力包 ``ghrah.ability_creator`` 里的 Operation 只做参数转发，真正的生成、校验、
+能力包 ``local.ability_creator`` 里的 Operation 只做参数转发，真正的生成、校验、
 构建与安装由本单元承接（Operation 文件被安装进实例后拿不到 Subject 的服务对象，
 只能经宿主命令回来）。本单元不挂 HTTP 路由。
 """
