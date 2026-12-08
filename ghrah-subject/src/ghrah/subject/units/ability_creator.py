@@ -134,24 +134,21 @@ class AbilityCreatorUnit(SubjectUnit):
     async def _endpoint_of(self, project_id: str, agent_id: str) -> str | None:
         """读某个 Agent 生效的模型端点名；读不到返回 ``None``。
 
-        配置权威在 Core 的实例快照，Subject 不持有模型配置，只能回读。走的是按项目的
-        Core 端口上的 ``get_agent_config`` 命令——``core.catalog`` 那个服务只有能力包
-        相关的读面，没有 Agent 配置。
+        配置权威在 Core 的实例快照，Subject 不持有模型配置，只能回读。按项目取到的
+        Core 端口就是 ``CoreFacade``，``agents.config`` 是它上面读 Agent 配置事实的
+        入口。注意两处容易走错的地方（都实际踩过）：``core.catalog`` 那个服务只有
+        能力包读面，没有 ``agents``；``dispatch`` 是「工具调宿主」那个方向的端口，
+        不在这个方向上。
         """
         if not agent_id or not project_id or self._core_ports is None:
             return None
         try:
-            port = self._core_ports.for_project(project_id)
-            receipt = await port.dispatch("get_agent_config", {"agent_id": agent_id})
+            facade = self._core_ports.for_project(project_id)
+            view = await facade.agents.config(agent_id=agent_id)
         except Exception:  # noqa: BLE001 - 回读失败按「不知道」处理，由调用方决定怎么兜底
             logger.warning("ability creator: 读取 Agent %s 的模型端点失败", agent_id, exc_info=True)
             return None
-        if not isinstance(receipt, dict) or not receipt.get("success"):
-            return None
-        data = receipt.get("data") or {}
-        model = data.get("model") if isinstance(data, dict) else None
-        name = model.get("endpoint_name") if isinstance(model, dict) else None
-        return name or None
+        return getattr(getattr(view, "model", None), "endpoint_name", None) or None
 
     async def handle_command(
         self,

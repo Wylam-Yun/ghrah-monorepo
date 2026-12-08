@@ -606,39 +606,46 @@ def test_workflow_skill_builds_before_it_validates() -> None:
 # 版本号则因为项目活动频繁，用户查到的值转眼就过期。这两样本不该让用户管。
 
 
-class _CorePort:
-    """假的按项目 Core 端口，形状照真实的来：dispatch(命令, 载荷) 回 {success, data}。
+class _AgentConfig:
+    def __init__(self, endpoint_name: str) -> None:
+        self.model = SimpleNamespace(endpoint_name=endpoint_name)
 
-    只认 ``get_agent_config``，回执的 data 是 ``AgentConfigView`` 的字典形态。
-    刻意不提供别的属性：这样若实现去调一个真实端口上不存在的入口，测试会像真机
-    一样失败，而不是被一个「什么都有」的假对象放过去。
-    """
+
+class _Agents:
+    """CoreFacade.agents：只实现 config。刻意不提供别的，实现若调不存在的入口就会像真机一样失败。"""
 
     def __init__(self, endpoints: dict[str, str]) -> None:
         self._endpoints = endpoints
-        self.commands: list[tuple[str, dict[str, Any]]] = []
+        self.calls: list[str] = []
 
-    async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.commands.append((command, payload))
-        if command != "get_agent_config":
-            return {"success": False, "data": None, "error": f"unknown command: {command}"}
-        name = self._endpoints.get(str(payload.get("agent_id") or ""))
+    async def config(self, *, agent_id: str) -> _AgentConfig:
+        self.calls.append(agent_id)
+        name = self._endpoints.get(agent_id)
         if name is None:
-            return {"success": False, "data": None, "error": "not found"}
-        return {
-            "success": True,
-            "data": {"agent_id": payload["agent_id"], "model": {"endpoint_name": name}},
-            "error": None,
-        }
+            raise KeyError(agent_id)
+        return _AgentConfig(name)
+
+
+class _CoreFacade:
+    """按项目取到的 Core 端口就是这个形状：有 agents，没有 dispatch。
+
+    dispatch 属于「工具调宿主」那个方向的端口；把它列进「不存在的属性」是为了
+    防止再把两个方向搞混。
+    """
+
+    def __init__(self, endpoints: dict[str, str]) -> None:
+        self.agents = _Agents(endpoints)
 
 
 class _CorePorts:
     def __init__(self, endpoints: dict[str, str]) -> None:
-        self._port = _CorePort(endpoints)
+        self._facade = _CoreFacade(endpoints)
+        self.projects: list[str] = []
 
-    def for_project(self, project_id: str) -> _CorePort:
+    def for_project(self, project_id: str) -> _CoreFacade:
         assert project_id, "project_id required"
-        return self._port
+        self.projects.append(project_id)
+        return self._facade
 
 
 class _ContextWithCore(_Context):
