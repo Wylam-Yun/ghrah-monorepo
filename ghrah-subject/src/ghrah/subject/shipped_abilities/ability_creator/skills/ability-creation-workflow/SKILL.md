@@ -209,9 +209,10 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 必须问清楚：
 
 - 这个 Agent 叫什么、负责做什么
-- 用哪个模型端点（`endpoint_name`）——**不知道就问用户，不能猜**
 - 它要用哪些成员（Skill、Operation）。成员必须已经安装，用安装结果里的成员全名
 - 一个用来测试的输入例子
+
+**模型端点不用问。** 你（构造 Agent）用什么模型，新 Agent 就用什么模型。用户没有特别指定时，`model` 里不要填 `endpoint_name`，系统会自动沿用你自己的。只有用户明确说「换一个模型」时才把他给的名字填进去。
 
 ### 2. 起草 Spec → 停止点 ②
 
@@ -219,11 +220,13 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 
 ```
 metadata:         {"namespace": "...", "name": "...", "title": "...", "description": "..."}
-model:            {"endpoint_name": "..."}
+model:            {}
 prompt:           {"system_prompt": "..."}
 context_policy:   {"max_iterations": 30}
 available_members: [ ...成员引用数组... ]
 ```
+
+`model` 留空对象 `{}` 表示沿用你自己的模型端点。用户指定了别的模型时写成 `{"endpoint_name": "<用户给的名字>"}`。
 
 **`available_members` 必须包含两个控制成员**，缺任何一个 Agent 都无法正常结束对话：
 
@@ -240,6 +243,10 @@ available_members: [ ...成员引用数组... ]
 
 如果 `checks` 里有 `control_members` 不通过，说明漏了控制成员，补上重新调用 `author_template`。
 
+如果工具返回 `unknown_endpoint`：用户给的端点名在实例里不存在（区分大小写）。把错误里列出的可用端点原样告诉用户，请他从中选一个，然后改成 `{"endpoint_name": "<选中的>"}` 重新调用。**不要试着改大小写去凑**，也不要跳过这一步直接保存。
+
+返回里的 `endpoint_inherited` 为 true 时，在展示模板的那句话里顺带说明「模型沿用的是你当前使用的端点」，让用户知道这里没让他选过。
+
 ### 3. 保存 → 停止点 ③
 
 **「模板已通过校验。保存后它会出现在实例的模板列表里，可以用它创建 Agent。回复"确认保存"我就保存；只想先看看可以回复"先不存"。」**
@@ -250,11 +257,9 @@ available_members: [ ...成员引用数组... ]
 
 ### 4. 创建 Agent → 停止点 ④
 
-先问清楚（缺了就问）：
+新 Agent 的名字用户已经说过了就不再问；没说过才问。成员绑定默认全部绑定，用户没有特别要求就不用提。
 
-- 新 Agent 的名字
-- 放到哪个项目、项目当前的版本号（`expected_revision`）——**不知道就问用户**
-- 哪些成员要一开始就放进 Agent 的工具列表（`initial_bindings`）
+**项目版本号不用问，也不要传。** `expected_revision` 这个参数留空，系统会自己取项目当前的版本。你不需要知道它是多少，用户也不需要去查。
 
 **「即将用模板 <template_id> 创建并启动 Agent「<名字>」。回复"确认创建"我就开始。」**
 
@@ -265,9 +270,9 @@ available_members: [ ...成员引用数组... ]
 | `name` | Agent 名字 |
 | `template_id` | 上一步返回的 |
 | `revision` | 上一步返回的 |
-| `expected_revision` | 项目当前版本号 |
 | `desired_state` | `running` |
-| `initial_bindings` | 要绑定的成员全名数组 |
+
+`expected_revision` 和 `initial_bindings` 都省略不传。
 
 ### 5. 交付
 
@@ -300,13 +305,16 @@ available_members: [ ...成员引用数组... ]
 | `draft_not_found` | `draft_id` 不对，回到最近一次成功的那一步重新拿 |
 | `reserved_namespace` | 用户用了 `ghrah` 或 `mcp`，请他换一个命名空间 |
 | `version_conflict` | 这个版本号已经装过且内容不同，请用户换一个版本号 |
+| `unknown_endpoint` | 用户给的模型端点名不存在。把错误里列出的可用端点告诉用户，请他选一个。不要自己改大小写去试 |
+| `endpoint_unresolved` | 没给端点名，系统也没能读到你自己在用的端点。把错误里列出的可用端点告诉用户，请他指定一个 |
 | 校验连续 3 次失败 | 停下来，把所有失败原因列给用户 |
 | 不确定该不该继续 | 停下来问用户。宁可多问一次，不要擅自往下做 |
 
 ## 不要做的事
 
 - 不要在用户确认 Spec 之前调用任何 `author_*` 工具
-- 不要替用户决定模型端点、项目版本号这类你不知道的信息
+- 不要问用户模型端点和项目版本号，也不要自己编一个填进去。端点默认沿用你自己的，版本号默认不传
+- 不要在用户没说要换模型时，往 `model` 里填任何 `endpoint_name`
 - 不要自己写或改 Operation 的代码
 - 不要在一个停止点没有得到回复就走到下一个
 - 不要把「确认 Spec」当成「确认安装」

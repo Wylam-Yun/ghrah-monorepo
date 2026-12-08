@@ -15,6 +15,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from agentconf import AgentsConfig
 from ghrah.protocol.agent_control import AgentTemplateCreateRequest
 from pydantic import ValidationError
 
@@ -63,6 +64,17 @@ def _fail(message: str, code: str) -> dict[str, Any]:
     return {"success": False, "data": None, "error": message, "code": code}
 
 
+def _endpoint_names(config: Any) -> list[str]:
+    """实例里已登记的模型端点名（原样，区分大小写）。"""
+    path = getattr(config, "agentconf_db_path", None)
+    try:
+        cfg = AgentsConfig(path) if path else AgentsConfig()
+        return [item.name for item in cfg.list_model_endpoints()]
+    except Exception:  # noqa: BLE001 - 目录读不到时按「无法核实」处理，不中断命令
+        logger.warning("ability creator: 读取模型端点目录失败", exc_info=True)
+        return []
+
+
 class AbilityCreatorUnit(SubjectUnit):
     """构造工作流的宿主侧命令面。"""
 
@@ -71,6 +83,7 @@ class AbilityCreatorUnit(SubjectUnit):
         self._ctx: Any | None = None
         self._templates: AgentTemplateService | None = None
         self._service: CreatorService | None = None
+        self._catalog: Any | None = None
         install_root = getattr(getattr(config, "ability", None), "install_root", None)
         data_dir = Path(getattr(getattr(config, "persistence", None), "db_path", "")).parent
         self._draft_root = data_dir / "ability-creator" if data_dir.name else Path()
@@ -97,6 +110,7 @@ class AbilityCreatorUnit(SubjectUnit):
         if store is None:
             raise RuntimeError("AbilityCreatorUnit requires the agent template store")
         self._templates = AgentTemplateService(store)
+        self._catalog = ctx.get(CORE_CATALOG_SERVICE.name)
         self._service = CreatorService(draft_root=self._draft_root, install_root=self._install_root)
         logger.info(
             "ability creator commands mounted (draft_root=%s, install_root=%s)",
@@ -107,7 +121,22 @@ class AbilityCreatorUnit(SubjectUnit):
     async def stop(self) -> None:
         self._service = None
         self._templates = None
+        self._catalog = None
         self._ctx = None
+
+    async def _endpoint_of(self, agent_id: str) -> str | None:
+        """读某个 Agent 生效的模型端点名；读不到返回 ``None``。
+
+        配置权威在 Core 的实例快照，Subject 不持有模型配置，只能经目录服务回读。
+        """
+        if not agent_id or self._catalog is None:
+            return None
+        try:
+            view = await self._catalog.agents.config(agent_id=agent_id)
+        except Exception:  # noqa: BLE001 - 回读失败按「不知道」处理，由调用方决定怎么兜底
+            logger.warning("ability creator: 读取 Agent %s 的模型端点失败", agent_id, exc_info=True)
+            return None
+        return getattr(getattr(view, "model", None), "endpoint_name", None) or None
 
     async def handle_command(
         self,
@@ -128,10 +157,54 @@ class AbilityCreatorUnit(SubjectUnit):
             "ability_creator_package_install": self.service.install,
             "ability_creator_validate": self.service.validate,
         }
+        if command == "ability_creator_template_render":
+            settled = await self._settle_endpoint(payload)
+            if isinstance(settled, dict):
+                return settled
         try:
-            return _ok(dict(await handlers[command](payload)))
+            data = dict(await handlers[command](payload))
         except CreatorError as error:
             return _fail(error.message, error.code)
+        if command == "ability_creator_template_render":
+            # 继承是本单元做的，服务层不知道；把结果带回给调用方。
+            data["endpoint_inherited"] = bool(payload.get("endpoint_inherited"))
+        return _ok(data)
+
+    async def _settle_endpoint(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """确定模板要用的模型端点名，写回 ``payload``；有问题时返回失败回执。
+
+        规则（用户 2026-12-08 决定）：
+
+        - 没给 ``endpoint_name``：继承调用方 Agent 自己在用的端点。构造 Agent 用什么，
+          它造出来的业务 Agent 就用什么，不必让用户报一个名字。
+        - 给了：必须是实例里已登记的名字（区分大小写）。不对就拦在渲染之前，并列出
+          可用的名字——否则会建出一个「显示在线、但一条消息都收不了」的 Agent。
+        """
+        template = payload.get("template")
+        model = template.get("model") if isinstance(template, dict) else None
+        if not isinstance(template, dict) or not isinstance(model, dict):
+            return None  # 形状问题交给服务层的 Spec 校验去报
+        given = model.get("endpoint_name")
+        known = _endpoint_names(self._config)
+        if given is None or (isinstance(given, str) and not given.strip()):
+            caller = str(payload.get("caller_agent_id") or "")
+            inherited = await self._endpoint_of(caller)
+            if inherited is None:
+                return _fail(
+                    "模板没有指定模型端点，也没能读到当前 Agent 使用的端点。"
+                    f"请在 model.endpoint_name 里指定一个；可用的有：{known or '（读不到）'}",
+                    "endpoint_unresolved",
+                )
+            model["endpoint_name"] = inherited
+            payload["endpoint_inherited"] = True
+            return None
+        if known and given not in known:
+            return _fail(
+                f"模型端点 {given!r} 不存在（端点名区分大小写）。可用的端点：{known}。"
+                "请改成其中一个；或者不填，直接沿用当前 Agent 的端点。",
+                "unknown_endpoint",
+            )
+        return None
 
     async def _create_template(self, payload: dict[str, Any]) -> dict[str, Any]:
         """登记模板：形状由协议模型校验，落库走现成的模板服务。"""

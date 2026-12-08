@@ -3,7 +3,7 @@ schema_version: '2'
 identity:
   namespace: local
   name: ability_creator
-  version: 0.1.1
+  version: 0.1.2
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
@@ -11,7 +11,7 @@ members:
   name: ability_creator
   member: local.ability_creator.author_operation
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -85,12 +85,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/author_operation.py
+    path: local/ability_creator/0.1.2/operations/author_operation.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_skill
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -165,19 +165,19 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/author_skill.py
+    path: local/ability_creator/0.1.2/operations/author_skill.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_template
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Author Template
-    description: 把 Agent Template Spec 渲染成标准模板请求体（不保存）。必须包含 ghrah.core.conversation 和 ghrah.core.end_task 两个控制成员，max_iterations 必须是正整数。返回完整请求体，供用户确认后交给 save_template。
+    description: 把 Agent Template Spec 渲染成标准模板请求体（不保存）。必须包含 ghrah.core.conversation 和 ghrah.core.end_task 两个控制成员，max_iterations 必须是正整数。model.endpoint_name 可以不填，不填就沿用当前 Agent 自己在用的模型端点；填了则必须是实例里已登记的名字（区分大小写），不存在会被拦下并列出可用的。返回完整请求体，供用户确认后交给 save_template。
     input_schema:
       additionalProperties: false
       properties:
@@ -187,7 +187,7 @@ members:
           type: object
         model:
           additionalProperties: true
-          description: endpoint_name 与可选 model_overrides
+          description: 可含 endpoint_name（可省略，省略则沿用当前 Agent 的端点）与可选 model_overrides
           type: object
         prompt:
           additionalProperties: true
@@ -225,6 +225,10 @@ members:
             additionalProperties: true
             type: object
           type: array
+        endpoint_inherited:
+          default: false
+          description: 端点名是否为沿用当前 Agent 的，而不是调用方给的
+          type: boolean
       required:
       - template
       - passed
@@ -243,12 +247,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/author_template.py
+    path: local/ability_creator/0.1.2/operations/author_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.build_package
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -296,12 +300,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/build_package.py
+    path: local/ability_creator/0.1.2/operations/build_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.create_draft
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -368,12 +372,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/create_draft.py
+    path: local/ability_creator/0.1.2/operations/create_draft.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.install_package
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -433,19 +437,19 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/install_package.py
+    path: local/ability_creator/0.1.2/operations/install_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.instantiate_agent
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Instantiate Agent
-    description: 用已登记的模板创建业务 Agent。需要模板的 template_id 与 revision、新 Agent 的名字，以及项目当前版本号 expected_revision。返回 agent_id。会改变项目状态，需要用户确认后调用。
+    description: 用已登记的模板创建业务 Agent。需要模板的 template_id 与 revision、新 Agent 的名字。返回 agent_id。会改变项目状态，需要用户确认后调用。expected_revision 一般不要传：不传时由系统取项目的当前版本，不会因为版本号过期而失败。
     input_schema:
       additionalProperties: false
       properties:
@@ -462,9 +466,12 @@ members:
           minimum: 1
           type: integer
         expected_revision:
-          description: 项目当前版本号
-          minimum: 0
-          type: integer
+          anyOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+          default: null
+          description: 项目版本号，用于防止在过期的项目状态上写入。省略时系统自动取项目当前版本，推荐省略。
         desired_state:
           default: running
           description: 期望运行态
@@ -484,7 +491,6 @@ members:
       - name
       - template_id
       - revision
-      - expected_revision
       type: object
     output_schema:
       additionalProperties: false
@@ -518,12 +524,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/instantiate_agent.py
+    path: local/ability_creator/0.1.2/operations/instantiate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.save_template
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -574,12 +580,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/save_template.py
+    path: local/ability_creator/0.1.2/operations/save_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.validate_artifact
   type: operation
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -640,12 +646,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.1/operations/validate_artifact.py
+    path: local/ability_creator/0.1.2/operations/validate_artifact.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.ability-creation-workflow
   type: skill
-  version: 0.1.1
+  version: 0.1.2
   ability_type: external
   axes:
     visible: true
@@ -656,7 +662,7 @@ members:
     tags:
     - ability_creator
     - workflow
-    path: local/ability_creator/0.1.1/skills/ability-creation-workflow/SKILL.md
+    path: local/ability_creator/0.1.2/skills/ability-creation-workflow/SKILL.md
     media_type: text/markdown
     assets: {}
     references: {}

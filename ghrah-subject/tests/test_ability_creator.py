@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from agentconf import AgentsConfig
 from ghrah.ability.access.backends import admission_for
 from ghrah.ability.access.startup import _instance_id
 from ghrah.ability.package.generate import check
@@ -596,3 +597,257 @@ def test_workflow_skill_builds_before_it_validates() -> None:
         assert steps.index(build_rows[0]) < steps.index(validate_rows[0]), (
             f"{section}: 技能要求先校验后构建，但校验依赖构建生成的索引"
         )
+
+
+# ───────────────────────── 端点继承与项目版本号 ─────────────────────────
+#
+# 背景（2026-12-08 真机）：构造 Agent 让用户报「模型端点名」和「项目版本号」。
+# 用户报的 GLM-5.4 大小写不对，建出的 Agent 显示在线却一条消息都收不了；
+# 版本号则因为项目活动频繁，用户查到的值转眼就过期。这两样本不该让用户管。
+
+
+class _Catalog:
+    """假的 Core 目录：只实现 agents.config。"""
+
+    def __init__(self, endpoints: dict[str, str]) -> None:
+        self._endpoints = endpoints
+
+    @property
+    def agents(self) -> _Catalog:
+        return self
+
+    async def config(self, *, agent_id: str) -> SimpleNamespace:
+        name = self._endpoints.get(agent_id)
+        return SimpleNamespace(model=SimpleNamespace(endpoint_name=name))
+
+
+class _ContextWithCatalog(_Context):
+    def __init__(self, store: TemplateStore, catalog: Any) -> None:
+        super().__init__(store)
+        self._catalog = catalog
+
+    def get(self, name: str) -> Any:
+        if name == "core.catalog":
+            return self._catalog
+        return super().get(name)
+
+
+def _template_payload(model: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    control = [
+        {
+            "namespace": "ghrah",
+            "name": "core",
+            "member": "ghrah.core.conversation",
+            "type": "operation",
+            "version": None,
+            "ability_type": "kernel",
+        },
+        {
+            "namespace": "ghrah",
+            "name": "core",
+            "member": "ghrah.core.end_task",
+            "type": "operation",
+            "version": None,
+            "ability_type": "kernel",
+        },
+    ]
+    template = {
+        "metadata": {"namespace": "wylam", "name": "ppt", "title": "PPT"},
+        "model": model,
+        "prompt": {"system_prompt": "你做 PPT。"},
+        "context_policy": {"max_iterations": 30},
+        "available_members": control,
+    }
+    return {"template": template, **extra}
+
+
+@pytest.fixture
+async def unit_with_catalog(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[AbilityCreatorUnit, CommandContext, TemplateStore]]:
+    """挂了假 Core 目录的单元，端点目录是一个只含 glm-5.4 的临时库。
+
+    端点目录用真实的临时库而不是替换内部函数：这样夹具不依赖任何「新代码才有的
+    名字」，同一份测试在修复前后都能初始化，反向验证时看到的才是断言失败。
+    """
+    agentconf_db = tmp_path / "agentconf.db"
+    catalog = AgentsConfig(str(agentconf_db))
+    provider = catalog.create_provider(
+        "acme", "openai_compatible", "https://example.invalid/v1", api_key=None
+    )
+    catalog.create_model_endpoint(provider.name, "glm-5.4", "glm-5.4", "openai")
+    config = SimpleNamespace(
+        ability=SimpleNamespace(install_root=str(tmp_path / "ability")),
+        persistence=SimpleNamespace(db_path=str(tmp_path / "data" / "subject.db")),
+        agentconf_db_path=str(agentconf_db),
+    )
+    store = TemplateStore(config.persistence.db_path)
+    await store.start()
+    try:
+        creator = AbilityCreatorUnit(config)
+        await creator.init(_ContextWithCatalog(store, _Catalog({"builder-1": "glm-5.4"})))
+        yield creator, CommandContext(CommandSource.CORE, "req-1", None, None), store
+    finally:
+        await store.stop()
+
+
+async def test_template_inherits_the_calling_agents_endpoint_when_none_is_given(
+    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """没给端点名：沿用调用方 Agent 自己在用的，不让用户报。
+
+    修复前：``model`` 里没有 endpoint_name 会直接渲染出一个没有模型的模板，
+    保存能过，但建出的 Agent 起不来。
+    """
+    creator, ctx, _ = unit_with_catalog
+    receipt = await creator.handle_command(
+        "ability_creator_template_render",
+        _template_payload({}, caller_agent_id="builder-1"),
+        ctx,
+    )
+    assert receipt["success"], receipt
+    data = receipt["data"]
+    assert data["template"]["model"]["endpoint_name"] == "glm-5.4"
+    assert data["endpoint_inherited"] is True
+
+
+async def test_unknown_endpoint_is_rejected_before_rendering_with_the_available_ones_listed(
+    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """给了端点名但实例里没有（含大小写不对）：渲染前拦住，并列出可用的。
+
+    修复前：不校验，GLM-5.4 能一路保存并建出 Agent，直到给它发消息才报
+    「model_endpoints 资源未找到」。
+    """
+    creator, ctx, _ = unit_with_catalog
+    receipt = await creator.handle_command(
+        "ability_creator_template_render",
+        _template_payload({"endpoint_name": "GLM-5.4"}, caller_agent_id="builder-1"),
+        ctx,
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "unknown_endpoint"
+    # 错误里要能让用户直接看到能填什么，并且点明区分大小写
+    assert "glm-5.4" in receipt["error"]
+    assert "GLM-5.4" in receipt["error"]
+    assert "大小写" in receipt["error"]
+
+
+async def test_a_valid_endpoint_name_is_kept_as_given(
+    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """用户明确指定且名字正确：原样采用，不算继承。"""
+    creator, ctx, _ = unit_with_catalog
+    receipt = await creator.handle_command(
+        "ability_creator_template_render",
+        _template_payload({"endpoint_name": "glm-5.4"}, caller_agent_id="builder-1"),
+        ctx,
+    )
+    assert receipt["success"], receipt
+    assert receipt["data"]["template"]["model"]["endpoint_name"] == "glm-5.4"
+    assert receipt["data"]["endpoint_inherited"] is False
+
+
+async def test_missing_endpoint_and_unknown_caller_is_reported_not_guessed(
+    unit_with_catalog: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """既没给端点名、也读不到调用方的端点：明确报错并列出可用的，不编一个。"""
+    creator, ctx, _ = unit_with_catalog
+    receipt = await creator.handle_command(
+        "ability_creator_template_render",
+        _template_payload({}, caller_agent_id="nobody"),
+        ctx,
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "endpoint_unresolved"
+    assert "glm-5.4" in receipt["error"]
+
+
+def test_instantiate_agent_does_not_require_a_project_version() -> None:
+    """``expected_revision`` 可省略。
+
+    修复前它是必填，而且不传时代码里填的是 0——0 会被当成「以为是第 0 版」
+    去比对，永远冲突，所以只能让用户去查一个随时在变的数字。
+    """
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location(
+        "_creator_instantiate", PACKAGE / "operations" / "instantiate_agent.py"
+    )
+    assert spec is not None and spec.loader is not None
+    sys.path.insert(0, str(PACKAGE / "operations"))
+    try:
+        module = _ilu.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(PACKAGE / "operations"))
+    schema = module.Input.model_json_schema()
+    assert "expected_revision" not in schema.get("required", [])
+
+
+def test_instantiate_agent_omits_the_version_so_the_host_takes_the_current_one() -> None:
+    """不传版本号时，发给宿主的载荷里不能有 expected_version，更不能是 0。"""
+    import asyncio
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location(
+        "_creator_instantiate2", PACKAGE / "operations" / "instantiate_agent.py"
+    )
+    assert spec is not None and spec.loader is not None
+    sys.path.insert(0, str(PACKAGE / "operations"))
+    try:
+        module = _ilu.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(PACKAGE / "operations"))
+
+    sent: list[dict[str, Any]] = []
+
+    class _Port:
+        async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+            sent.append({"command": command, "payload": payload})
+            return {
+                "success": True,
+                "data": {"agent_id": "new-1", "agent_name": payload["agent"]["name"]},
+            }
+
+    call = SimpleNamespace(
+        identity=SimpleNamespace(project_id="proj-1", agent="builder-1"),
+        arguments={
+            "name": "PPT 制作助手",
+            "template_id": "tpl-1",
+            "revision": 1,
+            "desired_state": "running",
+        },
+    )
+    result = asyncio.run(module.execute(call, SimpleNamespace(get=lambda _k: _Port())))
+    assert result.outcome.value == "success"
+    assert sent[0]["command"] == "project_add_agent"
+    assert "expected_version" not in sent[0]["payload"]
+
+
+def test_workflow_skill_no_longer_makes_the_user_supply_endpoint_or_version() -> None:
+    """技能文本不能再去要端点名和项目版本号——工具支持了「不填」，文本也得跟上。
+
+    此前两次 bug 都是「代码对了、写给模型看的说明没改」，这条把两者钉在一起。
+    """
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    # 不许再出现「让用户报」的指令
+    for banned in (
+        "不知道就问用户",
+        "不能猜",
+        "不要替用户决定模型端点",
+        "项目当前的版本号（`expected_revision`）",
+    ):
+        assert banned not in text, f"技能文本仍在让用户提供：{banned!r}"
+    # 要明确写出新的默认行为
+    assert "模型端点不用问" in text
+    assert "项目版本号不用问" in text
+    assert "model:            {}" in text
+    # 参数表里不该再把 expected_revision 列为要填的项
+    table_rows = [line for line in text.splitlines() if line.startswith("| `expected_revision`")]
+    assert table_rows == [], table_rows

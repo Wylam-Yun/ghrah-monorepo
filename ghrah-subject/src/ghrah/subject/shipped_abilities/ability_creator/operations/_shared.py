@@ -29,6 +29,15 @@ def project_id_or_failure(call: Any) -> str | ActionResult:
     return project_id
 
 
+def caller_agent_id(call: Any) -> str:
+    """调用方 Agent 的稳定标识，取自受信身份而不是工具参数。
+
+    模型在工具参数里填不了这个值，所以宿主可以拿它去读「这个 Agent 在用哪个
+    模型端点」。读不到时返回空串，由宿主决定怎么兜底。
+    """
+    return getattr(getattr(call, "identity", None), "agent", "") or ""
+
+
 def port_or_failure(services: Any) -> Any | ActionResult:
     """取 HOST_COMMAND_PORT；未接线时返回 FAILURE（不抛异常）。"""
     port = services.get(HOST_COMMAND_PORT) if services is not None else None
