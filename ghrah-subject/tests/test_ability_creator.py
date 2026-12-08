@@ -227,12 +227,33 @@ def test_skill_markdown_has_valid_frontmatter() -> None:
         ({"description": "  "}, "description"),
         ({"description": "长" * 1025}, "description"),
         ({"body": ""}, "body"),
+        ({"title": "长" * 129}, "title"),
+        ({"title": 123}, "title"),
     ],
 )
 def test_skill_spec_rejects_invalid_input(patch: dict[str, Any], path: str) -> None:
     with pytest.raises(ArtifactError) as caught:
         render_skill_markdown({**SKILL_SPEC, **patch})
     assert caught.value.path == path
+
+
+@pytest.mark.parametrize("title", ["", None, "   "])
+def test_skill_title_is_optional_and_falls_back_to_key(title: Any) -> None:
+    """``title`` 省略或留空都表示用 key 当标题。
+
+    包内 Operation 把 ``title`` 的缺省值定为空串，所以宿主侧收到的是 ``""`` 而不是
+    缺键。这里覆盖空串、空白串和 ``None`` 三种「没给标题」的形态。
+    """
+    meta = yaml.safe_load(
+        render_skill_markdown({**SKILL_SPEC, "title": title})[4:].split("\n---\n", 1)[0]
+    )
+    assert meta["metadata"]["title"] == SKILL_SPEC["key"]
+
+
+def test_skill_title_can_be_omitted_entirely() -> None:
+    spec = {k: v for k, v in SKILL_SPEC.items() if k != "title"}
+    meta = yaml.safe_load(render_skill_markdown(spec)[4:].split("\n---\n", 1)[0])
+    assert meta["metadata"]["title"] == SKILL_SPEC["key"]
 
 
 def test_operation_is_rendered_from_a_fixed_recipe_only() -> None:
@@ -514,4 +535,64 @@ def test_creator_service_builds_a_real_package(tmp_path: Path) -> None:
         installed = await service.install({"draft_id": draft_id})
         assert installed["full_name"] == "demo.triage"
 
+        asyncio.run(run())
+
+
+def test_creator_service_tells_the_model_to_build_before_validating(tmp_path: Path) -> None:
+    """没构建就校验时，提示要写明下一步调 build_package，不能只甩一段索引 diff。
+
+    工作流技能曾经把校验排在构建前面，模型照做就会在这里失败并去改 Spec。
+    """
+    import asyncio
+
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+
+    async def run() -> None:
+        draft = await service.create_draft({"package": PACKAGE_SPEC})
+        draft_id = draft["draft_id"]
+        await service.write_skill({"draft_id": draft_id, "skill": SKILL_SPEC})
+        early = await service.validate(
+            {"draft_id": draft_id, "artifact_type": "skill", "member_key": SKILL_SPEC["key"]}
+        )
+        assert early["passed"] is False
+        failed = next(item for item in early["checks"] if item["name"] == "strict_build")
+        assert "build_package" in failed["detail"]
+        # 成员文件确实已经写好，只是索引没生成
+        assert next(i for i in early["checks"] if i["name"] == "member_present")["ok"]
+        await service.write_manifest({"draft_id": draft_id})
+        late = await service.validate(
+            {"draft_id": draft_id, "artifact_type": "skill", "member_key": SKILL_SPEC["key"]}
+        )
+        assert late["passed"], late
+
     asyncio.run(run())
+
+
+def test_workflow_skill_builds_before_it_validates() -> None:
+    """技能文本里的调用顺序必须是构建在 校验前面，和服务层的实际要求一致。
+
+    服务层的校验检查的是包索引，索引由构建生成。端到端测试用的是正确顺序，所以
+    技能文本写反时测试照样全绿——这条断言把两者钉在一起。
+    """
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for section in ("## 做 Skill", "## 做 Operation"):
+        start = text.index(section)
+        end = text.index("### 4. 看校验结果", start)
+        steps = text[start:end]
+        build_rows = [
+            line
+            for line in steps.splitlines()
+            if line.startswith("|") and "`build_package`" in line
+        ]
+        validate_rows = [
+            line
+            for line in steps.splitlines()
+            if line.startswith("|") and "`validate_artifact`" in line
+        ]
+        assert len(build_rows) == 1, section
+        assert len(validate_rows) == 1, section
+        assert steps.index(build_rows[0]) < steps.index(validate_rows[0]), (
+            f"{section}: 技能要求先校验后构建，但校验依赖构建生成的索引"
+        )

@@ -91,16 +91,21 @@ metadata:
 | --- | --- | --- |
 | 1 | `create_draft` | `namespace`、`name`、`version`、`title`、`description` |
 | 2 | `author_skill` | `draft_id`（上一步返回的）、`key`、`description`、`title`、`tags`、`body` |
-| 3 | `validate_artifact` | `draft_id`、`artifact_type`=`skill`、`member_key` |
+| 3 | `build_package` | `draft_id` |
+| 4 | `validate_artifact` | `draft_id`、`artifact_type`=`skill`、`member_key` |
 
-**注意**：如果这个包之前已经建过草稿（例如先做了 Skill 再做 Operation），不要重复调用 `create_draft`，沿用同一个 `draft_id`。
+**必须先 `build_package` 再 `validate_artifact`**：校验检查的是包索引，索引由构建生成。跳过构建直接校验，会得到「成员索引不是最新的」，这不是产物有问题。
+
+**注意**：如果这个包之前已经建过草稿（例如先做了 Skill 再做 Operation），不要重复调用 `create_draft`，沿用同一个 `draft_id`。每新增或修改一个成员，都要重新 `build_package` 一次。
 
 ### 4. 看校验结果
 
 `validate_artifact` 返回 `passed` 和 `checks`。每个 check 有 `name`、`ok`、`detail`。
 
 - **`passed` 为 true**：把结果告诉用户，进入下一步。
-- **`passed` 为 false**：把每个失败的 check 的 `detail` 原样告诉用户，说明是哪里不合规，然后修改 Spec 重新调用 `author_skill`，再调一次 `validate_artifact`。**最多重试 3 次**，3 次仍失败就停下来，把失败原因交给用户。
+- **`passed` 为 false**：先看失败的 `detail`。
+  - `detail` 说「成员索引不是最新的」：调用 `build_package`，再重新校验。这不算重试次数，也不要改 Spec。
+  - 其他失败：把每个失败的 check 的 `detail` 原样告诉用户，说明是哪里不合规，然后修改 Spec 重新调用 `author_skill` → `build_package` → `validate_artifact`。**最多重试 3 次**，3 次仍失败就停下来，把失败原因交给用户。
 
 ### 5. 安装 → 停止点 ③
 
@@ -108,12 +113,7 @@ metadata:
 
 **「Skill 已通过校验。安装后它会出现在实例的能力目录里，可以被 Agent 模板引用。回复"确认安装"我就安装；只想先看看可以回复"先不装"。」**
 
-用户回复「确认安装」后，按顺序调用：
-
-| 顺序 | 工具 | 参数 |
-| --- | --- | --- |
-| 1 | `build_package` | `draft_id` |
-| 2 | `install_package` | `draft_id` |
+用户回复「确认安装」后，调用 `install_package`（参数 `draft_id`）。包已经构建过，不用再构建。
 
 用户回复「先不装」：告诉他草稿还在，以后随时可以装，然后结束。
 
@@ -177,11 +177,14 @@ metadata:
 | --- | --- | --- |
 | 1 | `create_draft` | 和 Skill 同一个包时**不要重复调用** |
 | 2 | `author_operation` | `draft_id`、`key`、`recipe`、`title`、`summary`、`tags` |
-| 3 | `validate_artifact` | `draft_id`、`artifact_type`=`operation`、`member_key` |
+| 3 | `build_package` | `draft_id` |
+| 4 | `validate_artifact` | `draft_id`、`artifact_type`=`operation`、`member_key` |
+
+和 Skill 一样，**必须先 `build_package` 再 `validate_artifact`**。
 
 ### 4. 看校验结果
 
-和 Skill 一样：`passed` 为 true 继续；为 false 就把失败的 `detail` 告诉用户，改 Spec 重试，最多 3 次。
+和 Skill 一样：`passed` 为 true 继续；`detail` 说「成员索引不是最新的」就先 `build_package` 再校验；其他失败就把 `detail` 告诉用户，改 Spec 后按 `author_operation` → `build_package` → `validate_artifact` 重来，最多 3 次。
 
 Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的工具能被 ghrah 正确加载。这一项失败通常说明配方参数有问题。
 
@@ -189,7 +192,7 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 
 **「Operation 已通过校验。安装后业务 Agent 就能调用它。回复"确认安装"我就安装；只想先看看可以回复"先不装"。」**
 
-用户确认后调用 `build_package` → `install_package`。
+用户确认后调用 `install_package`（参数 `draft_id`）。包已经构建过，不用再构建。
 
 ### 6. 交付
 

@@ -23,7 +23,13 @@ from typing import Any
 
 from ghrah.ability.loading.ability_schema import parse_definition
 from ghrah.ability.loading.manifest_fields import ManifestValidationError
-from ghrah.ability.package.generate import BuildError, build, check, header_from_text
+from ghrah.ability.package.generate import (
+    BuildError,
+    IndexMismatchError,
+    build,
+    check,
+    header_from_text,
+)
 from ghrah.ability.package.installer import AbilityInstaller, InstallerError
 from ghrah.ability.package.provider import validate_source_tree
 
@@ -246,6 +252,19 @@ class CreatorService:
     def _validate_build(self, root: Path, checks: list[dict[str, Any]]) -> None:
         try:
             check(root)
+        except IndexMismatchError:
+            # 索引过期不是产物有问题：成员文件已经写好，只差 build_package 重新生成索引。
+            # 单独给一句能照着做的提示，不把整段 diff 甩给模型。
+            checks.append(
+                {
+                    "name": "strict_build",
+                    "ok": False,
+                    "detail": (
+                        "成员索引不是最新的：请先调用 build_package（参数 draft_id），"
+                        "再重新调用 validate_artifact。不要修改 Spec。"
+                    ),
+                }
+            )
         except Exception as error:  # noqa: BLE001 - 逐项回传失败原因，不中断其余检查
             checks.append({"name": "strict_build", "ok": False, "detail": str(error)[:2000]})
         else:

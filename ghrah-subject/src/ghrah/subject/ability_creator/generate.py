@@ -86,14 +86,33 @@ def _optional_str_list(spec: Mapping[str, Any], key: str, *, max_items: int = 32
 # ─────────────────────────────── Skill ───────────────────────────────
 
 
+def _skill_title(spec: Mapping[str, Any]) -> str:
+    """Skill 的展示标题；没给或只给了空白时回落成 key。
+
+    校验与渲染都用这一个函数取标题，保证「校验放行的，渲染一定能正确处理」。
+    包内 Operation 把 ``title`` 的缺省值定为空串，所以宿主侧收到的是 ``""`` 而不是
+    缺键，判断「有没有给标题」不能只看键在不在或值是不是 ``None``。
+    """
+    title = spec.get("title")
+    if isinstance(title, str) and title.strip():
+        return title
+    return str(spec["key"])
+
+
 def validate_skill_spec(spec: Mapping[str, Any]) -> None:
-    """校验 Skill Spec 的形状；不合法即抛 :class:`ArtifactError`。"""
+    """校验 Skill Spec 的形状；不合法即抛 :class:`ArtifactError`。
+
+    ``title`` 可省略：省略、``None``、空串或纯空白都表示「用 key 当标题」。
+    """
     key = spec.get("key")
     if not isinstance(key, str) or not SKILL_KEY_PATTERN.fullmatch(key) or len(key) > 64:
         raise ArtifactError("key", "须为小写字母或数字、以单个连字符分段，且不超过 64 字符")
     _require_str(spec, "description", max_length=DESCRIPTION_MAX_CHARS)
-    if "title" in spec and spec["title"] is not None:
-        _require_str({"title": spec["title"]}, "title", max_length=128)
+    title = spec.get("title")
+    if title is not None and not isinstance(title, str):
+        raise ArtifactError("title", "必须是字符串")
+    if isinstance(title, str) and len(title) > 128:
+        raise ArtifactError("title", f"长度 {len(title)} 超过上限 128")
     _optional_str_list(spec, "tags", max_items=16)
     _require_str(spec, "body")
 
@@ -101,7 +120,7 @@ def validate_skill_spec(spec: Mapping[str, Any]) -> None:
 def render_skill_markdown(spec: Mapping[str, Any]) -> str:
     """把 Skill Spec 渲染成 ``SKILL.md`` 全文（frontmatter + 正文）。"""
     validate_skill_spec(spec)
-    title = spec.get("title") or spec["key"]
+    title = _skill_title(spec)
     tags = _optional_str_list(spec, "tags", max_items=16)
     description = " ".join(spec["description"].split())
     lines: list[str] = [
