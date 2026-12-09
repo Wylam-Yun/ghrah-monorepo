@@ -15,8 +15,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
+import time
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -370,6 +373,98 @@ class CreatorService:
 
     # ───────────────────────── 安装 ─────────────────────────
 
+    # ───────────────────────── 草稿文件读写（HTTP 薄路由的服务层）─────────────────────────
+
+    def _draft_file(self, draft_id: str, rel_path: str) -> Path:
+        """把草稿内相对路径解析成绝对路径；越界、绝对路径与 ``..`` 一律拒绝。
+
+        符号链接逃逸由 ``resolve`` 后的包含检查兜底（对齐 artifact_control 的规则）。
+        """
+        root = self._draft_dir(draft_id)
+        value = (rel_path or "").strip().replace("\\", "/")
+        if (
+            not value
+            or "\x00" in value
+            or value.startswith("/")
+            or (len(value) > 1 and value[1] == ":")
+        ):
+            raise CreatorError("invalid_path", "只接受草稿内的相对路径", path="path")
+        parts = [part for part in value.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise CreatorError("invalid_path", "路径不允许包含 ..", path="path")
+        target = (root / Path(*parts)).resolve()
+        if target != root and root not in target.parents:
+            raise CreatorError("invalid_path", "路径逃出草稿目录", path="path")
+        return target
+
+    async def read_draft_file(self, draft_id: str, rel_path: str) -> str:
+        """读草稿内一个文本文件（UTF-8）；不存在 404、二进制 415。"""
+        target = self._draft_file(draft_id, rel_path)
+        if not target.is_file():
+            raise CreatorError("file_not_found", f"文件不存在: {rel_path}", path="path")
+        try:
+            blob = target.read_bytes()
+        except OSError as error:
+            raise CreatorError("file_not_found", f"文件不可读: {error}", path="path") from error
+        if b"\x00" in blob:
+            raise CreatorError("binary_file", "二进制文件不支持文本读取", path="path")
+        try:
+            return blob.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise CreatorError("binary_file", "不是 UTF-8 文本文件", path="path") from error
+
+    async def write_draft_file(self, draft_id: str, rel_path: str, content: str) -> bool:
+        """覆盖写草稿内一个文件；写前把旧内容备份进 ``.history/``。
+
+        备份位置：``<草稿>/.history/<原相对路径>.<unix 时间戳>``——目录结构与原路径
+        一致，人肉可找。``.history`` 内部不允许直接写（它是备份区，不是工作区）。
+
+        Returns:
+            是否发生了备份（目标已存在）。
+        """
+        target = self._draft_file(draft_id, rel_path)
+        root = self._draft_dir(draft_id)
+        relative = target.relative_to(root).as_posix()
+        if relative == ".history" or relative.startswith(".history/"):
+            raise CreatorError("invalid_path", ".history 是备份区，不允许写入", path="path")
+        backed_up = False
+        if target.exists():
+            stamp = int(time.time())
+            backup = root / ".history" / f"{relative}.{stamp}"
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_bytes(target.read_bytes())
+            backed_up = True
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+        return backed_up
+
+    # ───────────────────────── 交付物导出（zip 组装，只读）─────────────────────────
+
+    def build_package_archive(self, namespace: str, name: str, version: str) -> bytes:
+        """把安装根里某个已装版本打成 zip：条目在根目录（``ability.yaml`` 在 zip 根）。
+
+        布局与上传导入的消费格式一致——解包后 ``operations/``/``skills/`` 直接在
+        根下，入库规范化按根目录发现成员。
+        """
+        for label, value in (("namespace", namespace), ("name", name)):
+            if not re.fullmatch(r"[a-z][a-z0-9_-]*", value or ""):
+                raise CreatorError("invalid_request", f"{label} 非法: {value!r}", path=label)
+        if not _SEMVER.fullmatch(version or ""):
+            raise CreatorError("invalid_request", f"version 非法: {version!r}", path="version")
+        if self._install_root is None:
+            raise CreatorError("install_root_unavailable", "能力包安装根未配置")
+        slot = (self._install_root / namespace / name / version).resolve()
+        root = self._install_root.resolve()
+        if root not in slot.parents or not slot.is_dir():
+            raise CreatorError("package_not_found", f"包未安装: {namespace}.{name}@{version}")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(slot.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts:
+                    continue
+                archive.write(path, path.relative_to(slot).as_posix())
+        return buffer.getvalue()
+
     async def install(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """把构建好的草稿安装进安装根。"""
         root = self._draft_dir(str(payload.get("draft_id", "")))
@@ -411,3 +506,80 @@ class CreatorService:
                 for key in (*definition.operations, *definition.skills)
             ],
         }
+
+
+# ───────────────────────── Agent 整包导出（ghrah.agent-package）─────────────────────────
+
+#: 包身份段的合法形状（与 workbench ``agent-package.mjs`` 的 IDENTITY_SEGMENT 一致）。
+_IDENTITY_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def build_agent_bundle(document: Mapping[str, Any], revision: int) -> bytes:
+    """把一份模板文档打成 ``ghrah.agent-package`` zip（内存中组装，不落临时文件）。
+
+    布局严格照 ghrah-workbench-desktop 的既有消费格式（``electron/agent-package.mjs``
+    的 ``readAgentPackage``）：
+
+    - ``agent.yaml`` 在 zip 根：``format``/``schema_version``/``identity``/``title``/
+      ``description``/``members``/``dependencies``；物料型 Agent 不写 ``kind``
+      （解析器缺省即 material，与 workbench 测试夹具的物料形态一致）。
+    - ``AGENT_TEMPLATE.json`` 在 zip 根：模板库里的模板文档原样（metadata/model/
+      prompt/context_policy/available_members/permission_request/path_request）。
+    - ``dependencies`` 从 ``available_members`` 里 ``ability_type == "external"`` 且
+      带版本的成员推出 ``<namespace>.<name>@<version>``，去重排序；kernel 成员
+      不是包依赖，不列。外部成员缺版本时无法构成合法依赖声明，跳过（模板库
+      正常写出的成员恒带版本）。
+
+    模板没有自己的 semver——只有单调的修订号。包版本按 ``0.1.<revision-1>``
+    合成：首修订导出为 ``0.1.0``，每次存新修订导出的包版本单调上升，
+    与能力工坊「首版 0.1.0」的惯例对齐。
+
+    Args:
+        document: 模板文档（``record.config().document()`` 的形状）。
+        revision: 模板修订号（≥1）。
+
+    Returns:
+        zip 字节串。
+    """
+    metadata = document.get("metadata") or {}
+    namespace = str(metadata.get("namespace") or "")
+    name = str(metadata.get("name") or "")
+    if not _IDENTITY_SEGMENT.fullmatch(namespace) or not _IDENTITY_SEGMENT.fullmatch(name):
+        raise CreatorError("invalid_request", f"模板身份非法，无法导出: {namespace!r}.{name!r}")
+    version = f"0.1.{max(int(revision) - 1, 0)}"
+    dependencies = sorted(
+        {
+            f"{member['namespace']}.{member['name']}@{member['version']}"
+            for member in document.get("available_members") or []
+            if isinstance(member, Mapping)
+            and member.get("ability_type") == "external"
+            and member.get("version")
+        }
+    )
+    manifest = {
+        "format": "ghrah.agent-package",
+        "schema_version": "1",
+        "identity": {"namespace": namespace, "name": name, "version": version},
+        "title": str(metadata.get("title") or ""),
+        "description": str(metadata.get("description") or ""),
+        "members": [
+            {
+                "type": "agent-template",
+                "member": f"{namespace}.{name}",
+                "data": {
+                    "title": str(metadata.get("title") or ""),
+                    "path": "AGENT_TEMPLATE.json",
+                },
+            }
+        ],
+        "dependencies": dependencies,
+    }
+    import yaml  # 局部导入：导出是唯一用 yaml 写的路径，避免模块级硬依赖顺序问题
+
+    manifest_text = yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True)
+    document_text = json.dumps(dict(document), ensure_ascii=False, indent=2) + "\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("agent.yaml", manifest_text)
+        archive.writestr("AGENT_TEMPLATE.json", document_text)
+    return buffer.getvalue()

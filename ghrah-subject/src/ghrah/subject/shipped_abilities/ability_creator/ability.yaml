@@ -3,7 +3,7 @@ schema_version: '2'
 identity:
   namespace: local
   name: ability_creator
-  version: 0.1.5
+  version: 0.2.0
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
@@ -11,7 +11,7 @@ members:
   name: ability_creator
   member: local.ability_creator.author_operation
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -85,12 +85,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/author_operation.py
+    path: local/ability_creator/0.2.0/operations/author_operation.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_skill
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -165,12 +165,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/author_skill.py
+    path: local/ability_creator/0.2.0/operations/author_skill.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_template
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -247,12 +247,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/author_template.py
+    path: local/ability_creator/0.2.0/operations/author_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.build_package
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -300,12 +300,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/build_package.py
+    path: local/ability_creator/0.2.0/operations/build_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.create_draft
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -372,12 +372,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/create_draft.py
+    path: local/ability_creator/0.2.0/operations/create_draft.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.install_package
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -437,12 +437,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/install_package.py
+    path: local/ability_creator/0.2.0/operations/install_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.instantiate_agent
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -524,12 +524,166 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/instantiate_agent.py
+    path: local/ability_creator/0.2.0/operations/instantiate_agent.py
+- namespace: local
+  name: ability_creator
+  member: local.ability_creator.read_trace
+  type: operation
+  version: 0.2.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Read Trace
+    description: 读同一个项目里某个 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，给了 turn_id 时读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。判定测试用例时必须用它读被测 Agent 的轨迹逐条核对，读不到轨迹不能算通过。只读，不改变任何状态。
+    input_schema:
+      additionalProperties: false
+      properties:
+        agent_id:
+          description: 被测 Agent 的标识（创建结果里的 agent_id）
+          minLength: 1
+          type: string
+        turn_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 轮次 id；给了就读该轮的节点明细，不给就列最近的轮次
+        limit:
+          default: 5
+          description: 列轮次时是轮次条数，读明细时是节点条数
+          maximum: 20
+          minimum: 1
+          type: integer
+      required:
+      - agent_id
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        turns:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          default: null
+          description: list 模式：最近的轮次，新到旧
+        turn:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: detail 模式：该轮的视图（含统计）
+        nodes:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          default: null
+          description: detail 模式：该轮的节点明细
+      type: object
+    tags:
+    - ability_creator
+    - trace
+    effects: []
+    permissions: {}
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 30000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: local/ability_creator/0.2.0/operations/read_trace.py
+- namespace: local
+  name: ability_creator
+  member: local.ability_creator.recreate_agent
+  type: operation
+  version: 0.2.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Recreate Agent
+    description: 删除一个已有 Agent 并按指定模板修订重建：Agent 创建时钉在当时的模板修订上，用 update_template 改了模板之后必须重建才生效。重建会丢掉这个 Agent 的全部对话历史，新 Agent 以 running 状态启动。会改变项目状态，需要用户确认后调用。返回新 agent_id；如果旧 Agent 已删除但重建失败，会如实返回 removed_old=true 和失败原因。
+    input_schema:
+      additionalProperties: false
+      properties:
+        agent_id:
+          description: 要替换掉的旧 Agent 的 id
+          minLength: 1
+          type: string
+        name:
+          description: 新 Agent 的显示名
+          minLength: 1
+          type: string
+        template_id:
+          description: 模板 id
+          minLength: 1
+          type: string
+        revision:
+          description: 模板修订号（通常是刚存出来的新修订）
+          minimum: 1
+          type: integer
+        initial_bindings:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          default: null
+          description: 启动时绑定进模型上下文的成员全名；省略表示全部绑定
+      required:
+      - agent_id
+      - name
+      - template_id
+      - revision
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        agent_id:
+          description: 新 Agent 的 id
+          type: string
+        agent_name:
+          type: string
+        removed_old:
+          description: 旧 Agent 是否已删除（成功时恒为 true）
+          type: boolean
+      required:
+      - agent_id
+      - agent_name
+      - removed_old
+      type: object
+    tags:
+    - ability_creator
+    - agent
+    effects:
+    - project:agent-write
+    permissions:
+      require_hitl: true
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 120000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: local/ability_creator/0.2.0/operations/recreate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.save_template
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -580,12 +734,112 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/save_template.py
+    path: local/ability_creator/0.2.0/operations/save_template.py
+- namespace: local
+  name: ability_creator
+  member: local.ability_creator.update_template
+  type: operation
+  version: 0.2.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: Update Template
+    description: 修改已登记 Agent 模板并存为新修订：加/减 available_members 里的成员、调整成员的 visible/bind 两轴、改系统提示词都走它。expected_revision 填最近一次读到的修订号；返回 revision_conflict 说明有人先改了，重读模板拿新修订号再改。模板改了不影响已创建的 Agent——要生效须再用 recreate_agent 重建。会改变实例状态，需要用户确认后调用。
+    input_schema:
+      additionalProperties: false
+      properties:
+        template_id:
+          description: save_template 返回的模板 id
+          minLength: 1
+          type: string
+        expected_revision:
+          description: 最近一次读到的模板修订号；不一致会被拒绝，重读后再改
+          minimum: 1
+          type: integer
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 展示名；省略表示不改
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 说明；省略表示不改
+        model:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: 整组替换：endpoint_name 与可选 model_overrides；省略表示不改
+        prompt:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: 整组替换：system_prompt；省略表示不改
+        context_policy:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          default: null
+          description: 整组替换：max_iterations 等；省略表示不改
+        available_members:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          default: null
+          description: 整组替换：成员引用数组，每项含 namespace/name/member/type/version/ability_type；省略表示不改。注意是整组替换：要加减成员必须带上完整数组
+      required:
+      - template_id
+      - expected_revision
+      type: object
+    output_schema:
+      additionalProperties: false
+      properties:
+        template_id:
+          type: string
+        revision:
+          description: 新修订号
+          type: integer
+        is_latest:
+          default: true
+          type: boolean
+      required:
+      - template_id
+      - revision
+      type: object
+    tags:
+    - ability_creator
+    - template
+    effects:
+    - agent_template:write
+    permissions:
+      require_hitl: true
+    resources: {}
+    execution:
+      mode: request
+      timeout_ms: 60000
+      cancellation: unsupported
+      on_revoke: drain
+      retry: never
+    expose: true
+    path: local/ability_creator/0.2.0/operations/update_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.validate_artifact
   type: operation
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -646,12 +900,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.1.5/operations/validate_artifact.py
+    path: local/ability_creator/0.2.0/operations/validate_artifact.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.ability-creation-workflow
   type: skill
-  version: 0.1.5
+  version: 0.2.0
   ability_type: external
   axes:
     visible: true
@@ -662,7 +916,7 @@ members:
     tags:
     - ability_creator
     - workflow
-    path: local/ability_creator/0.1.5/skills/ability-creation-workflow/SKILL.md
+    path: local/ability_creator/0.2.0/skills/ability-creation-workflow/SKILL.md
     media_type: text/markdown
     assets: {}
     references: {}

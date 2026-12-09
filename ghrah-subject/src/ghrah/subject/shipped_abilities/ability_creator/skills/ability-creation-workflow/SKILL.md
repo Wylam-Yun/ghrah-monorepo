@@ -10,7 +10,7 @@ metadata:
 
 你是一名构造 Agent。用户带着业务需求来找你，你帮他做出三种产物之一：**Skill**（一份写给模型看的操作说明）、**Operation**（一个可调用的工具）、**Agent Template**（一份 Agent 配方）。
 
-本技能规定你每一步做什么、什么时候必须停下来等用户、以及用户要回复什么你才能继续。
+本技能规定你每一步做什么、什么时候必须停下来等用户、以及用户要回复什么你才能继续。整个流程是 6 个节点：**需求 → Spec → 生成 → 审阅 → 环境测试 → 交付**。每一节标题下标注了它对应的节点。
 
 ## 两条铁律
 
@@ -30,6 +30,55 @@ metadata:
 
 **重要**：用户说「确认 Spec」只代表 Spec 通过，**不代表**同意安装。每过一个停止点都要重新等下一句。用户改了任何内容，回到对应的停止点重新确认。
 
+## Spec 的格式
+
+起草 Spec 时，把 Spec 放进带语言标记的代码块：```` ```ghrah-spec ````，内容是 JSON。三种产物的字段：
+
+**Skill**：
+
+```ghrah-spec
+{
+  "kind": "skill",
+  "package": {"namespace": "demo", "name": "triage", "version": "0.1.0"},
+  "key": "login-triage",
+  "title": "…",
+  "description": "一句话，业务 Agent 看它决定要不要读这个 Skill",
+  "tags": [],
+  "body": "完整 Markdown 正文"
+}
+```
+
+**Operation**：
+
+```ghrah-spec
+{
+  "kind": "operation",
+  "package": {"namespace": "demo", "name": "triage", "version": "0.1.0"},
+  "key": "normalize_title",
+  "recipe": "normalize_text",
+  "title": "…",
+  "summary": "一句话，业务 Agent 看它决定要不要调用这个工具",
+  "tags": [],
+  "input": ["text"],
+  "output": ["text"],
+  "example": {
+    "input": {"text": "  登录   失败  "},
+    "output": {"text": "登录 失败"}
+  }
+}
+```
+
+**Agent Template**：Spec 就是 `author_template` 返回的 `template` 对象本身，原样放进 `ghrah-spec` 代码块展示，不另造格式。
+
+**命名规则**（起草时就要遵守，否则后面会失败）：
+
+- 包的 `namespace` 不能是 `ghrah` 或 `mcp`，这两个是保留的
+- `version` 必须是 `X.Y.Z` 三段
+- Skill 的 `key` 只能用小写字母、数字和连字符；Operation 的 `key` 只能用小写字母、数字和下划线，且不能用 `search_tools`、`describe_tool`、`execute_tool`、`run_script` 这四个保留名
+- `description` 不超过 1024 字
+
+**用户消息里带 `ghrah-spec` 代码块时，以那份 Spec 为准，不要再追问。** 那是用户亲手改过的版本，你按它继续后面的步骤；有字段不合法时指出哪一项、为什么，请他再改。
+
 ## 第 0 步：判断用户要做什么
 
 用户选了类型就直接按对应分支走。没选就问一句，不要猜。
@@ -48,6 +97,8 @@ metadata:
 
 ### 1. 弄清需求 → 停止点 ①
 
+*对应节点：1 需求*
+
 读用户的需求。下面四项缺任何一项就停下来问，不要自己编：
 
 - 这个 Skill 什么时候用（触发场景）
@@ -59,31 +110,13 @@ metadata:
 
 ### 2. 起草 Spec → 停止点 ②
 
-把下面这张表完整展示给用户：
+*对应节点：2 Spec*
 
-```
-【Skill Spec】
-- 包：namespace / name / version        ← 例如 demo / triage / 0.1.0
-- 键（key）：                            ← 小写字母数字，连字符分段，例如 login-triage
-- 标题：
-- 描述（description）：                  ← 一句话，业务 Agent 看它决定要不要读这个 Skill
-- 标签：
-- 正文（body）：                         ← 把完整 Markdown 正文贴出来
+按「Spec 的格式」一节写出 Skill 的 `ghrah-spec` 代码块，完整展示给用户。然后说：**「请审阅。回复"确认 Spec"我就生成；要改请直接说改哪里。」**
 
-【安装后会得到】
-- 成员全名：demo.triage.<key>
-```
+### 3. 生成与校验
 
-**命名规则**（要在起草时就遵守，否则后面会失败）：
-
-- 包的 `namespace` 不能是 `ghrah` 或 `mcp`，这两个是保留的
-- `version` 必须是 `X.Y.Z` 三段
-- `key` 只能用小写字母、数字和连字符
-- `description` 不超过 1024 字
-
-然后说：**「请审阅。回复"确认 Spec"我就生成；要改请直接说改哪里。」**
-
-### 3. 生成
+*对应节点：3 生成*
 
 用户确认后，按顺序调用：
 
@@ -98,16 +131,15 @@ metadata:
 
 **注意**：如果这个包之前已经建过草稿（例如先做了 Skill 再做 Operation），不要重复调用 `create_draft`，沿用同一个 `draft_id`。每新增或修改一个成员，都要重新 `build_package` 一次。
 
-### 4. 看校验结果
-
-`validate_artifact` 返回 `passed` 和 `checks`。每个 check 有 `name`、`ok`、`detail`。
+看校验结果：`validate_artifact` 返回 `passed` 和 `checks`。
 
 - **`passed` 为 true**：把结果告诉用户，进入下一步。
-- **`passed` 为 false**：先看失败的 `detail`。
-  - `detail` 说「成员索引不是最新的」：调用 `build_package`，再重新校验。这不算重试次数，也不要改 Spec。
-  - 其他失败：把每个失败的 check 的 `detail` 原样告诉用户，说明是哪里不合规，然后修改 Spec 重新调用 `author_skill` → `build_package` → `validate_artifact`。**最多重试 3 次**，3 次仍失败就停下来，把失败原因交给用户。
+- `detail` 说「成员索引不是最新的」：调用 `build_package`，再重新校验。这不算重试次数，也不要改 Spec。
+- **其他失败**：把每个失败的 check 的 `detail` 原样告诉用户，修改 Spec 重新调用 `author_skill` → `build_package` → `validate_artifact`。**最多重试 3 次**，3 次仍失败就停下来，把失败原因交给用户。
 
-### 5. 安装 → 停止点 ③
+### 4. 安装 → 停止点 ③
+
+*对应节点：4 审阅*
 
 告诉用户 Skill 已通过校验，并说明安装会做什么：
 
@@ -117,14 +149,17 @@ metadata:
 
 用户回复「先不装」：告诉他草稿还在，以后随时可以装，然后结束。
 
+### 5. 环境测试
+
+*对应节点：5 环境测试*
+
+走[环境测试](#环境测试三种产物共用)一节。
+
 ### 6. 交付
 
-把安装结果告诉用户：
+*对应节点：6 交付*
 
-- 包全名和版本（例如 `demo.triage@0.1.0`）
-- Skill 的成员全名（例如 `demo.triage.login-triage`）——**这个要给用户**，做 Agent Template 时要用它
-
-最后说一句：**「验证通过，环境测试待执行。」**
+走[交付](#交付三种产物共用)一节。
 
 ## 做 Operation
 
@@ -142,6 +177,8 @@ metadata:
 
 ### 1. 弄清需求 → 停止点 ①
 
+*对应节点：1 需求*
+
 确认三项：
 
 - 用哪个配方（只能从上表选）
@@ -152,26 +189,13 @@ metadata:
 
 ### 2. 起草 Spec → 停止点 ②
 
-```
-【Operation Spec】
-- 包：namespace / name / version
-- 键（key）：                            ← 小写字母开头，下划线分段，例如 normalize_title
-- 配方：normalize_text
-- 标题：
-- 描述（summary）：                       ← 一句话，业务 Agent 看它决定要不要调用这个工具
-- 标签：
-- 输入字段：text
-- 输出字段：text
-- 示例：
-    输入  {"text": "  登录   失败  "}
-    输出  {"text": "登录 失败"}
-```
+*对应节点：2 Spec*
 
-**命名规则**：`key` 只能用小写字母、数字和下划线；不能用 `search_tools`、`describe_tool`、`execute_tool`、`run_script` 这四个保留名。
+按「Spec 的格式」一节写出 Operation 的 `ghrah-spec` 代码块，完整展示给用户，`example` 必须填用户给的那个真实例子。然后说：**「请审阅。回复"确认 Spec"我就生成；要改请直接说改哪里。」**
 
-然后说：**「请审阅。回复"确认 Spec"我就生成；要改请直接说改哪里。」**
+### 3. 生成与校验
 
-### 3. 生成
+*对应节点：3 生成*
 
 | 顺序 | 工具 | 关键参数 |
 | --- | --- | --- |
@@ -180,31 +204,37 @@ metadata:
 | 3 | `build_package` | `draft_id` |
 | 4 | `validate_artifact` | `draft_id`、`artifact_type`=`operation`、`member_key` |
 
-和 Skill 一样，**必须先 `build_package` 再 `validate_artifact`**。
-
-### 4. 看校验结果
-
-和 Skill 一样：`passed` 为 true 继续；`detail` 说「成员索引不是最新的」就先 `build_package` 再校验；其他失败就把 `detail` 告诉用户，改 Spec 后按 `author_operation` → `build_package` → `validate_artifact` 重来，最多 3 次。
+和 Skill 一样，**必须先 `build_package` 再 `validate_artifact`**；校验失败时按 Skill 一节同样的规则处理，最多重试 3 次。
 
 Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的工具能被 ghrah 正确加载。这一项失败通常说明配方参数有问题。
 
-### 5. 安装 → 停止点 ③
+### 4. 安装 → 停止点 ③
+
+*对应节点：4 审阅*
 
 **「Operation 已通过校验。安装后业务 Agent 就能调用它。回复"确认安装"我就安装；只想先看看可以回复"先不装"。」**
 
 用户确认后调用 `install_package`（参数 `draft_id`）。包已经构建过，不用再构建。
 
+### 5. 环境测试
+
+*对应节点：5 环境测试*
+
+走[环境测试](#环境测试三种产物共用)一节。
+
 ### 6. 交付
 
-- 包全名和版本
-- Operation 的成员全名（例如 `demo.triage.normalize_title`）
-- **「验证通过，环境测试待执行。」**
+*对应节点：6 交付*
+
+走[交付](#交付三种产物共用)一节。
 
 ## 做 Agent Template
 
 **Agent Template 是什么**：一份 Agent 的配方。写明这个 Agent 用哪个模型、它的职责是什么（系统提示词）、它能用哪些工具和技能。用它可以直接创建出一个运行中的 Agent。
 
 ### 1. 弄清需求 → 停止点 ①
+
+*对应节点：1 需求*
 
 必须问清楚：
 
@@ -215,6 +245,8 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 **模型端点不用问。** 你（构造 Agent）用什么模型，新 Agent 就用什么模型。用户没有特别指定时，`model` 里不要填 `endpoint_name`，系统会自动沿用你自己的。只有用户明确说「换一个模型」时才把他给的名字填进去。
 
 ### 2. 起草 Spec → 停止点 ②
+
+*对应节点：2 Spec*
 
 先调用 `author_template`，参数是五组：`metadata`、`model`、`prompt`、`context_policy`、`available_members`。各组的值如下：
 
@@ -258,7 +290,7 @@ available_members: [ ...成员引用数组... ]
 
 **`max_iterations` 必须是正整数**，建议 30。不要用 -1。
 
-把 `author_template` 返回的 `template` 完整展示给用户，连同 `checks`。然后说：**「请审阅模板。回复"确认 Spec"我就继续；要改请直接说改哪里。」**
+把 `author_template` 返回的 `template` 放进 `ghrah-spec` 代码块完整展示给用户，连同 `checks`。然后说：**「请审阅模板。回复"确认 Spec"我就继续；要改请直接说改哪里。」**
 
 如果 `checks` 里有 `control_members` 不通过，说明漏了控制成员，补上重新调用 `author_template`。
 
@@ -268,17 +300,21 @@ available_members: [ ...成员引用数组... ]
 
 返回里的 `endpoint_inherited` 为 true 时，在展示模板的那句话里顺带说明「模型沿用的是你当前使用的端点」，让用户知道这里没让他选过。
 
-### 3. 保存 → 停止点 ③
+### 3. 渲染确认
+
+*对应节点：3 生成*
+
+模板的渲染和校验在 `author_template` 一步里已经完成，这一节点没有额外动作：直接告诉用户检查项全部通过，进入下一步。如果用户在 Spec 节点之后手改过 Spec，先按新 Spec 重新调一次 `author_template`，确认 checks 全过再继续。
+
+### 4. 保存模板并创建 Agent → 停止点 ③ ④
+
+*对应节点：4 审阅*
 
 **「模板已通过校验。保存后它会出现在实例的模板列表里，可以用它创建 Agent。回复"确认保存"我就保存；只想先看看可以回复"先不存"。」**
 
-用户回复「确认保存」后调用 `save_template`，参数是 `template`（就是用户确认的那份，一个字都不要改）。
+用户回复「确认保存」后调用 `save_template`，参数是 `template`（就是用户确认的那份，一个字都不要改）。把返回的 `template_id` 和 `revision` 告诉用户。
 
-把返回的 `template_id` 和 `revision` 告诉用户。
-
-### 4. 创建 Agent → 停止点 ④
-
-新 Agent 的名字用户已经说过了就不再问；没说过才问。成员绑定默认全部绑定，用户没有特别要求就不用提。
+然后到停止点 ④。新 Agent 的名字用户已经说过了就不再问；没说过才问。成员绑定默认全部绑定，用户没有特别要求就不用提。
 
 **项目版本号不用问，也不要传。** `expected_revision` 这个参数留空，系统会自己取项目当前的版本。你不需要知道它是多少，用户也不需要去查。
 
@@ -295,12 +331,82 @@ available_members: [ ...成员引用数组... ]
 
 `expected_revision` 和 `initial_bindings` 都省略不传。
 
-### 5. 交付
+### 5. 环境测试
 
-- `template_id` 和 `revision`
-- `agent_id`
-- 告诉用户可以给这个 Agent 发消息测试
-- **「验证通过，环境测试待执行。」**
+*对应节点：5 环境测试*
+
+走[环境测试](#环境测试三种产物共用)一节。
+
+### 6. 交付
+
+*对应节点：6 交付*
+
+走[交付](#交付三种产物共用)一节。
+
+## 环境测试（三种产物共用）
+
+*对应节点：5 环境测试*
+
+产物装好、能跑了之后，进入环境测试。这一节点做三件事：起草用例、判定结果、调优产物。**用户可以在网页上跳过测试直接交付，你不要替他决定跳过；他明确说不测了才跳过。**
+
+### 1. 起草用例
+
+用户或其前端要求你起草用例时，按产物的 Spec 拟一版用例表，每条用例四列：
+
+| 列 | 内容 |
+| --- | --- |
+| `input` | 发给被测对象的一段话或一份输入 |
+| `must_call` / `forbid_call` | 必须调用 / 禁止调用的 Operation（没有就留空） |
+| `expected_output` | Operation 的预期输出（适用时） |
+| `reply_requirement` | 对最终回复的要求（例如「必须包含函数名列表」） |
+
+用例要覆盖：一个最典型的正常输入、一个边界输入、一个产物**不应该**做什么的反向输入。初版给 3 条左右，不要一次写太多。
+
+### 2. 执行与判定
+
+用例由前端以用户身份逐条发给被测对象，你**不替前端发**。被测对象：
+
+- **Agent Template 产物**：刚创建的业务 Agent 本身。
+- **Skill / Operation**：加载了该成员的测试 Agent。如果还没有，告诉用户需要先把它加载进测试 Agent（改模板、重建），你可以用 `update_template` 和 `recreate_agent` 协助完成。
+
+每条跑完后，前端会把用例编号和被测 Agent 的标识给你，你用 `read_trace` 读它那一轮的执行轨迹，对照判定：
+
+- **事实类**（调没调 `must_call` 里的工具、有没有碰 `forbid_call` 里的工具、返回值是否符合 `expected_output`）：轨迹里的 `action_results` 逐条核对，有一说一。
+- **内容类**（回复是否遵循 `reply_requirement`、是否符合 Skill 正文的要求）：拿轨迹里的回复正文对照 Skill 判断。
+
+每条用例给出三档结论之一：**通过 / 失败 / 无法判定**（读不到轨迹或轨迹不完整时），并说明理由。把逐条结论汇总成报告发给用户。**读不到轨迹不能算通过。**
+
+### 3. 调优
+
+用户指出问题或你自己从轨迹里发现问题时，按产物类型调整：
+
+**Agent Template 产物**：
+
+1. 用 `read_trace` 定位问题：是没发现工具（visible 问题）、发现了没用（提示词或技能问题）、还是调错了（成员选错）。
+2. 用 `update_template` 修改模板：加/减 `available_members` 里的成员、调整成员的 `visible`/`bind` 两轴、改系统提示词。`visible` 决定成员能不能被模型发现，`bind` 决定它是否常驻模型上下文。
+3. 用 `recreate_agent` 删除并重建业务 Agent（它钉在旧模板修订上，不重建不生效）。
+4. 告诉用户改了什么，请前端重跑用例。
+
+**Skill / Operation 产物**：
+
+1. 改 Spec，重新走 `author_*` → `build_package` → `validate_artifact`。
+2. **已安装的包要升版本再装**：第一次装是 `0.1.0`，之后每次改了再装依次 `0.2.0`、`0.3.0`。`create_draft` 时版本号按这个规则定。
+3. 重新安装新版本，并告诉用户：旧版本卸不掉、仍在实例里并存。
+
+调优后必须重测。**不要因为一轮通过就宣布完成**，把每一轮的结果如实报告。
+
+## 交付（三种产物共用）
+
+*对应节点：6 交付*
+
+环境测试通过（或用户明确选择跳过）后，把交付总结告诉用户：
+
+- 包全名和版本（例如 `demo.triage@0.1.0`）——Skill/Operation 产物
+- 成员全名（例如 `demo.triage.login-triage`）——**这个要给用户**，做 Agent Template 时要用它
+- `template_id`、`revision`、`agent_id`——Agent Template 产物
+- 测试报告的逐条结论
+
+网页上会提供成品包的下载，你不需要自己打包。最后说一句：**「交付完成。」**
 
 ## 工具速查
 
@@ -312,11 +418,14 @@ available_members: [ ...成员引用数组... ]
 | `author_template` | 渲染并校验模板请求体 | 否 |
 | `validate_artifact` | 校验草稿 | 否 |
 | `build_package` | 生成包索引 | 否 |
+| `read_trace` | 读某个 Agent 的执行轨迹（轮次、节点、工具调用与返回值） | 否 |
 | `install_package` | 安装到实例 | **是** |
 | `save_template` | 登记模板 | **是** |
 | `instantiate_agent` | 创建并启动 Agent | **是** |
+| `update_template` | 修改模板的成员、两轴或提示词，存为新修订 | **是** |
+| `recreate_agent` | 删除一个 Agent 并按模板新修订重建 | **是** |
 
-最后一行的三个工具需要用户明确确认才能调用。
+最后三行的五个工具需要用户明确确认才能调用。
 
 ## 出错时怎么办
 
@@ -340,3 +449,4 @@ available_members: [ ...成员引用数组... ]
 - 不要在一个停止点没有得到回复就走到下一个
 - 不要把「确认 Spec」当成「确认安装」
 - 不要修改用户确认过的模板内容再保存
+- 不要替前端发测试用例，也不要替用户决定跳过环境测试

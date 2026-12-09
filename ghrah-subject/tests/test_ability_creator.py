@@ -26,6 +26,7 @@ from ghrah.ability.package.provider import validate_source_tree
 from ghrah.ability.provider_contracts import PYTHON_CONTRACT
 from ghrah.ability.versions import capture_ability_version
 from ghrah.protocol.agent_control import AgentTemplateCreateRequest
+from pydantic import ValidationError
 
 from ghrah.subject.ability_creator.generate import (
     RECIPES,
@@ -34,7 +35,11 @@ from ghrah.subject.ability_creator.generate import (
     render_skill_markdown,
     render_template_request,
 )
-from ghrah.subject.ability_creator.service import CreatorService
+from ghrah.subject.ability_creator.service import (
+    CreatorError,
+    CreatorService,
+    build_agent_bundle,
+)
 from ghrah.subject.core_cluster.registry import (
     _HOST_COMMAND_GRANTS,
     _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS,
@@ -43,7 +48,11 @@ from ghrah.subject.core_cluster.registry import (
 )
 from ghrah.subject.template_store.store import TemplateStore
 from ghrah.subject.unit.base import CommandContext, CommandSource
-from ghrah.subject.units.ability_creator import ABILITY_CREATOR_COMMANDS, AbilityCreatorUnit
+from ghrah.subject.units.ability_creator import (
+    ABILITY_CREATOR_COMMANDS,
+    AbilityCreatorUnit,
+    build_ability_creator_router,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 PACKAGE = (
@@ -101,6 +110,9 @@ EXPECTED_OPERATIONS = {
     "install_package",
     "save_template",
     "instantiate_agent",
+    "read_trace",
+    "update_template",
+    "recreate_agent",
 }
 
 
@@ -164,7 +176,16 @@ def test_state_changing_tools_require_human_approval(tool: str) -> None:
     """三个会改状态的工具必须声明人工审批，其余不声明。"""
     member = next(m for m in _definition()["members"] if m["member"].endswith("." + tool))
     hitl = bool((member["data"].get("permissions") or {}).get("require_hitl"))
-    assert hitl == (tool in {"install_package", "save_template", "instantiate_agent"})
+    assert hitl == (
+        tool
+        in {
+            "install_package",
+            "save_template",
+            "instantiate_agent",
+            "update_template",
+            "recreate_agent",
+        }
+    )
 
 
 def test_workflow_skill_states_the_stop_points() -> None:
@@ -580,7 +601,7 @@ def test_workflow_skill_builds_before_it_validates() -> None:
     )
     for section in ("## 做 Skill", "## 做 Operation"):
         start = text.index(section)
-        end = text.index("### 4. 看校验结果", start)
+        end = text.index("### 4. 安装", start)
         steps = text[start:end]
         build_rows = [
             line
@@ -978,3 +999,834 @@ def test_workflow_skill_explains_how_to_write_a_member_reference() -> None:
     assert "不能填 `skill`" in text  # ability_type 的典型错法被点名
     assert "store_accepts" in text
     assert "不是用户的需求问题" in text
+
+
+# ───────────────────────── 三个新 Operation 的转发（0.2.0 新增）────────────────────────
+
+
+def _load_operation(tool: str) -> Any:
+    """按安装时同一方式加载包内 Operation 模块（operations 目录进 sys.path）。"""
+    operations = PACKAGE / "operations"
+    sys.path.insert(0, str(operations))
+    try:
+        spec = importlib.util.spec_from_file_location(f"_op_{tool}", operations / f"{tool}.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(str(operations))
+
+
+class _Port:
+    """脚本化宿主命令端口：按命令名回预置回执，并记录全部调用。"""
+
+    def __init__(self, receipts: dict[str, dict[str, Any]]) -> None:
+        self._receipts = receipts
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((command, dict(payload)))
+        return self._receipts.get(command, {"success": False, "error": "unwired", "data": None})
+
+
+def _op_call(
+    arguments: dict[str, Any], project_id: str = "proj-1", agent: str = "builder-1"
+) -> Any:
+    return SimpleNamespace(
+        arguments=arguments,
+        identity=SimpleNamespace(project_id=project_id, agent=agent),
+    )
+
+
+def _op_services(port: _Port) -> dict[Any, Any]:
+    from ghrah.ability.execution.execution_services import HOST_COMMAND_PORT
+
+    return {HOST_COMMAND_PORT: port}
+
+
+async def test_read_trace_list_mode_forwards_caller_identity_and_limit() -> None:
+    module = _load_operation("read_trace")
+    port = _Port(
+        {"ability_creator_trace_read": {"success": True, "data": {"turns": [{"turn_id": "t1"}]}}}
+    )
+    result = await module.execute(_op_call({"agent_id": "agent-x", "limit": 3}), _op_services(port))
+    assert result.outcome.value == "success"
+    command, payload = port.calls[0]
+    assert command == "ability_creator_trace_read"
+    assert payload["agent_id"] == "agent-x"
+    assert payload["limit"] == 3
+    # 受信身份进 payload，不接受工具参数里的项目 id
+    assert payload["caller_project_id"] == "proj-1"
+    assert payload["caller_agent_id"] == "builder-1"
+    assert "turn_id" not in payload  # list 模式不带 turn_id
+    assert result.data["turns"] == [{"turn_id": "t1"}]
+
+
+async def test_read_trace_detail_mode_passes_turn_id_and_shapes_nodes() -> None:
+    module = _load_operation("read_trace")
+    port = _Port(
+        {
+            "ability_creator_trace_read": {
+                "success": True,
+                "data": {"turn": {"turn_id": "t9"}, "nodes": [{"id": "n1"}]},
+            }
+        }
+    )
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "turn_id": "t9"}), _op_services(port)
+    )
+    assert result.outcome.value == "success"
+    assert port.calls[0][1]["turn_id"] == "t9"
+    assert result.data["turn"] == {"turn_id": "t9"}
+    assert result.data["nodes"] == [{"id": "n1"}]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "path"),
+    [
+        ({"agent_id": ""}, "agent_id"),
+        ({"agent_id": "a", "limit": 0}, "limit"),
+        ({"agent_id": "a", "limit": 21}, "limit"),
+        ({"agent_id": "a", "bogus": 1}, None),
+    ],
+)
+def test_read_trace_input_validation(arguments: dict[str, Any], path: str | None) -> None:
+    module = _load_operation("read_trace")
+    with pytest.raises(ValidationError):
+        module.Input.model_validate(arguments)
+
+
+async def test_read_trace_failure_is_passed_back() -> None:
+    module = _load_operation("read_trace")
+    port = _Port({"ability_creator_trace_read": {"success": False, "error": "Turn not found"}})
+    result = await module.execute(_op_call({"agent_id": "a"}), _op_services(port))
+    assert result.outcome.value == "failure"
+    assert "Turn not found" in str(result.data.get("error"))
+
+
+async def test_update_template_forwards_only_the_groups_that_were_given() -> None:
+    """省略≠null：没给的可选组不能进 payload，否则模板服务会把原组清掉。"""
+    module = _load_operation("update_template")
+    port = _Port(
+        {
+            "agent_template_update": {
+                "success": True,
+                "data": {"template_id": "tpl-1", "revision": 3, "is_latest": True},
+            }
+        }
+    )
+    result = await module.execute(
+        _op_call(
+            {
+                "template_id": "tpl-1",
+                "expected_revision": 2,
+                "prompt": {"system_prompt": "新提示词"},
+            }
+        ),
+        _op_services(port),
+    )
+    assert result.outcome.value == "success"
+    command, payload = port.calls[0]
+    assert command == "agent_template_update"
+    assert payload["template_id"] == "tpl-1"
+    assert payload["expected_revision"] == 2
+    assert payload["prompt"] == {"system_prompt": "新提示词"}
+    for absent in ("title", "description", "model", "context_policy", "available_members"):
+        assert absent not in payload, absent
+    assert result.data == {"template_id": "tpl-1", "revision": 3, "is_latest": True}
+
+
+async def test_update_template_revision_conflict_is_passed_back() -> None:
+    module = _load_operation("update_template")
+    port = _Port({"agent_template_update": {"success": False, "error": "revision 不一致"}})
+    result = await module.execute(
+        _op_call({"template_id": "tpl-1", "expected_revision": 1, "title": "x"}),
+        _op_services(port),
+    )
+    assert result.outcome.value == "failure"
+    assert "revision" in str(result.data.get("error"))
+
+
+async def test_recreate_agent_dispatches_remove_before_add() -> None:
+    module = _load_operation("recreate_agent")
+    port = _Port(
+        {
+            "project_remove_agent": {"success": True, "data": {}},
+            "project_add_agent": {
+                "success": True,
+                "data": {"agent_id": "agent-new", "agent_name": "ppt"},
+            },
+        }
+    )
+    result = await module.execute(
+        _op_call({"agent_id": "agent-old", "name": "ppt", "template_id": "tpl-1", "revision": 2}),
+        _op_services(port),
+    )
+    assert result.outcome.value == "success"
+    assert [command for command, _ in port.calls] == ["project_remove_agent", "project_add_agent"]
+    remove_payload = port.calls[0][1]
+    assert remove_payload["project_id"] == "proj-1"  # 受信身份
+    assert remove_payload["agent_id"] == "agent-old"
+    add_payload = port.calls[1][1]
+    assert add_payload["agent"]["name"] == "ppt"
+    assert add_payload["agent"]["template_id"] == "tpl-1"
+    assert add_payload["agent"]["revision"] == 2
+    assert add_payload["agent"]["desired_state"] == "running"
+    assert result.data["agent_id"] == "agent-new"
+    assert result.data["removed_old"] is True
+
+
+async def test_recreate_agent_stops_when_remove_fails() -> None:
+    """删旧失败就不许建新——宁可不动，不留「旧的没了新的没来」。"""
+    module = _load_operation("recreate_agent")
+    port = _Port({"project_remove_agent": {"success": False, "error": "agent_busy"}})
+    result = await module.execute(
+        _op_call({"agent_id": "a", "name": "n", "template_id": "t", "revision": 1}),
+        _op_services(port),
+    )
+    assert result.outcome.value == "failure"
+    assert len(port.calls) == 1  # 没有第二次 dispatch
+
+
+async def test_recreate_agent_admits_half_done_state_when_add_fails() -> None:
+    """建失败要如实回报：旧 Agent 已删这件事不能隐瞒。"""
+    module = _load_operation("recreate_agent")
+    port = _Port(
+        {
+            "project_remove_agent": {"success": True, "data": {}},
+            "project_add_agent": {"success": False, "error": "agent_name_exists"},
+        }
+    )
+    result = await module.execute(
+        _op_call({"agent_id": "a", "name": "n", "template_id": "t", "revision": 1}),
+        _op_services(port),
+    )
+    assert result.outcome.value == "failure"
+    assert result.data.get("removed_old") is True
+    assert "agent_name_exists" in str(result.data.get("error"))
+
+
+# ───────────────────────── agent_template_update 宿主命令 ─────────────────────────
+
+
+async def test_update_template_host_command_stores_a_new_revision(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    creator, ctx, _store = unit
+    created = await _call(
+        creator, ctx, "agent_template_create", _template_payload({"endpoint_name": "glm-5.4"})
+    )
+    assert created["success"], created
+    template_id = created["data"]["template_id"]
+    receipt = await _call(
+        creator,
+        ctx,
+        "agent_template_update",
+        {
+            "template_id": template_id,
+            "expected_revision": 1,
+            "prompt": {"system_prompt": "改成做表格。"},
+        },
+    )
+    assert receipt["success"], receipt
+    assert receipt["data"]["revision"] == 2
+    assert receipt["data"]["is_latest"] is True
+
+
+async def test_update_template_host_command_reports_not_found(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    creator, ctx, _store = unit
+    receipt = await _call(
+        creator,
+        ctx,
+        "agent_template_update",
+        {"template_id": "tpl-missing", "expected_revision": 1, "title": "x"},
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "not_found"
+
+
+async def test_update_template_host_command_reports_revision_conflict(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    creator, ctx, _store = unit
+    created = await _call(
+        creator, ctx, "agent_template_create", _template_payload({"endpoint_name": "glm-5.4"})
+    )
+    template_id = created["data"]["template_id"]
+    receipt = await _call(
+        creator,
+        ctx,
+        "agent_template_update",
+        {"template_id": template_id, "expected_revision": 99, "title": "x"},
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "revision_conflict"
+
+
+async def test_update_template_host_command_rejects_empty_change(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    creator, ctx, _store = unit
+    receipt = await _call(
+        creator, ctx, "agent_template_update", {"template_id": "t", "expected_revision": 1}
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "invalid_request"
+
+
+# ───────────────────────── ability_creator_trace_read 宿主命令 ─────────────────────────
+
+
+class _Turns:
+    """CorePort.turns 的测试替身：list/detail/nodes_page 三个入口。"""
+
+    def __init__(self) -> None:
+        self.list_calls: list[dict[str, Any]] = []
+
+    async def list(self, *, agent_id: str, limit: int = 50, **kw: Any) -> Any:
+        self.list_calls.append({"agent_id": agent_id, "limit": limit})
+        if agent_id == "missing":
+            from ghrah.protocol.errors import ApiError
+            from ghrah.protocol.problem import ProblemCode
+
+            raise ApiError(ProblemCode.NOT_FOUND, "Turn not found")
+        turn = SimpleNamespace(model_dump=lambda mode="json": {"turn_id": "t1"})
+        return SimpleNamespace(items=[turn])
+
+    async def detail(self, *, agent_id: str, turn_id: str) -> Any:
+        card = SimpleNamespace(model_dump=lambda mode="json": {"turn_id": turn_id, "stats": {}})
+        return SimpleNamespace(turn=card, nodes=[])
+
+    async def nodes_page(self, *, agent_id: str, turn_id: str, limit: int = 50, **kw: Any) -> Any:
+        long_text = "x" * 5000
+        node = SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "id": "n1",
+                "messages_delta": [{"role": "user", "content": long_text}],
+            }
+        )
+        return SimpleNamespace(nodes=[node])
+
+
+class _TraceFacade:
+    def __init__(self) -> None:
+        self.turns = _Turns()
+
+
+class _TracePorts:
+    def __init__(self) -> None:
+        self.facade = _TraceFacade()
+        self.locators: dict[str, str] = {}
+
+    def remember_locator(self, project_id: str, locator: str) -> None:
+        self.locators[project_id] = locator
+
+    def for_project(self, project_id: str) -> _TraceFacade:
+        if project_id not in self.locators:
+            raise ValueError(f"project locator unavailable: {project_id}")
+        return self.facade
+
+
+class _Projects:
+    """项目管理器替身：只接 project_get。"""
+
+    def __init__(self, locator: str = "file:///tmp/proj") -> None:
+        self._locator = locator
+
+    async def handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert command == "project_get"
+        if payload.get("project_id") == "proj-gone":
+            return {"success": False, "error": "not found"}
+        return {
+            "success": True,
+            "data": {
+                "project": {
+                    "project_id": payload["project_id"],
+                    "project_root_locator": self._locator,
+                }
+            },
+        }
+
+
+class _ContextFull(_Context):
+    def __init__(self, store: TemplateStore, core_ports: Any, projects: Any) -> None:
+        super().__init__(store)
+        self._core_ports = core_ports
+        self._projects = projects
+
+    def get(self, name: str) -> Any:
+        if name == "core.port":
+            return self._core_ports
+        if name == "project_manager":
+            return self._projects
+        return super().get(name)
+
+
+@pytest.fixture
+async def unit_with_trace(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[AbilityCreatorUnit, CommandContext, _TracePorts]]:
+    config = SimpleNamespace(
+        ability=SimpleNamespace(install_root=str(tmp_path / "ability")),
+        persistence=SimpleNamespace(db_path=str(tmp_path / "data" / "subject.db")),
+    )
+    store = TemplateStore(config.persistence.db_path)
+    await store.start()
+    ports = _TracePorts()
+    try:
+        creator = AbilityCreatorUnit(config)
+        await creator.init(_ContextFull(store, ports, _Projects()))
+        yield creator, CommandContext(CommandSource.CORE, "req-1", None, None), ports
+    finally:
+        await store.stop()
+
+
+async def test_trace_read_list_mode_returns_turns(
+    unit_with_trace: tuple[AbilityCreatorUnit, CommandContext, _TracePorts],
+) -> None:
+    creator, ctx, ports = unit_with_trace
+    receipt = await _call(
+        creator,
+        ctx,
+        "ability_creator_trace_read",
+        {"agent_id": "agent-x", "limit": 4, "caller_project_id": "proj-1"},
+    )
+    assert receipt["success"], receipt
+    assert receipt["data"]["turns"] == [{"turn_id": "t1"}]
+    # 项目根定位符必须先登记，端口才造得出来（与 turn_control 同一模式）
+    assert ports.locators.get("proj-1")
+    assert ports.facade.turns.list_calls[0]["limit"] == 4
+
+
+async def test_trace_read_detail_mode_truncates_long_node_text(
+    unit_with_trace: tuple[AbilityCreatorUnit, CommandContext, _TracePorts],
+) -> None:
+    creator, ctx, _ports = unit_with_trace
+    receipt = await _call(
+        creator,
+        ctx,
+        "ability_creator_trace_read",
+        {"agent_id": "agent-x", "turn_id": "t9", "caller_project_id": "proj-1"},
+    )
+    assert receipt["success"], receipt
+    assert receipt["data"]["turn"]["turn_id"] == "t9"
+    node = receipt["data"]["nodes"][0]
+    content = node["messages_delta"][0]["content"]
+    assert len(content) < 5000
+    assert content.endswith("…[truncated]")
+    assert node["truncated"] is True
+
+
+async def test_trace_read_unknown_project_is_a_clean_failure(
+    unit_with_trace: tuple[AbilityCreatorUnit, CommandContext, _TracePorts],
+) -> None:
+    creator, ctx, _ports = unit_with_trace
+    receipt = await _call(
+        creator,
+        ctx,
+        "ability_creator_trace_read",
+        {"agent_id": "agent-x", "caller_project_id": "proj-gone"},
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "trace_read_failed"
+
+
+async def test_trace_read_core_error_is_a_clean_failure(
+    unit_with_trace: tuple[AbilityCreatorUnit, CommandContext, _TracePorts],
+) -> None:
+    creator, ctx, _ports = unit_with_trace
+    receipt = await _call(
+        creator,
+        ctx,
+        "ability_creator_trace_read",
+        {"agent_id": "missing", "caller_project_id": "proj-1"},
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "trace_read_failed"
+
+
+# ───────────────────────── 草稿文件读写（服务层 + HTTP）────────────────────────
+
+
+async def test_write_then_read_roundtrip_and_history_backup(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    draft_id = draft["draft_id"]
+    backed = await service.write_draft_file(draft_id, "notes.md", "第一版")
+    assert backed is False  # 新文件没有可备份的旧内容
+    assert await service.read_draft_file(draft_id, "notes.md") == "第一版"
+    backed = await service.write_draft_file(draft_id, "notes.md", "第二版")
+    assert backed is True
+    assert await service.read_draft_file(draft_id, "notes.md") == "第二版"
+    history = list((tmp_path / "drafts" / f"draft-{draft_id}" / ".history").glob("notes.md.*"))
+    assert len(history) == 1
+    assert history[0].read_text(encoding="utf-8") == "第一版"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../escape", "operations/../../escape", "/abs/path", "", "  ", "..", "a/../../b"],
+)
+async def test_draft_file_paths_cannot_escape_the_draft(tmp_path: Path, path: str) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    draft_id = draft["draft_id"]
+    with pytest.raises(CreatorError) as caught:
+        await service.read_draft_file(draft_id, path)
+    assert caught.value.code == "invalid_path"
+    with pytest.raises(CreatorError):
+        await service.write_draft_file(draft_id, path, "x")
+
+
+async def test_history_directory_is_not_writable(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    with pytest.raises(CreatorError) as caught:
+        await service.write_draft_file(draft["draft_id"], ".history/evil.md", "x")
+    assert caught.value.code == "invalid_path"
+
+
+async def test_reading_a_missing_file_reports_file_not_found(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    with pytest.raises(CreatorError) as caught:
+        await service.read_draft_file(draft["draft_id"], "missing.md")
+    assert caught.value.code == "file_not_found"
+
+
+async def test_reading_a_binary_file_is_rejected(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    draft_id = draft["draft_id"]
+    (tmp_path / "drafts" / f"draft-{draft_id}" / "blob.bin").write_bytes(b"\x00\x01\x02")
+    with pytest.raises(CreatorError) as caught:
+        await service.read_draft_file(draft_id, "blob.bin")
+    assert caught.value.code == "binary_file"
+
+
+async def test_unknown_draft_id_reports_draft_not_found(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=None)
+    with pytest.raises(CreatorError) as caught:
+        await service.read_draft_file("nope", "x.md")
+    assert caught.value.code == "draft_not_found"
+
+
+# ───────────────────────── 交付物导出 ─────────────────────────
+
+
+async def _installed_package(service: CreatorService, tmp_path: Path) -> str:
+    """走真实链路装一个包，返回草稿 id。"""
+    draft = await service.create_draft({"package": PACKAGE_SPEC})
+    draft_id = draft["draft_id"]
+    await service.write_skill({"draft_id": draft_id, "skill": SKILL_SPEC})
+    await service.write_manifest({"draft_id": draft_id})
+    await service.install({"draft_id": draft_id})
+    return draft_id
+
+
+async def test_package_archive_uses_the_consumable_layout(tmp_path: Path) -> None:
+    """导出 zip 的条目必须在根目录：ability.yaml 在 zip 根，与上传导入的消费格式一致。"""
+    import io as _io
+    import zipfile as _zipfile
+
+    install_root = tmp_path / "ability"
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=install_root)
+    await _installed_package(service, tmp_path)
+    blob = service.build_package_archive(
+        PACKAGE_SPEC["namespace"], PACKAGE_SPEC["name"], PACKAGE_SPEC["version"]
+    )
+    with _zipfile.ZipFile(_io.BytesIO(blob)) as archive:
+        names = archive.namelist()
+        assert "ability.yaml" in names
+        assert any(name.startswith("skills/") for name in names)
+        assert not any("__pycache__" in name for name in names)
+        assert not any(name.startswith("/") or ".." in name.split("/") for name in names)
+        manifest = yaml.safe_load(archive.read("ability.yaml").decode("utf-8"))
+        assert manifest["identity"]["namespace"] == PACKAGE_SPEC["namespace"]
+        assert manifest["identity"]["version"] == PACKAGE_SPEC["version"]
+
+
+async def test_package_archive_missing_package_is_404ish(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=tmp_path / "ability")
+    with pytest.raises(CreatorError) as caught:
+        service.build_package_archive("demo", "ghost", "0.1.0")
+    assert caught.value.code == "package_not_found"
+
+
+async def test_package_archive_rejects_path_shaped_inputs(tmp_path: Path) -> None:
+    service = CreatorService(draft_root=tmp_path / "drafts", install_root=tmp_path / "ability")
+    with pytest.raises(CreatorError):
+        service.build_package_archive("..", "x", "0.1.0")
+    with pytest.raises(CreatorError):
+        service.build_package_archive("demo", "x", "not-semver")
+
+
+def test_agent_bundle_matches_the_workbench_format() -> None:
+    """agent.yaml 的字段必须能被 workbench 的 agent-package 解析器读通。
+
+    逐字段对照 ``ghrah-workbench-desktop/electron/agent-package.mjs`` 的
+    ``readAgentPackage`` 与 ``examples/app-agent-verify/agent.yaml`` 样例：
+    format/schema_version/identity/members/dependencies 全部按既有形状。
+    """
+    import io as _io
+    import zipfile as _zipfile
+
+    document = {
+        "metadata": {
+            "namespace": "demo",
+            "name": "ppt_maker",
+            "title": "PPT 助手",
+            "description": "做 PPT",
+            "tags": [],
+            "icon": "",
+            "deprecated": False,
+        },
+        "model": {"endpoint_name": "glm-5.4", "model_overrides": None},
+        "prompt": {"system_prompt": "你做 PPT。"},
+        "context_policy": {"max_iterations": 30},
+        "available_members": [
+            {
+                "namespace": "ghrah",
+                "name": "core",
+                "member": "ghrah.core.conversation",
+                "type": "operation",
+                "version": None,
+                "ability_type": "kernel",
+            },
+            {
+                "namespace": "demo",
+                "name": "triage",
+                "member": "demo.triage.login-triage",
+                "type": "skill",
+                "version": "0.1.0",
+                "ability_type": "external",
+            },
+        ],
+        "permission_request": {},
+        "path_request": [],
+    }
+    blob = build_agent_bundle(document, 1)
+    with _zipfile.ZipFile(_io.BytesIO(blob)) as archive:
+        names = sorted(archive.namelist())
+        assert names == ["AGENT_TEMPLATE.json", "agent.yaml"]
+        manifest = yaml.safe_load(archive.read("agent.yaml").decode("utf-8"))
+        # workbench 解析器的硬性字段（readAgentPackage 逐项校验这些）
+        assert manifest["format"] == "ghrah.agent-package"
+        assert manifest["schema_version"] == "1"
+        identity = manifest["identity"]
+        assert identity["namespace"] == "demo"
+        assert identity["name"] == "ppt_maker"
+        assert (
+            yaml.safe_load(archive.read("agent.yaml").decode("utf-8"))["identity"]["version"].count(
+                "."
+            )
+            == 2
+        )  # semver 三段
+        member = manifest["members"][0]
+        assert member["type"] == "agent-template"
+        assert member["data"]["path"] == "AGENT_TEMPLATE.json"
+        # dependencies：只有带版本的外部成员进依赖；kernel 成员不列
+        assert manifest["dependencies"] == ["demo.triage@0.1.0"]
+        # 模板文档原样进 AGENT_TEMPLATE.json
+        body = yaml.safe_load(archive.read("AGENT_TEMPLATE.json").decode("utf-8"))
+        assert body["metadata"]["name"] == "ppt_maker"
+        assert body["prompt"]["system_prompt"] == "你做 PPT。"
+
+
+def test_agent_bundle_version_tracks_template_revision() -> None:
+    document = {
+        "metadata": {"namespace": "demo", "name": "x", "title": "", "description": ""},
+        "available_members": [],
+    }
+    import io as _io
+    import zipfile as _zipfile
+
+    for revision, expected in ((1, "0.1.0"), (4, "0.1.3")):
+        blob = build_agent_bundle(document, revision)
+        with _zipfile.ZipFile(_io.BytesIO(blob)) as archive:
+            manifest = yaml.safe_load(archive.read("agent.yaml").decode("utf-8"))
+            assert manifest["identity"]["version"] == expected
+
+
+# ───────────────────────── HTTP 薄路由 ─────────────────────────
+
+
+def _http_client(
+    unit: AbilityCreatorUnit, *, token: str = "", enabled: bool = True, client: Any = None
+) -> Any:
+    """把能力工坊路由挂到最小 FastAPI 应用上（鉴权矩阵照 ability_control 的模式）。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ghrah.subject.units.ability_control import register_ability_control_error_handlers
+
+    config = SimpleNamespace(
+        observer_http_api_enabled=enabled,
+        observer_http_api_token=token,
+    )
+    app = FastAPI()
+    app.include_router(build_ability_creator_router(config=config, unit=unit))
+    register_ability_control_error_handlers(app)
+    kwargs: dict[str, Any] = {} if client is None else {"client": client}
+    return TestClient(app, **kwargs)
+
+
+@pytest.fixture
+async def served_unit(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[AbilityCreatorUnit, CreatorService, str]]:
+    config = SimpleNamespace(
+        ability=SimpleNamespace(install_root=str(tmp_path / "ability")),
+        persistence=SimpleNamespace(db_path=str(tmp_path / "data" / "subject.db")),
+    )
+    store = TemplateStore(config.persistence.db_path)
+    await store.start()
+    try:
+        creator = AbilityCreatorUnit(config)
+        await creator.init(_Context(store))
+        service = CreatorService(
+            draft_root=creator.service.draft_root, install_root=tmp_path / "ability"
+        )
+        creator._service = service  # 让 install_root 指到临时目录（单元默认不开安装根）
+        draft = await service.create_draft({"package": PACKAGE_SPEC})
+        yield creator, service, draft["draft_id"]
+    finally:
+        await store.stop()
+
+
+async def test_http_read_write_roundtrip(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, _service, draft_id = served_unit
+    client = _http_client(creator)
+    put = client.put(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files",
+        json={"path": "notes.md", "content": "内容"},
+    )
+    assert put.status_code == 200, put.text
+    assert put.json()["backed_up"] is False
+    got = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "notes.md"}
+    )
+    assert got.status_code == 200
+    assert got.json()["content"] == "内容"
+    put2 = client.put(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files",
+        json={"path": "notes.md", "content": "改后"},
+    )
+    assert put2.json()["backed_up"] is True
+
+
+async def test_http_path_escape_is_400(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, _service, draft_id = served_unit
+    client = _http_client(creator)
+    response = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "../x"}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_path"
+
+
+async def test_http_missing_file_is_404(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, _service, draft_id = served_unit
+    client = _http_client(creator)
+    response = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "missing.md"}
+    )
+    assert response.status_code == 404
+
+
+async def test_http_binary_file_is_415(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, service, draft_id = served_unit
+    (service.draft_root / f"draft-{draft_id}" / "blob.bin").write_bytes(b"\x00\x01")
+    client = _http_client(creator)
+    response = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "blob.bin"}
+    )
+    assert response.status_code == 415
+
+
+async def test_http_export_package_zip(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, service, draft_id = served_unit
+    await service.write_skill({"draft_id": draft_id, "skill": SKILL_SPEC})
+    await service.write_manifest({"draft_id": draft_id})
+    await service.install({"draft_id": draft_id})
+    client = _http_client(creator)
+    spec = PACKAGE_SPEC
+    response = client.get(
+        f"/api/v1/ability-creator/export/package/{spec['namespace']}/{spec['name']}/{spec['version']}"
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/zip"
+    import io as _io
+    import zipfile as _zipfile
+
+    with _zipfile.ZipFile(_io.BytesIO(response.content)) as archive:
+        assert "ability.yaml" in archive.namelist()
+    missing = client.get("/api/v1/ability-creator/export/package/demo/ghost/0.1.0")
+    assert missing.status_code == 404
+
+
+async def test_http_export_agent_bundle(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, service, draft_id = served_unit
+    ctx = CommandContext(CommandSource.CORE, "req-1", None, None)
+    created = await _call(
+        creator, ctx, "agent_template_create", _template_payload({"endpoint_name": "glm-5.4"})
+    )
+    assert created["success"], created
+    template_id = created["data"]["template_id"]
+    client = _http_client(creator)
+    response = client.get(f"/api/v1/ability-creator/export/agent-bundle/{template_id}")
+    assert response.status_code == 200, response.text
+    import io as _io
+    import zipfile as _zipfile
+
+    with _zipfile.ZipFile(_io.BytesIO(response.content)) as archive:
+        assert sorted(archive.namelist()) == ["AGENT_TEMPLATE.json", "agent.yaml"]
+        manifest = yaml.safe_load(archive.read("agent.yaml").decode("utf-8"))
+        assert manifest["format"] == "ghrah.agent-package"
+        assert manifest["identity"]["namespace"] == "wylam"
+        assert manifest["identity"]["name"] == "ppt"
+    missing = client.get("/api/v1/ability-creator/export/agent-bundle/tpl-missing")
+    assert missing.status_code == 404
+
+
+async def test_http_requires_auth_when_token_is_set(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, _service, draft_id = served_unit
+    client = _http_client(creator, token="secret", client=("10.0.0.8", 5000))
+    denied = client.get(f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "x.md"})
+    assert denied.status_code == 403
+    allowed = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files",
+        params={"path": "x.md"},
+        headers={"Authorization": "Bearer secret"},
+    )
+    assert allowed.status_code == 404  # 鉴权过了，文件不存在是另一回事
+
+
+async def test_http_closed_when_api_disabled(
+    served_unit: tuple[AbilityCreatorUnit, CreatorService, str],
+) -> None:
+    creator, _service, draft_id = served_unit
+    client = _http_client(creator, enabled=False)
+    response = client.get(
+        f"/api/v1/ability-creator/drafts/{draft_id}/files", params={"path": "x.md"}
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "capability_unavailable"
