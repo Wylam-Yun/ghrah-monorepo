@@ -22,7 +22,7 @@ describe("ProjectFixedNav", () => {
     const wrapper = mount(ProjectFixedNav);
     expect(wrapper.text()).toContain("Select a project to open project views");
     const projectRows = wrapper.findAll("button").slice(ALWAYS_ENABLED_ROWS);
-    expect(projectRows).toHaveLength(5);
+    expect(projectRows).toHaveLength(6);
     expect(projectRows.every((button) => button.attributes("disabled") !== undefined)).toBe(true);
   });
 
@@ -53,6 +53,7 @@ describe("ProjectFixedNav", () => {
       [{ kind: "quality", projectId: "p1" }],
       [{ kind: "changes", projectId: "p1" }],
       [{ kind: "agents", projectId: "p1" }],
+      [{ kind: "workshop", projectId: "p1" }],
       [{ kind: "assembly", projectId: "p1" }],
       [{ kind: "artifacts", projectId: "p1" }],
       [{ kind: "project", projectId: "p1" }],

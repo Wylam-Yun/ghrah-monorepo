@@ -11,7 +11,14 @@ import SidebarList from "@/components/ui/sidebar-list.vue";
 import SidebarRow from "@/components/ui/sidebar-row.vue";
 
 type ProjectViewKind =
-  "changes" | "agents" | "assembly" | "artifacts" | "project" | "quality" | "evolution";
+  | "changes"
+  | "agents"
+  | "workshop"
+  | "assembly"
+  | "artifacts"
+  | "project"
+  | "quality"
+  | "evolution";
 const emit = defineEmits<{
   openProjectView: [view: { kind: ProjectViewKind; projectId: string }];
 }>();
@@ -49,6 +56,9 @@ function openEvolution() {
       </SidebarRow>
       <SidebarRow :disabled="!projects.activeProjectId" @select="open('agents')">
         <template #leading>◆</template>{{ t("projectNav.agents") }}
+      </SidebarRow>
+      <SidebarRow :disabled="!projects.activeProjectId" @select="open('workshop')">
+        <template #leading>✦</template>{{ t("projectNav.workshop") }}
       </SidebarRow>
       <SidebarRow :disabled="!projects.activeProjectId" @select="open('assembly')">
         <template #leading>◇</template>{{ t("projectNav.assembly") }}

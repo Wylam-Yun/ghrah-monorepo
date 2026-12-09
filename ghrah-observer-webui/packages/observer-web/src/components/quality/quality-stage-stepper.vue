@@ -8,6 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 import type { QualityCheckStatusView, QualityCheckSummaryView } from "@ghrah/protocol";
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
+import StageStepper from "@/components/ui/stage-stepper.vue";
+import type { StageStepperNode, StageStepperState } from "@/components/ui/stage-stepper";
 
 const props = defineProps<{
   task: QualityCheckSummaryView;
@@ -19,24 +21,23 @@ const { t } = useI18n();
 const STAGES = ["create", "facts", "agent", "verify", "persist", "verdict"] as const;
 const TOTAL_ITEMS = 6;
 
-type NodeState = "idle" | "done" | "active" | "waiting" | "failed" | "interrupted";
+type QualityStageKey = (typeof STAGES)[number];
 
-type StageNode = {
-  key: (typeof STAGES)[number];
+type QualityStageNode = StageStepperNode & {
+  key: QualityStageKey;
   order: number;
-  state: NodeState;
-  note: string;
-  glyph: string;
+  state: StageStepperState;
 };
 
-const nodes = computed<StageNode[]>(() => {
+const nodes = computed<QualityStageNode[]>(() => {
   const { task, status } = props;
-  const list: StageNode[] = STAGES.map((key, index) => ({
+  const list: QualityStageNode[] = STAGES.map((key, index) => ({
     key,
     order: index + 1,
     state: "idle",
     note: t(`quality.stageSub.${key}`),
     glyph: String(index + 1),
+    label: t(`quality.stage.${key}`),
   }));
   const markDone = (until: number) => {
     for (let index = 0; index < until && index < list.length; index += 1) {
@@ -101,140 +102,5 @@ const itemsLabel = computed(() => {
 </script>
 
 <template>
-  <div class="quality-stepper" role="list">
-    <div
-      v-for="node in nodes"
-      :key="node.key"
-      :class="['quality-step', `is-${node.state}`]"
-      role="listitem"
-    >
-      <span class="quality-step-node" aria-hidden="true">{{ node.glyph }}</span>
-      <span class="quality-step-label">{{ t(`quality.stage.${node.key}`) }}</span>
-      <span class="quality-step-note">{{ node.note }}</span>
-    </div>
-  </div>
-  <p class="quality-step-current">
-    <span>{{ currentNote }}</span>
-    <span class="quality-step-count">{{ itemsLabel }}</span>
-  </p>
+  <StageStepper :nodes="nodes" :current-note="currentNote" :items-label="itemsLabel" />
 </template>
-
-<style scoped>
-.quality-stepper {
-  display: flex;
-  padding-top: var(--spacing-2);
-}
-
-.quality-step {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  text-align: center;
-}
-
-.quality-step::after {
-  content: "";
-  position: absolute;
-  top: 0.7rem;
-  left: calc(50% + 0.9rem);
-  right: calc(-50% + 0.9rem);
-  height: 1px;
-  background: var(--color-border);
-}
-
-.quality-step:last-child::after {
-  display: none;
-}
-
-.quality-step-node {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  width: 1.4rem;
-  height: 1.4rem;
-  margin: 0 auto;
-  border: 1px solid var(--color-border-strong);
-  border-radius: 50%;
-  background: var(--color-surface);
-  color: var(--color-text-subtle);
-  font-family: var(--font-ui-code);
-  font-size: var(--font-ui-eyebrow);
-}
-
-.quality-step-label {
-  display: block;
-  margin-top: var(--spacing-2);
-  color: var(--color-text-muted);
-  font-size: var(--font-ui-note);
-}
-
-.quality-step-note {
-  display: block;
-  margin-top: 0.125rem;
-  color: var(--color-text-subtle);
-  font-family: var(--font-ui-code);
-  font-size: var(--font-ui-eyebrow);
-  overflow-wrap: anywhere;
-}
-
-.quality-step.is-done .quality-step-node {
-  border-color: var(--color-success);
-  color: var(--color-success);
-}
-
-.quality-step.is-done::after {
-  background: var(--color-success);
-}
-
-.quality-step.is-active .quality-step-node {
-  border-color: var(--color-action);
-  color: var(--color-action);
-  animation: quality-pulse 1.8s ease-in-out infinite;
-}
-
-.quality-step.is-waiting .quality-step-node {
-  border-color: var(--color-warn);
-  color: var(--color-warn);
-}
-
-.quality-step.is-failed .quality-step-node {
-  border-color: var(--color-danger);
-  color: var(--color-danger);
-}
-
-.quality-step.is-failed .quality-step-label {
-  color: var(--color-danger);
-}
-
-.quality-step.is-interrupted .quality-step-node {
-  border-color: var(--color-warn);
-  color: var(--color-warn);
-}
-
-.quality-step-current {
-  display: flex;
-  gap: var(--spacing-3);
-  align-items: baseline;
-  margin: var(--spacing-3) 0 0;
-  color: var(--color-text-muted);
-  font-size: var(--font-ui-note);
-}
-
-.quality-step-count {
-  margin-left: auto;
-  font-family: var(--font-ui-code);
-  font-size: var(--font-ui-eyebrow);
-  color: var(--color-text-subtle);
-}
-
-@keyframes quality-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgb(27 26 23 / 18%);
-  }
-  50% {
-    box-shadow: 0 0 0 0.25rem rgb(27 26 23 / 6%);
-  }
-}
-</style>
