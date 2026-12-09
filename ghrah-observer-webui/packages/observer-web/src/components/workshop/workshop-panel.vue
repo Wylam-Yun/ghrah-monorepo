@@ -47,11 +47,12 @@ import {
   type WorkshopNodeKey,
 } from "./workshop-nodes";
 import {
+  candidateCaseTurnIds,
   deriveWorkshopState,
   isTerminalTurnStatus,
   parseTestCasesCsv,
   parseTestCasesJson,
-  selectCaseTurn,
+  turnNodesOpenWithInput,
   type WorkshopTestCase,
 } from "./workshop-state";
 import {
@@ -621,7 +622,7 @@ function prepareEnvMessage(): string {
   if (agentName) {
     return `\u8bf7\u5e2e\u6211\u51c6\u5907\u6d4b\u8bd5\u73af\u5883\uff1a\u672c\u6b21\u4ea7\u7269\u662f ${kindLabel}\uff0c\u5305 ${pkg}\uff0c\u6210\u5458 ${members}\u3002\u8bf7\u628a\u8fd9\u4e9b\u6210\u5458\u52a0\u8f7d\u8fdb\u6d4b\u8bd5 Agent\u300c${agentName}\u300d\u7684\u6a21\u677f\uff08\u7528 update_template\uff09\uff0c\u518d\u7528 recreate_agent \u91cd\u5efa\u6d4b\u8bd5 Agent\uff0c\u5b8c\u6210\u540e\u544a\u8bc9\u6211\u3002`;
   }
-  return `\u8bf7\u5e2e\u6211\u51c6\u5907\u6d4b\u8bd5\u73af\u5883\uff1a\u672c\u6b21\u4ea7\u7269\u662f ${kindLabel}\uff0c\u5305 ${pkg}\uff0c\u6210\u5458 ${members}\u3002\u5f53\u524d\u9879\u76ee\u91cc\u8fd8\u6ca1\u6709\u627e\u5230\u6d4b\u8bd5 Agent\uff0c\u8bf7\u5148\u5e2e\u6211\u786e\u8ba4\u6216\u521b\u5efa\u4e00\u4e2a\uff0c\u628a\u8fd9\u4e9b\u6210\u5458\u52a0\u8f7d\u8fdb\u5b83\u7684\u6a21\u677f\uff08\u7528 update_template\uff09\u5e76\u91cd\u5efa\uff08\u7528 recreate_agent\uff09\uff0c\u5b8c\u6210\u540e\u544a\u8bc9\u6211\u3002`;
+  return `\u8bf7\u5e2e\u6211\u51c6\u5907\u6d4b\u8bd5\u73af\u5883\uff1a\u672c\u6b21\u4ea7\u7269\u662f ${kindLabel}\uff0c\u5305 ${pkg}\uff0c\u6210\u5458 ${members}\u3002\u5f53\u524d\u9879\u76ee\u91cc\u8fd8\u6ca1\u6709\u627e\u5230\u6d4b\u8bd5 Agent\uff0c\u8bf7\u5148\u5e2e\u6211\u521b\u5efa\u4e00\u4e2a\u540d\u4e3a testagent \u7684\u6d4b\u8bd5 Agent\uff0c\u628a\u8fd9\u4e9b\u6210\u5458\u52a0\u8f7d\u8fdb\u5b83\u7684\u6a21\u677f\uff08\u7528 update_template\uff09\u5e76\u91cd\u5efa\uff08\u7528 recreate_agent\uff09\uff0c\u5b8c\u6210\u540e\u544a\u8bc9\u6211\u3002`;
 }
 
 const prepareEnvBusy = ref(false);
@@ -754,9 +755,12 @@ function appendTestRoundSnapshot() {
   persistSnapshots();
 }
 
-async function runOneCase(target: AgentTarget, item: WorkshopTestCase) {
-  // 1. 发送前记录最新轮次作 baseline：之后的「新轮次」才算本用例的，
-  //    直接取最新一轮会把上一轮的轨迹误判进本轮。
+async function runOneCase(
+  target: AgentTarget,
+  item: WorkshopTestCase,
+  consumedTurnIds: Set<string>,
+) {
+  // 1. 发送前记录最新轮次作 baseline：之后的「新轮次」才可能是本用例的。
   let baselineTurnId: string | null;
   try {
     const before = await listAgentTurns(target.projectId, target.agentId, 1);
@@ -769,37 +773,73 @@ async function runOneCase(target: AgentTarget, item: WorkshopTestCase) {
     );
     return;
   }
-  // 2. 发送必须查回执：失败即 unknown，不进入轮询。
-  const sent = await observer.sendMessage(target, item.input);
-  if (!sent?.success) {
-    markCase(item, "unknown", `send failed: ${sent?.error ?? "no receipt"}`);
-    return;
+  // 2. 发送回执分两种失败：服务端明确拒绝（success:false）即 unknown 不进入轮询；
+  //    客户端层超时/异常（ws 60s 硬上限早于 Core 通讯超时）不代表发送失败——
+  //    轮次可能已在服务端正常执行，继续走归属核验，核验不上自然判 unknown。
+  let sendInconclusive = false;
+  try {
+    const sent = await observer.sendMessage(target, item.input);
+    if (!sent?.success) {
+      markCase(item, "unknown", `send failed: ${sent?.error ?? "no receipt"}`);
+      return;
+    }
+  } catch {
+    sendInconclusive = true;
   }
-  // 3. 轮询直到比 baseline 新的轮次到达终态；单次轮询的网络错误吃掉继续等，预算耗尽判超时。
+  // 3. 归属核验：直发回执不带轮次身份，位置（baseline 后的新轮次）只够当候选；
+  //    必须读候选轮次的 opener 用户消息、与本用例输入逐字命中才认。核验不上
+  //    宁判 unknown，绝不拿并发轮次（用户手动聊的）的轨迹误判。
   const deadline = Date.now() + CASE_POLL_BUDGET_MS;
-  let terminalTurnId: string | null = null;
-  while (Date.now() < deadline) {
+  let detail: Awaited<ReturnType<typeof readAgentTurnDetail>> | null = null;
+  let attributedTurnId: string | null = null;
+  while (Date.now() < deadline && !attributedTurnId) {
     await sleep(CASE_POLL_INTERVAL_MS);
     try {
       const page = await listAgentTurns(target.projectId, target.agentId, 20);
-      const candidate = selectCaseTurn(
+      const candidates = candidateCaseTurnIds(
         page.items.map((turn) => ({ turnId: turn.turn_id, status: turn.status })),
         baselineTurnId,
+        consumedTurnIds,
       );
-      if (candidate && isTerminalTurnStatus(candidate.status)) {
-        terminalTurnId = candidate.turnId;
-        break;
+      for (const candidateId of candidates) {
+        const candidateDetail = await readAgentTurnDetail(
+          target.projectId,
+          target.agentId,
+          candidateId,
+        );
+        if (turnNodesOpenWithInput(candidateDetail.nodes, item.input)) {
+          attributedTurnId = candidateId;
+          detail = candidateDetail;
+          consumedTurnIds.add(candidateId);
+          break;
+        }
       }
     } catch {
       // 单次轮询失败不消耗结论，预算耗尽自然超时。
     }
   }
-  if (!terminalTurnId) {
-    markCase(item, "unknown", "timeout: no terminal turn within 120s");
+  if (!attributedTurnId || !detail) {
+    const reason = sendInconclusive
+      ? "send outcome inconclusive (client timeout) and no turn with matching opener within 120s"
+      : "attribution failed: no turn with matching opener within 120s";
+    markCase(item, "unknown", reason);
     return;
   }
+  // 4. 等归属轮次到终态（sendMessage 是 await_reply，通常第一轮取回已是终态）。
+  while (!isTerminalTurnStatus(detail.turn.status) && Date.now() < deadline) {
+    await sleep(CASE_POLL_INTERVAL_MS);
+    try {
+      detail = await readAgentTurnDetail(target.projectId, target.agentId, attributedTurnId);
+    } catch {
+      // 单次轮询失败不消耗结论。
+    }
+  }
+  if (!isTerminalTurnStatus(detail.turn.status)) {
+    markCase(item, "unknown", "timeout: attributed turn not terminal within 120s");
+    return;
+  }
+  const terminalTurnId = attributedTurnId;
   try {
-    const detail = await readAgentTurnDetail(target.projectId, target.agentId, terminalTurnId);
     const judged = judgeTurn(item, detail);
     Object.assign(item, judged);
     turnDetails.value = { ...turnDetails.value, [item.id]: detail };
@@ -831,11 +871,13 @@ async function runTests() {
   if (!target || testingBusy.value) return;
   testingBusy.value = true;
   testingError.value = "";
+  // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
+  const consumedTurnIds = new Set<string>();
   try {
     for (const item of cases.value) {
       if (!item.input.trim()) continue;
       try {
-        await runOneCase(target, item);
+        await runOneCase(target, item, consumedTurnIds);
       } catch (error) {
         // 单条用例的意外失败标 unknown 并继续下一条，不中断整轮。
         markCase(item, "unknown", error instanceof Error ? error.message : String(error));

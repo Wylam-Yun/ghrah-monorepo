@@ -418,7 +418,8 @@ export default {
     },
     builderEndpoint: {
       existing: "构造 Agent 模型端点：{endpoint}（来自既有构造模板）。",
-      fromAgent: "构造 Agent 模型端点：{endpoint}——复制自 Agent「{agent}」的模型配置。",
+      fromAgent:
+        "构造 Agent 模型端点：{endpoint}——复制自 Agent「{agent}」创建时所用模板的模型配置。",
       single: "构造 Agent 模型端点：{endpoint}——实例里唯一已配置的 LLM 端点。",
       first: "构造 Agent 模型端点：{endpoint}——已配置 {count} 个 LLM 端点，取了第一个。",
     },

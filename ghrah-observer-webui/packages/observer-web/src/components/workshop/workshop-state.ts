@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ActionNode, ActionResultItem } from "@ghrah/protocol";
+import type { ActionNode, ActionResultItem, ChatMessageWire } from "@ghrah/protocol";
 import {
   WORKSHOP_NODE_KEYS,
   type WorkshopArtifactKind,
@@ -660,28 +660,52 @@ export interface TurnPollItem {
 }
 
 /**
- * 从轮次列表页（listTurns 契约：最新在前）选出本次用例的轮次：
- * baseline 之后才出现、且最靠近 baseline 的那个（最早创建的新轮次）。
+ * 从轮次列表页（listTurns 契约：最新在前）选出**待核验归属**的候选轮次 id：
+ * baseline 之后才出现、未被本轮其他用例消费的，按创建先后（最旧在前）返回。
  *
- * - `baselineTurnId` 是发送用例前最新一轮的 id；为 null 表示发送前没有任何轮次，
- *   页里所有轮次都是新的。
- * - 逐条扫描遇到 baseline 即停：它之前的（更新的）才是新轮次。
- * - baseline 非空却在页内找不到（页被截断）：返回 null 继续等，宁可超时标 unknown，
+ * 位置只够当候选，不是归属证据：并发轮次（用户手动聊的、注入的）可能排在本用例
+ * 轮次前后，单靠位置会把别人的轨迹误判进本用例。归属必须再由
+ * `turnNodesOpenWithInput` 核验 opener 文本逐字命中。
+ *
+ * - `baselineTurnId` 是发送用例前最新一轮的 id；为 null 表示发送前没有任何轮次。
+ * - baseline 非空却在页内找不到（页被截断）：返回空数组继续等，宁可超时标 unknown，
  *   也不拿旧轮次误判——截断场景下任何选择都不可信。
- * - 返回新轮次里最旧的一个：用例逐条串行发送，第一条新轮次就是本用例的；
- *   期间用户手动聊出来的更新轮次不能越位。
  */
-export function selectCaseTurn(
+export function candidateCaseTurnIds(
   items: readonly TurnPollItem[],
   baselineTurnId: string | null,
-): TurnPollItem | null {
-  const fresh: TurnPollItem[] = [];
+  consumed: ReadonlySet<string>,
+): string[] {
+  const fresh: string[] = [];
   for (const item of items) {
     if (baselineTurnId !== null && item.turnId === baselineTurnId) {
-      return fresh.at(-1) ?? null;
+      return fresh.reverse().filter((id) => !consumed.has(id));
     }
-    fresh.push(item);
+    fresh.push(item.turnId);
   }
-  if (baselineTurnId !== null) return null;
-  return fresh.at(-1) ?? null;
+  if (baselineTurnId !== null) return [];
+  return fresh.reverse().filter((id) => !consumed.has(id));
+}
+
+/** 把 wire 消息的 content_blocks 拼成纯文本（text 块按序拼接，非文本块忽略）。 */
+export function wireMessageText(message: ChatMessageWire): string {
+  return (message.content_blocks ?? [])
+    .map((block) => (block.type === "text" ? block.text : ""))
+    .join("");
+}
+
+/**
+ * 核验候选轮次的 opener：任一节点的 messages_delta 里存在 role=user 且文本与
+ * 本用例输入**逐字相同**的消息，才算该轮次属于这条用例（实证：opener 用户输入
+ * 逐字保存在首轮节点的 content_blocks text 里）。核验不上就不能拿它判定——
+ * 位置相近不是证据。
+ */
+export function turnNodesOpenWithInput(nodes: readonly ActionNode[], input: string): boolean {
+  for (const node of nodes) {
+    for (const message of node.messages_delta ?? []) {
+      if (message.role !== "user") continue;
+      if (wireMessageText(message) === input) return true;
+    }
+  }
+  return false;
 }

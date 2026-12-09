@@ -441,7 +441,7 @@ export default {
     builderEndpoint: {
       existing: "Builder endpoint: {endpoint} (from the existing builder template).",
       fromAgent:
-        "Builder endpoint: {endpoint} — copied from the model configuration of agent {agent}.",
+        "Builder endpoint: {endpoint} — copied from the template model configuration agent {agent} was created with.",
       single: "Builder endpoint: {endpoint} — the only LLM endpoint configured in this instance.",
       first: "Builder endpoint: {endpoint} — the first of {count} configured LLM endpoints.",
     },

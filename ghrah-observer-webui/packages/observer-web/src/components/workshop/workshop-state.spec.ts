@@ -5,6 +5,7 @@
 import type { ActionNode } from "@ghrah/protocol";
 import { describe, expect, it } from "vitest";
 import {
+  candidateCaseTurnIds,
   deriveWorkshopState,
   extractLatestSpec,
   isTerminalTurnStatus,
@@ -12,7 +13,8 @@ import {
   parseGhrahSpecTexts,
   parseTestCasesCsv,
   parseTestCasesJson,
-  selectCaseTurn,
+  turnNodesOpenWithInput,
+  wireMessageText,
 } from "./workshop-state";
 
 function node(
@@ -305,36 +307,82 @@ describe("turn polling helpers", () => {
     }
   });
 
-  it("selects the oldest fresh turn after the baseline (listTurns is newest-first)", () => {
+  it("lists fresh candidate ids oldest-first, excluding consumed ones", () => {
     const items = [
       { turnId: "n3", status: "open" },
       { turnId: "n2", status: "closed" },
       { turnId: "n1", status: "closed" },
     ];
-    // baseline 是 n1：n2/n3 都是新轮次，最靠近 baseline 的 n2 才是本用例的。
-    expect(selectCaseTurn(items, "n1")?.turnId).toBe("n2");
+    // baseline 是 n1：n2/n3 都是新轮次，最旧在前；n2 被消费后只剩 n3。
+    expect(candidateCaseTurnIds(items, "n1", new Set())).toEqual(["n2", "n3"]);
+    expect(candidateCaseTurnIds(items, "n1", new Set(["n2"]))).toEqual(["n3"]);
   });
 
-  it("returns null when no turn is newer than the baseline", () => {
-    expect(selectCaseTurn([{ turnId: "n1", status: "closed" }], "n1")).toBeNull();
-    expect(selectCaseTurn([], "n1")).toBeNull();
-    expect(selectCaseTurn([], null)).toBeNull();
+  it("returns no candidates when no turn is newer than the baseline", () => {
+    expect(candidateCaseTurnIds([{ turnId: "n1", status: "closed" }], "n1", new Set())).toEqual([]);
+    expect(candidateCaseTurnIds([], "n1", new Set())).toEqual([]);
+    expect(candidateCaseTurnIds([], null, new Set())).toEqual([]);
   });
 
-  it("treats every turn as fresh when baseline is null and picks the oldest", () => {
+  it("treats every turn as candidate when baseline is null", () => {
     const items = [
       { turnId: "n2", status: "open" },
       { turnId: "n1", status: "closed" },
     ];
-    expect(selectCaseTurn(items, null)?.turnId).toBe("n1");
+    expect(candidateCaseTurnIds(items, null, new Set())).toEqual(["n1", "n2"]);
   });
 
-  it("returns null when the baseline is missing from a truncated page", () => {
+  it("returns no candidates when the baseline is missing from a truncated page", () => {
     // 页被截断找不到 baseline 时宁可继续等（最终超时标 unknown），也不拿旧轮次误判。
     const items = [
       { turnId: "n3", status: "closed" },
       { turnId: "n2", status: "closed" },
     ];
-    expect(selectCaseTurn(items, "n1")).toBeNull();
+    expect(candidateCaseTurnIds(items, "n1", new Set())).toEqual([]);
+  });
+});
+
+describe("turn attribution by opener text", () => {
+  function openerNode(input: string, role: "user" | "ai" = "user"): ActionNode {
+    return {
+      ...node("1", null),
+      messages_delta: [
+        {
+          role,
+          content_blocks: [{ type: "text", text: input }],
+          metadata: {},
+        },
+      ],
+    } as ActionNode;
+  }
+
+  it("matches when a user message text equals the case input verbatim", () => {
+    const nodes = [openerNode("查一下订单")];
+    expect(turnNodesOpenWithInput(nodes, "查一下订单")).toBe(true);
+  });
+
+  it("rejects non-user roles and mismatched or whitespace-differing text", () => {
+    expect(turnNodesOpenWithInput([openerNode("查一下订单", "ai")], "查一下订单")).toBe(false);
+    expect(turnNodesOpenWithInput([openerNode("别的输入")], "查一下订单")).toBe(false);
+    // 逐字匹配：首尾空白差异也不算命中（防止近似文本错认）。
+    expect(turnNodesOpenWithInput([openerNode("查一下订单 ")], "查一下订单")).toBe(false);
+  });
+
+  it("scans every node in the turn, not just the first", () => {
+    const nodes = [openerNode("无关"), openerNode("查一下订单")];
+    expect(turnNodesOpenWithInput(nodes, "查一下订单")).toBe(true);
+  });
+
+  it("wireMessageText joins text blocks and ignores non-text blocks", () => {
+    expect(
+      wireMessageText({
+        role: "user",
+        content_blocks: [
+          { type: "text", text: "a" },
+          { type: "text", text: "b" },
+        ],
+        metadata: {},
+      }),
+    ).toBe("ab");
   });
 });
