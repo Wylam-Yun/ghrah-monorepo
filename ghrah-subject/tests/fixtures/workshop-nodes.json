@@ -1,0 +1,162 @@
+{
+  "format": "ghrah.workshop-nodes.v1",
+  "nodes": [
+    {
+      "key": "requirements",
+      "order": 1,
+      "skillSection": "### 1. 弄清需求 → 停止点 ①",
+      "tools": [],
+      "branchTools": {
+        "skill": [],
+        "operation": [],
+        "agent_template": []
+      },
+      "completion": "first-ghrah-spec-block"
+    },
+    {
+      "key": "spec",
+      "order": 2,
+      "skillSection": "### 2. 起草 Spec → 停止点 ②",
+      "tools": [
+        "author_template"
+      ],
+      "branchTools": {
+        "skill": [],
+        "operation": [],
+        "agent_template": [
+          "author_template"
+        ]
+      },
+      "completion": "user-confirms-spec"
+    },
+    {
+      "key": "generation",
+      "order": 3,
+      "skillSection": "### 3. 生成与校验",
+      "templateSection": "### 3. 渲染确认",
+      "tools": [
+        "create_draft",
+        "author_skill",
+        "author_operation",
+        "author_template",
+        "build_package",
+        "validate_artifact"
+      ],
+      "branchTools": {
+        "skill": [
+          "create_draft",
+          "author_skill",
+          "build_package",
+          "validate_artifact"
+        ],
+        "operation": [
+          "create_draft",
+          "author_operation",
+          "build_package",
+          "validate_artifact"
+        ],
+        "agent_template": [
+          "author_template"
+        ]
+      },
+      "completion": "validation-passed"
+    },
+    {
+      "key": "review",
+      "order": 4,
+      "skillSection": "### 4. 安装 → 停止点 ③",
+      "templateSection": "### 4. 保存模板并创建 Agent → 停止点 ③ ④",
+      "tools": [
+        "install_package",
+        "save_template",
+        "instantiate_agent"
+      ],
+      "branchTools": {
+        "skill": [
+          "install_package"
+        ],
+        "operation": [
+          "install_package"
+        ],
+        "agent_template": [
+          "save_template",
+          "instantiate_agent"
+        ]
+      },
+      "completion": "install-or-instantiate-succeeded"
+    },
+    {
+      "key": "testing",
+      "order": 5,
+      "skillSection": "## 环境测试（三种产物共用）",
+      "tools": [
+        "read_trace",
+        "update_template",
+        "recreate_agent"
+      ],
+      "branchTools": {
+        "skill": [
+          "read_trace",
+          "update_template",
+          "recreate_agent"
+        ],
+        "operation": [
+          "read_trace",
+          "update_template",
+          "recreate_agent"
+        ],
+        "agent_template": [
+          "read_trace",
+          "update_template",
+          "recreate_agent"
+        ]
+      },
+      "completion": "user-finishes-testing"
+    },
+    {
+      "key": "delivery",
+      "order": 6,
+      "skillSection": "## 交付（三种产物共用）",
+      "tools": [],
+      "branchTools": {
+        "skill": [],
+        "operation": [],
+        "agent_template": []
+      },
+      "completion": "user-finishes-delivery"
+    }
+  ],
+  "stopPoints": [
+    {
+      "id": "requirements-missing",
+      "marker": "①",
+      "phrases": [
+        "请补充上面缺的信息，补齐后我起草 Spec。"
+      ]
+    },
+    {
+      "id": "spec-review",
+      "marker": "②",
+      "phrases": [
+        "请审阅。回复\"确认 Spec\"我就生成；要改请直接说改哪里。",
+        "请审阅模板。回复\"确认 Spec\"我就继续；要改请直接说改哪里。"
+      ]
+    },
+    {
+      "id": "install-or-save",
+      "marker": "③",
+      "phrases": [
+        "Skill 已通过校验。安装后它会出现在实例的能力目录里，可以被 Agent 模板引用。回复\"确认安装\"我就安装；只想先看看可以回复\"先不装\"。",
+        "Operation 已通过校验。安装后业务 Agent 就能调用它。回复\"确认安装\"我就安装；只想先看看可以回复\"先不装\"。",
+        "模板已通过校验。保存后它会出现在实例的模板列表里，可以用它创建 Agent。回复\"确认保存\"我就保存；只想先看看可以回复\"先不存\"。"
+      ]
+    },
+    {
+      "id": "create-agent",
+      "marker": "④",
+      "phrases": [
+        "即将用模板 <template_id> 创建并启动 Agent「<名字>」。回复\"确认创建\"我就开始。"
+      ]
+    }
+  ]
+}
