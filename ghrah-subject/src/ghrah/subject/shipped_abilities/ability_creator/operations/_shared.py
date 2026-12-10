@@ -54,6 +54,22 @@ def port_or_failure(services: Any) -> Any | ActionResult:
     return port
 
 
+def is_failure(value: Any) -> bool:
+    """判断 ``project_id_or_failure`` / ``port_or_failure`` 的返回是不是 FAILURE 结果。
+
+    这两个函数失败时直接返回一个 ``ActionResult``。包内 Operation 不要为了做这个
+    判断去 import ``ghrah.types``：Subject 不得依赖 Core 命名空间，模块边界守卫
+    按文件计这类 import，且基线只降不升。
+
+    Args:
+        value: 上述两个函数的返回值。
+
+    Returns:
+        是 FAILURE 结果时为 ``True``；拿到正常值（项目 id、命令端口）时为 ``False``。
+    """
+    return isinstance(value, ActionResult)
+
+
 def receipt_to_result(
     receipt: dict[str, Any], *, ok_data: dict[str, Any] | None = None
 ) -> ActionResult:

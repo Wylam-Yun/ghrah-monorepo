@@ -10,11 +10,11 @@ from typing import Any
 
 from _shared import (  # type: ignore[import-not-found]
     failure,
+    is_failure,
     port_or_failure,
     project_id_or_failure,
     success,
 )
-from ghrah.types.results import ActionResult
 from pydantic import BaseModel, ConfigDict, Field
 
 PERMISSIONS: dict[str, object] = {"require_hitl": True}
@@ -49,12 +49,12 @@ class Output(BaseModel):
     member: str
 
 
-async def execute(call: Any, services: Any) -> ActionResult:
+async def execute(call: Any, services: Any) -> Any:
     project_id = project_id_or_failure(call)
-    if isinstance(project_id, ActionResult):
+    if is_failure(project_id):
         return project_id
     port = port_or_failure(services)
-    if isinstance(port, ActionResult):
+    if is_failure(port):
         return port
     args = dict(call.arguments)
     receipt = await port.dispatch(
