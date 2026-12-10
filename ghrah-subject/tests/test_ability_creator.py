@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -930,6 +931,49 @@ def test_workflow_skill_has_the_builder_draft_the_spec() -> None:
     # 停止点 ① 只在需求本身说不通时才停
     stop_one = text.split("| ① 需求不清 |")[1].split("\n", 1)[0]
     assert "说不通" in stop_one, stop_one
+
+
+def test_workflow_skill_drafts_cases_as_test_case_blocks() -> None:
+    """起草用例时每条单独一个 ```test-case 代码块，块里是一段自然语言。
+
+    背景（2026-12-10 真机）：用户让构造 Agent 创建测试用例，它拟了 4 条，但写成了
+    一张 Markdown 表格。工坊的「从聊天导入」只认代码块，一条也导不进来。
+    根因是工作流只说了「拟一版用例表」，没规定格式；用例本来多为自然语言，
+    所以定为每条一个 test-case 代码块，不要求 JSON。
+
+    这里用前端 ``parseTestCaseBlocks`` 的同一段正则去解析 SKILL.md 里的示例，
+    保证「工作流教的写法」和「前端能导入的格式」是同一个，而不是各说各的。
+    """
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    # 与前端 workshop-state.ts 的 parseTestCaseBlocks 保持同一写法。
+    pattern = re.compile(r"```test-case[^\S\r\n]*\r?\n([\s\S]*?)```")
+    blocks = [
+        m.group(1).replace("\r\n", "\n").replace("\r", "\n").strip() for m in pattern.finditer(text)
+    ]
+    # 工作流里要有能照着写的示例，且示例本身能被前端解析成用例。
+    assert len(blocks) >= 2, f"SKILL.md 里没有 test-case 示例代码块：{blocks}"
+    for block in blocks:
+        assert block, "空的 test-case 块"
+        # 块里是发给被测对象的原话，不是结构化数据。
+        assert not block.startswith(("{", "[")), f"示例用例写成了结构化数据：{block!r}"
+        assert "must_call" not in block and "input" not in block
+
+    # 规则要写明。
+    drafting = text.split("### 1. 起草用例")[1].split("### 2.")[0]
+    assert "一条用例一个代码块" in drafting
+    assert "写成一段自然语言" in drafting
+    assert "不要写成 JSON" in drafting
+    # 旧的四列表格不能再出现。
+    for banned in ("`must_call` / `forbid_call`", "`expected_output` |", "每条用例四列"):
+        assert banned not in text, f"技能文本仍在要求旧的四列用例表：{banned!r}"
+
+    # 页面不自动判定：工作流不能再让构造 Agent 逐条出通过/失败。
+    assert "页面不自动判通过或失败" in text
+    assert "通过 / 失败 / 无法判定" not in text
+    # 用户让它帮忙分析时仍可用 read_trace 读轨迹（一致性门禁也要求这个小节提到它）。
+    assert "read_trace" in text.split("## 环境测试（三种产物共用）")[1].split("## 交付")[0]
 
 
 # ───────────────────────── 渲染与保存认同一套规则 ─────────────────────────
