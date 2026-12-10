@@ -905,6 +905,33 @@ def test_workflow_skill_no_longer_makes_the_user_supply_endpoint_or_version() ->
     assert table_rows == [], table_rows
 
 
+def test_workflow_skill_has_the_builder_draft_the_spec() -> None:
+    """Spec 的每一项由构造 Agent 拟好，用户只审阅——不能再把 Spec 拆成问卷。
+
+    背景（2026-12-10 真机）：用户说「我想做一个调研 agent harness 最新论文的 skill」，
+    构造 Agent 回了一整页要用户填的表（触发场景、步骤、期望输出、安全边界、
+    包名、key）。用户要的是直接看到一版 Spec 再改。
+    """
+    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    # 不许再出现「让用户填」的指令
+    for banned in (
+        "请补充上面缺的信息，补齐后我起草 Spec",
+        "四项缺任何一项就停下来问",
+        "它不是程序，不能执行动作",
+        "没选就问一句",
+    ):
+        assert banned not in text, f"技能文本仍在让用户逐项提供：{banned!r}"
+    # 要明确写出新的默认行为
+    assert "你负责起草，用户负责审阅" in text
+    assert "Skill 的步骤里可以调用工具" in text
+    assert "产物类型由你从需求里判断" in text
+    # 停止点 ① 只在需求本身说不通时才停
+    stop_one = text.split("| ① 需求不清 |")[1].split("\n", 1)[0]
+    assert "说不通" in stop_one, stop_one
+
+
 # ───────────────────────── 渲染与保存认同一套规则 ─────────────────────────
 #
 # 背景（2026-12-08 真机）：author_template 返回 passed=true，用户确认了，
