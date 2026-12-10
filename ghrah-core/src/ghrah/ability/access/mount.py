@@ -40,20 +40,23 @@ __all__ = [
     "ALREADY_MOUNTED",
     "MOUNTED",
     "MOUNTED_UNBOUND",
+    "UNMOUNTED",
     "MountError",
     "MountResult",
     "key_of",
     "mount_member",
     "split_member",
+    "unmount_member",
 ]
 
 MOUNTED = "mounted"
 MOUNTED_UNBOUND = "mounted_unbound"
 ALREADY_MOUNTED = "already_mounted"
+UNMOUNTED = "unmounted"
 
 
 class MountError(RuntimeError):
-    """挂载被拒绝或失败；``code`` 是稳定的原因码，``detail`` 给人看。"""
+    """挂载或卸载被拒绝、失败；``code`` 是稳定的原因码，``detail`` 给人看。"""
 
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
@@ -63,10 +66,12 @@ class MountError(RuntimeError):
 
 @dataclass(frozen=True)
 class MountResult:
-    """一次挂载的结果。
+    """一次挂载或卸载的结果。
 
     Attributes:
-        status: :data:`MOUNTED` / :data:`MOUNTED_UNBOUND` / :data:`ALREADY_MOUNTED`。
+        status: 挂载为 :data:`MOUNTED` / :data:`MOUNTED_UNBOUND` /
+            :data:`ALREADY_MOUNTED`；卸载为 :data:`UNMOUNTED` /
+            :data:`ALREADY_MOUNTED`（成员本就不在）。
         member: 成员全名。
         tool_name: 模型可见的工具名；没有可执行对象时为空串。
         changed: 是否真的改了状态（幂等命中时为 ``False``）。
@@ -382,3 +387,81 @@ def _snapshot_entry(materializer: Any, member: str, version: str, bind: bool) ->
     if len(requests) != 1:
         raise StartupGrantError(f"成员 {member} 解析出 {len(requests)} 条快照条目，应为 1 条")
     return requests[0]
+
+
+async def unmount_member(
+    *,
+    materializer: Any,
+    store: AbilityAccessStore,
+    instances: AgentInstanceStore,
+    agent: str,
+    table: AuthorizedToolTable,
+    agent_handle: Any,
+    member: str,
+    version: str,
+) -> MountResult:
+    """给一个 Agent 卸载一个成员，不重启。
+
+    注销执行对象、撤销授权与工具选择、从实例快照移除。下一轮起模型工具列表
+    不再包含它，硬调由接纳层拒绝；重启后也不会回来。
+
+    Args:
+        materializer: 启动物化器（取写授权的身份）。
+        store: 授权关系库。
+        instances: 实例快照库。
+        agent: 稳定 Agent ID。
+        table: Agent 当前的授权工具表。
+        agent_handle: 运行中的 Agent 句柄。
+        member: 成员全名。
+        version: 成员所属包的版本。
+
+    Returns:
+        卸载结果；成员本就不在时为 :data:`ALREADY_MOUNTED` 且 ``changed=False``。
+
+    Raises:
+        MountError: Agent 正忙或实例快照不存在。
+    """
+    if getattr(agent_handle, "busy", False):
+        raise MountError("agent_busy", "Agent 正在处理消息，稍后重试")
+    actor: AccessIdentity = materializer._actor  # noqa: SLF001 - 与启动核定同一身份
+    snapshot = await instances.get(agent)
+    if snapshot is None:
+        raise MountError("agent_not_found", f"实例快照不存在：{agent}")
+    if not _in_snapshot(snapshot, member, version):
+        return MountResult(ALREADY_MOUNTED, member, changed=False)
+
+    namespace, package_name, key = split_member(member)
+    instance_id = _instance_id(f"{namespace}.{package_name}", version)
+    tool_name = key_of(member)
+
+    # 1. 注销执行对象。按实例与成员键定位，不用工具名（工具名可被改名）。
+    if agent_handle is not None:
+        for ability in [a for a in table if getattr(a, "member_reference", None) is not None]:
+            reference = ability.member_reference
+            if reference.instance_id == instance_id and reference.member == key:
+                table.remove(ability)
+                agent_handle.unregister_ability(ability.name)
+                tool_name = ability.name
+
+    # 2. 部分撤销：只移除这个成员的地址，同别名下的其他成员保留；
+    #    关系库会一并清掉它对应的工具选择行。
+    try:
+        await store.write_revoke(
+            actor,
+            agent,
+            RevokeAbilityRequest(
+                alias=package_name,
+                members=[f"operations/{key}"],
+                expected_revision=await store.agent_revision(actor, agent),
+            ),
+        )
+    except AccessError as error:
+        raise MountError(error.code, f"撤销授权被关系库拒绝：{member}") from error
+
+    # 3. 从实例快照移除。
+    try:
+        await instances.remove_member(agent, member, version=version)
+    except Exception as error:  # noqa: BLE001 - 快照不移除，重启后成员会回来
+        raise MountError("snapshot_write_failed", f"{member}: {error}") from error
+
+    return MountResult(UNMOUNTED, member, tool_name)

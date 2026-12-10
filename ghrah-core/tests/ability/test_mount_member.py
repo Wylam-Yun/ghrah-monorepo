@@ -23,7 +23,7 @@ from ghrah.ability.access import (
     GrantRule,
     StartupGrantMaterializer,
 )
-from ghrah.ability.access.mount import MountResult, mount_member
+from ghrah.ability.access.mount import MountResult, mount_member, unmount_member
 from ghrah.ability.assembly import AbilityAssembly
 from ghrah.ability.execution.executor import LocalAbilityExecutor
 from ghrah.ability.package.generate import build
@@ -482,3 +482,106 @@ async def test_restart_keeps_only_what_is_in_the_snapshot(harness: _Harness):
 
     assert await _granted_members(restarted, "beta_kit") == []
     assert "op_b" not in restarted.agent.get_abilities()
+
+
+async def _unmount(harness: _Harness, member: str, version: str) -> MountResult:
+    return await unmount_member(
+        materializer=harness.materializer,
+        store=harness.store,
+        instances=harness.instances,
+        agent=AGENT,
+        table=harness.table,
+        agent_handle=harness.agent,
+        member=member,
+        version=version,
+    )
+
+
+async def test_unmount_removes_it_from_the_running_agent(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    assert "op_b" in await harness.visible_tools()
+
+    result = await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+
+    assert result.status == "unmounted"
+    assert "op_b" not in harness.agent.get_abilities()
+    assert "op_b" not in await harness.visible_tools()
+    assert await _granted_members(harness, "beta_kit") == []
+    assert await _bound_tool_names(harness, "beta_kit") == []
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert [item["member"] for item in snapshot.members] == ["alpha.alpha_kit.op_a"]
+
+
+async def test_unmounted_member_cannot_be_called(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    assert (await harness.call("op_b")).outcome.value == "success"
+
+    await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+
+    outcome = await harness.call("op_b")
+    assert outcome.outcome.value == "failure"
+
+
+async def test_unmount_keeps_the_other_members(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+
+    visible = await harness.visible_tools()
+    assert "op_a" in visible
+    assert "execute_tool" in visible
+    assert (await harness.call("op_a")).outcome.value == "success"
+
+
+async def test_unmounted_member_does_not_come_back_after_restart(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+    restarted = await _restart_from_snapshot(harness)
+
+    assert "op_b" not in restarted.agent.get_abilities()
+    assert await _granted_members(restarted, "beta_kit") == []
+
+
+async def test_unmount_a_member_that_was_there_at_startup(harness: _Harness):
+    """启动时就装着的成员也能卸载。"""
+    result = await _unmount(harness, "alpha.alpha_kit.op_a", "0.1.0")
+
+    assert result.status == "unmounted"
+    assert "op_a" not in harness.agent.get_abilities()
+    assert "op_a" not in await harness.visible_tools()
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert snapshot.members == []
+
+
+async def test_unmount_unknown_member_reports_no_change(harness: _Harness):
+    result = await _unmount(harness, "beta.beta_kit.missing", "0.1.0")
+
+    assert result.status == "already_mounted"
+    assert result.changed is False
+
+
+async def test_unmount_is_idempotent(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    first = await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+    second = await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+
+    assert first.status == "unmounted"
+    assert second.status == "already_mounted"
+    assert second.changed is False
+
+
+async def test_member_can_be_mounted_again_after_unmount(harness: _Harness):
+    """卸载后重新挂载：只登记一个对象，可用，快照里只有一条。"""
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+
+    again = await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+
+    assert again.status == "mounted"
+    assert harness.agent.get_abilities().count("op_b") == 1
+    assert "op_b" in await harness.visible_tools()
+    assert (await harness.call("op_b")).outcome.value == "success"
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert [item["member"] for item in snapshot.members].count("beta.beta_kit.op_b") == 1
