@@ -324,6 +324,8 @@ _COMMANDS: frozenset[str] = frozenset(
         CommandType.STOP_AGENT_ASSEMBLY.value,
         CommandType.UPDATE_AGENT_ASSEMBLY.value,
         CommandType.UPDATE_AGENT_MODEL.value,
+        CommandType.AGENT_MOUNT_MEMBER.value,
+        CommandType.AGENT_UNMOUNT_MEMBER.value,
         CommandType.DELETE_AGENT_ASSEMBLY.value,
         CommandType.HITL_RESPONSE.value,
         CommandType.SESSION_CREATE.value,
@@ -600,6 +602,8 @@ class CoreUnit:
             CommandType.STOP_AGENT_ASSEMBLY.value: self._handle_stop_agent_assembly,
             CommandType.UPDATE_AGENT_ASSEMBLY.value: self._handle_update_agent_assembly,
             CommandType.UPDATE_AGENT_MODEL.value: self._handle_update_agent_model,
+            CommandType.AGENT_MOUNT_MEMBER.value: self._handle_agent_mount_member,
+            CommandType.AGENT_UNMOUNT_MEMBER.value: self._handle_agent_unmount_member,
             CommandType.DELETE_AGENT_ASSEMBLY.value: self._handle_delete_agent_assembly,
             CommandType.GET_AGENT_CONFIG.value: self._handle_get_agent_config,
             CommandType.EXECUTE_ABILITY.value: self._handle_execute_ability,
@@ -894,6 +898,34 @@ class CoreUnit:
         if self._supervisor is None:
             raise RuntimeError("CoreUnit not initialized (init(ctx) first)")
         return self._supervisor
+
+    def _require_assembly_materializer(self) -> Any:
+        """取授权装配边界（启动物化器）；builtin 模式未接线时抛错。"""
+        if self._startup_materializer is None:
+            raise RuntimeError("Authorized assembly is not configured for this CoreUnit")
+        return self._startup_materializer
+
+    async def _agent_handle(self, agent_id: str) -> Any | None:
+        """按稳定 Agent ID 取运行中的句柄；未运行返回 ``None``（不猜名称）。"""
+        supervisor = self._require_supervisor()
+        getter = getattr(supervisor, "get_agent_handle_by_id", None)
+        if not callable(getter):
+            return None
+        return await getter(agent_id)
+
+    @staticmethod
+    def _live_table(agent_handle: Any) -> Any:
+        """运行中 Agent 当前的授权工具表（带工具面）；离线时给一张空表。
+
+        工具面每轮遍历的就是这张表，往里加对象下一轮即对模型可见。
+        """
+        from ghrah.ability.access.startup import AuthorizedToolTable
+
+        surface = getattr(agent_handle, "_tool_surface", None)
+        table = getattr(surface, "table", None)
+        if table is None:
+            return AuthorizedToolTable()
+        return table
 
     def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """经宿主 emit 发送 core 域事件（``core:{event_type}``，fire-and-forget）。
@@ -1486,6 +1518,87 @@ class CoreUnit:
         return ModelOverrides(
             **{key: value for key, value in payload.items() if key in names and value is not None}
         )
+
+    async def _handle_agent_mount_member(
+        self, payload: dict[str, Any], cmd_ctx: Any
+    ) -> dict[str, Any]:
+        """给 Agent 挂载一个成员（Operation 或 Skill），不重启。
+
+        在线且空闲：授权、执行对象与实例快照一起变更，下一轮生效。Agent 正在
+        处理消息则拒绝（``agent_busy``）。Agent 未运行：只落库，下次启动生效。
+        失败时授权与工具选择已回滚。
+        """
+        del cmd_ctx
+        agent_id = str(payload.get("agent_id") or "").strip()
+        member = str(payload.get("member") or "").strip()
+        version = str(payload.get("version") or "").strip()
+        bind = payload.get("bind", True)
+        if not agent_id or not member:
+            return self._err("agent_id and member are required")
+        if not version:
+            return self._err("version is required")
+        if not isinstance(bind, bool):
+            return self._err("bind must be a boolean")
+        try:
+            materializer = self._require_assembly_materializer()
+            instances = self._require_agent_instances()
+            handle = await self._agent_handle(agent_id)
+        except RuntimeError as error:
+            return self._err(str(error))
+
+        from ghrah.ability.access.mount import MountError, mount_member
+
+        try:
+            result = await mount_member(
+                materializer=materializer,
+                store=materializer._store,
+                instances=instances,
+                agent=agent_id,
+                table=self._live_table(handle),
+                agent_handle=handle,
+                member=member,
+                version=version,
+                bind=bind,
+            )
+        except MountError as error:
+            return self._err(error.code)
+        return self._ok({"status": result.status, "member": result.member})
+
+    async def _handle_agent_unmount_member(
+        self, payload: dict[str, Any], cmd_ctx: Any
+    ) -> dict[str, Any]:
+        """给 Agent 卸载一个成员，不重启。下一轮起模型不再看到它，硬调被拒。"""
+        del cmd_ctx
+        agent_id = str(payload.get("agent_id") or "").strip()
+        member = str(payload.get("member") or "").strip()
+        version = str(payload.get("version") or "").strip()
+        if not agent_id or not member:
+            return self._err("agent_id and member are required")
+        if not version:
+            return self._err("version is required")
+        try:
+            materializer = self._require_assembly_materializer()
+            instances = self._require_agent_instances()
+            handle = await self._agent_handle(agent_id)
+        except RuntimeError as error:
+            return self._err(str(error))
+
+        from ghrah.ability.access.mount import MountError, unmount_member
+
+        try:
+            result = await unmount_member(
+                materializer=materializer,
+                store=materializer._store,
+                instances=instances,
+                agent=agent_id,
+                table=self._live_table(handle),
+                agent_handle=handle,
+                member=member,
+                version=version,
+            )
+        except MountError as error:
+            return self._err(error.code)
+        return self._ok({"status": result.status, "member": result.member})
 
     async def _handle_get_agent_config(
         self, payload: dict[str, Any], cmd_ctx: Any

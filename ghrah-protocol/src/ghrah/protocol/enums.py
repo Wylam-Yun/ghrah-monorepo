@@ -73,6 +73,11 @@ class CommandType(StrEnum):
     DELETE_AGENT_ASSEMBLY = "delete_agent_assembly"
     # 局部更新：只改实例快照里的模型引用与请求参数（对应旧 model.configure）。
     UPDATE_AGENT_MODEL = "update_agent_model"
+    # 运行期挂载/卸载单个成员：不重启、不换 Agent ID，授权、执行对象与实例
+    # 快照一起变更。与已停用的 REGISTER_ABILITY / UNREGISTER_ABILITY 不是一回事：
+    # 那是绕过授权关系库的直接注册，这两个走授权装配边界。
+    AGENT_MOUNT_MEMBER = "agent_mount_member"
+    AGENT_UNMOUNT_MEMBER = "agent_unmount_member"
 
     # ─── Supervisor 类（Observer → Subject → Core）───
 

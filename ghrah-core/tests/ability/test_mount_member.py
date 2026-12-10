@@ -31,6 +31,7 @@ from ghrah.ability.package.installer import AbilityInstaller
 from ghrah.agents.builder import AgentBuilder
 from ghrah.core.agents import AgentInstanceStore
 from ghrah.core.agents.assembly import resolve_assembly
+from ghrah.core.unit import CoreUnit
 from ghrah.manifest.resolver import ResolvedAgent
 from ghrah.types.results import ActionResult
 
@@ -142,13 +143,16 @@ class _Harness:
         store: AbilityAccessStore,
         materializer: StartupGrantMaterializer,
         instances: AgentInstanceStore,
+        assembly: AbilityAssembly,
         resolved: ResolvedAgent,
         table: Any,
         agent: Any,
         llm: _RecordingLLM,
     ) -> None:
+        self.root = root
         self.store = store
         self.materializer = materializer
+        self.assembly = assembly
         self.instances = instances
         self.resolved = resolved
         self.table = table
@@ -161,7 +165,6 @@ class _Harness:
             store=self.store,
             instances=self.instances,
             agent=AGENT,
-            resolved=self.resolved,
             table=self.table,
             agent_handle=self.agent,
             member=member,
@@ -258,6 +261,7 @@ async def _start(tmp_path: Path) -> _Harness:
         store=store,
         materializer=materializer,
         instances=instances,
+        assembly=assembly,
         resolved=resolved,
         table=table,
         agent=agent,
@@ -654,7 +658,6 @@ async def _mount_offline(harness: _Harness, member: str, version: str) -> MountR
         store=harness.store,
         instances=harness.instances,
         agent=AGENT,
-        resolved=harness.resolved,
         table=harness.table,
         agent_handle=None,
         member=member,
@@ -766,3 +769,169 @@ async def test_unmount_skill_makes_it_unreadable(harness: _Harness):
 
     restarted = await _restart_from_snapshot(harness)
     assert (await _load_skill(restarted, "guide")).outcome.value == "failure"
+
+
+class _SupervisorStub:
+    """只提供命令处理器用到的两件事：按 ID 取句柄、列在线 Agent。"""
+
+    def __init__(self, agent: Any) -> None:
+        self.online = True
+        self._agent = agent
+
+    async def get_agent_handle_by_id(self, agent_id: str) -> Any | None:
+        return self._agent if self.online and agent_id == AGENT else None
+
+    async def list_agents(self) -> list[dict[str, Any]]:
+        if not self.online:
+            return []
+        return [{"agent_id": AGENT, "name": "probe-agent", "incarnation_id": "inc-1"}]
+
+
+def _core_unit(harness: _Harness) -> CoreUnit:
+    """把一个真实 CoreUnit 接到已搭好的授权库、物化器、实例库和 Agent 上。"""
+    from ghrah.core.unit import CoreUnit, CoreUnitConfig
+
+    unit = CoreUnit(CoreUnitConfig(project_id=PROJECT, workspace_root=str(harness.root)))
+    unit._assembly = harness.assembly
+    unit._startup_materializer = harness.materializer
+    unit._agent_instances = harness.instances
+    unit._supervisor = _SupervisorStub(harness.agent)
+    return unit
+
+
+async def _unit_command(unit: CoreUnit, command: str, **payload: Any) -> dict[str, Any]:
+    return await unit.handle_command(command, payload, None)
+
+
+async def test_mount_command_mounts_through_the_core_unit(harness: _Harness):
+    unit = _core_unit(harness)
+    assert "op_b" not in await harness.visible_tools()
+
+    result = await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+    )
+
+    assert result["success"] is True, result
+    assert result["data"]["status"] == "mounted"
+    assert "op_b" in await harness.visible_tools()
+    assert (await harness.call("op_b")).outcome.value == "success"
+    assert [item["member"] for item in (await harness.instances.get(AGENT)).members] == [
+        "alpha.alpha_kit.op_a",
+        "beta.beta_kit.op_b",
+    ]
+
+
+async def test_mount_command_defaults_to_bound(harness: _Harness):
+    unit = _core_unit(harness)
+
+    result = await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+    )
+
+    assert result["data"]["status"] == "mounted"
+    assert "op_b" in await harness.visible_tools()
+
+
+async def test_mount_command_accepts_bind_false(harness: _Harness):
+    unit = _core_unit(harness)
+
+    result = await _unit_command(
+        unit,
+        "agent_mount_member",
+        agent_id=AGENT,
+        member="beta.beta_kit.op_b",
+        version="0.1.0",
+        bind=False,
+    )
+
+    assert result["data"]["status"] == "mounted_unbound"
+    assert "op_b" not in await harness.visible_tools()
+
+
+async def test_mount_command_mounts_a_skill(harness: _Harness):
+    unit = _core_unit(harness)
+
+    result = await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member=SKILL, version="0.1.0"
+    )
+
+    assert result["success"] is True, result
+    assert result["data"]["status"] == "mounted"
+    assert (await _load_skill(harness, "guide")).outcome.value == "success"
+
+
+async def test_unmount_command_unmounts_through_the_core_unit(harness: _Harness):
+    unit = _core_unit(harness)
+    await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+    )
+
+    result = await _unit_command(
+        unit, "agent_unmount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+    )
+
+    assert result["success"] is True, result
+    assert result["data"]["status"] == "unmounted"
+    assert "op_b" not in await harness.visible_tools()
+    assert (await harness.call("op_b")).outcome.value == "failure"
+
+
+async def test_mount_command_while_offline_persists_only(harness: _Harness):
+    unit = _core_unit(harness)
+    await harness.materializer.release_registration(AGENT)
+    unit._supervisor.online = False
+
+    result = await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+    )
+
+    assert result["success"] is True, result
+    assert result["data"]["status"] == "offline"
+    # 离线只落库：快照里有了，运行中的表没被碰。
+    assert "beta.beta_kit.op_b" in [
+        item["member"] for item in (await harness.instances.get(AGENT)).members
+    ]
+    assert "op_b" not in [a.name for a in harness.table]
+
+
+async def test_mount_command_reports_busy(harness: _Harness):
+    unit = _core_unit(harness)
+    harness.agent._context_manager.begin_iteration()
+    try:
+        result = await _unit_command(
+            unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+        )
+    finally:
+        harness.agent._context_manager.commit_iteration(ability_names=["probe"])
+
+    assert result["success"] is False
+    assert result["error"] == "agent_busy"
+
+
+async def test_mount_command_rejects_bad_input_without_changing_anything(harness: _Harness):
+    unit = _core_unit(harness)
+
+    missing_version = await _unit_command(
+        unit, "agent_mount_member", agent_id=AGENT, member="beta.beta_kit.op_b"
+    )
+    unknown_member = await _unit_command(
+        unit,
+        "agent_mount_member",
+        agent_id=AGENT,
+        member="beta.beta_kit.no_such_op",
+        version="0.1.0",
+    )
+    unknown_agent = await _unit_command(
+        unit,
+        "agent_mount_member",
+        agent_id="f" * 32,
+        member="beta.beta_kit.op_b",
+        version="0.1.0",
+    )
+
+    assert missing_version["success"] is False
+    assert unknown_member["success"] is False
+    assert unknown_member["error"] == "member_not_found"
+    assert unknown_agent["success"] is False
+    assert "op_b" not in harness.agent.get_abilities()
+    assert await _granted_members(harness, "beta_kit") == []

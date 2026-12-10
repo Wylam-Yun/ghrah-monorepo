@@ -32,7 +32,6 @@ from ghrah.ability.access.startup import AuthorizedToolTable, StartupGrantError,
 from ghrah.ability.access.store import AbilityAccessStore, AccessIdentity
 from ghrah.core.agents.assembly import prepare_member_requests
 from ghrah.core.agents.instance_store import AgentInstanceStore
-from ghrah.manifest.resolver import ResolvedAgent
 
 logger = logging.getLogger(__name__)
 
@@ -189,22 +188,20 @@ async def mount_member(
     store: AbilityAccessStore,
     instances: AgentInstanceStore,
     agent: str,
-    resolved: ResolvedAgent,
     table: AuthorizedToolTable,
     agent_handle: Any,
     member: str,
     version: str,
     bind: bool = True,
 ) -> MountResult:
-    """给一个 Agent 挂载一个 Operation 成员，不重启。
+    """给一个 Agent 挂载一个成员（Operation 或 Skill），不重启。
 
     Args:
         materializer: 启动物化器，提供包登记与单成员物化。
         store: 授权关系库。
         instances: 实例快照库。
         agent: 稳定 Agent ID。
-        resolved: 当前运行的 Agent 装配结果。
-        table: Agent 当前的授权工具表（带工具面）。
+        table: Agent 当前的授权工具表（带工具面）；Agent 离线时可传空表。
         agent_handle: 运行中的 Agent 句柄；``None`` 表示 Agent 未运行，
             此时只落库，下次启动生效。
         member: 成员全名。
@@ -297,7 +294,6 @@ async def mount_member(
             store=store,
             instances=instances,
             agent=agent,
-            resolved=resolved,
             table=table,
             agent_handle=agent_handle,
             member=member,
@@ -326,7 +322,6 @@ async def _attach(
     store: AbilityAccessStore,
     instances: AgentInstanceStore,
     agent: str,
-    resolved: ResolvedAgent,
     table: AuthorizedToolTable,
     agent_handle: Any,
     member: str,
@@ -357,7 +352,10 @@ async def _attach(
         tool_name = ""
         if kind == "operation":
             built = await materializer.instantiate_member(
-                agent=agent, resolved=resolved, alias=alias, member=key
+                agent=agent,
+                alias=alias,
+                member=key,
+                agent_name=str(getattr(getattr(agent_handle, "config", None), "name", "") or ""),
             )
             fresh = [item for item in built if item.name not in {a.name for a in table}]
             if not fresh:
@@ -455,8 +453,9 @@ async def unmount_member(
         store: 授权关系库。
         instances: 实例快照库。
         agent: 稳定 Agent ID。
-        table: Agent 当前的授权工具表。
-        agent_handle: 运行中的 Agent 句柄。
+        table: Agent 当前的授权工具表；Agent 离线时可传空表。
+        agent_handle: 运行中的 Agent 句柄；``None`` 表示 Agent 未运行，
+            此时只撤销授权并从快照移除。
         member: 成员全名。
         version: 成员所属包的版本。
 

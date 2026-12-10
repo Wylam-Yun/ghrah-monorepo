@@ -689,7 +689,7 @@ class StartupGrantMaterializer:
         return instances, desired, bindings
 
     async def instantiate_member(
-        self, *, agent: str, resolved: ResolvedAgent, alias: str, member: str, run: str = ""
+        self, *, agent: str, alias: str, member: str, agent_name: str = ""
     ) -> list[Any]:
         """只为关系库里已有的一个获授成员造执行对象，不写授权、不建工具面。
 
@@ -697,12 +697,14 @@ class StartupGrantMaterializer:
         同一条 :meth:`_instantiate` 路径把这一个成员物化，权限范围、审批与
         接纳包装与启动装配完全一致。成员未获授、未选为工具或不可用时返回空表。
 
+        循环控制成员（``conversation`` / ``end_task``）不在这里重造：挂载时
+        它们已经在运行中的 Agent 上。
+
         Args:
             agent: 稳定 Agent ID。
-            resolved: 当前运行的 Agent（取循环控制成员与显示名）。
             alias: 获授记录的包别名。
             member: Operation 键。
-            run: 受信运行代次；由调用方在对象登记后绑定，这里保持空串。
+            agent_name: Agent 显示名，写进调用身份。
 
         Returns:
             只含该成员投影工具的授权工具表；不应物化时为空表。
@@ -710,16 +712,14 @@ class StartupGrantMaterializer:
         instances, desired, bindings = await self._stored_facts_for(agent, only=(alias, member))
         if not bindings:
             return AuthorizedToolTable()
-        control, _ = self._split(self._source.definitions(), resolved.abilities)
         return self._instantiate(
             agent,
-            control,
+            [],
             instances,
             desired,
             bindings,
             {},
-            run=run,
-            agent_name=resolved.config.name,
+            agent_name=agent_name,
         )
 
     async def snapshot_member_versions(self, agent: str) -> dict[tuple[str, str], tuple[str, str]]:
