@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -935,3 +936,142 @@ async def test_mount_command_rejects_bad_input_without_changing_anything(harness
     assert unknown_agent["success"] is False
     assert "op_b" not in harness.agent.get_abilities()
     assert await _granted_members(harness, "beta_kit") == []
+
+
+def _builder_tool(name: str):
+    """按安装时同一方式加载构造 Agent 包里的一个 Operation 模块。"""
+    import importlib.util
+
+    repo = next(
+        parent
+        for parent in Path(__file__).resolve().parents
+        if (parent / "ghrah-subject" / "pyproject.toml").exists()
+    )
+    operations = (
+        repo
+        / "ghrah-subject"
+        / "src"
+        / "ghrah"
+        / "subject"
+        / "shipped_abilities"
+        / "ability_creator"
+        / "operations"
+    )
+    sys.path.insert(0, str(operations))
+    try:
+        spec = importlib.util.spec_from_file_location(f"_op_{name}", operations / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(str(operations))
+
+
+def _host_port(harness: _Harness, unit: CoreUnit | None = None):
+    """宿主命令端口：把构造 Agent 工具发的命令直接交给真实 CoreUnit。"""
+    from ghrah.ability.execution.execution_services import HOST_COMMAND_PORT
+
+    unit = unit if unit is not None else _core_unit(harness)
+
+    class _Port:
+        async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return await unit.handle_command(command, payload, None)
+
+    return {HOST_COMMAND_PORT: _Port()}
+
+
+def _builder_call(tool_call_id: str, **arguments: Any):
+    return make_call(
+        arguments=arguments,
+        project_id=PROJECT,
+        agent="builder-1",
+        run=RUN,
+        tool_call_id=tool_call_id,
+    )
+
+
+async def test_builder_tool_mounts_an_operation_on_a_real_agent_end_to_end(harness: _Harness):
+    """整条链：构造 Agent 的工具 → 宿主命令 → Core 命令 → 真实 Agent。
+
+    工具是包里的 Operation，只能经宿主命令端口发命令。这里用真实的
+    mount_member 模块和真实的 CoreUnit，中间不替身。
+    """
+    module = _builder_tool("mount_member")
+
+    result = await module.execute(
+        _builder_call("mount-1", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"),
+        _host_port(harness),
+    )
+
+    assert result.outcome.value == "success", result.data
+    assert result.data == {"status": "mounted", "member": "beta.beta_kit.op_b"}
+    assert "op_b" in await harness.visible_tools()
+    assert (await harness.call("op_b")).outcome.value == "success"
+
+
+async def test_builder_tool_mounts_a_skill_end_to_end(harness: _Harness):
+    module = _builder_tool("mount_member")
+
+    result = await module.execute(
+        _builder_call("mount-skill-1", agent_id=AGENT, member=SKILL, version="0.1.0"),
+        _host_port(harness),
+    )
+
+    assert result.outcome.value == "success", result.data
+    assert result.data["status"] == "mounted"
+    assert (await _load_skill(harness, "guide")).outcome.value == "success"
+
+
+async def test_builder_tool_unmounts_end_to_end(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    module = _builder_tool("unmount_member")
+
+    result = await module.execute(
+        _builder_call("unmount-1", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"),
+        _host_port(harness),
+    )
+
+    assert result.outcome.value == "success", result.data
+    assert result.data["status"] == "unmounted"
+    assert "op_b" not in await harness.visible_tools()
+    assert (await harness.call("op_b")).outcome.value == "failure"
+
+
+async def test_builder_tool_reports_busy_without_mounting(harness: _Harness):
+    """目标 Agent 正忙：工具告诉构造 Agent 重试，而不是让它去重建。"""
+    module = _builder_tool("mount_member")
+    harness.agent._context_manager.begin_iteration()
+    try:
+        result = await module.execute(
+            _builder_call(
+                "mount-busy", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+            ),
+            _host_port(harness),
+        )
+    finally:
+        harness.agent._context_manager.commit_iteration(ability_names=["probe"])
+
+    assert result.outcome.value == "failure"
+    assert result.data["code"] == "agent_busy"
+    assert result.data["retry"] is True
+    assert "recreate_agent" in result.data["error"]
+    assert "op_b" not in harness.agent.get_abilities()
+
+
+async def test_builder_tool_mount_works_while_the_target_is_offline(harness: _Harness):
+    """目标 Agent 没在运行：工具如实报告 offline，成员在下次启动时生效。"""
+    unit = _core_unit(harness)
+    await harness.materializer.release_registration(AGENT)
+    unit._supervisor.online = False
+    module = _builder_tool("mount_member")
+
+    result = await module.execute(
+        _builder_call(
+            "mount-offline", agent_id=AGENT, member="beta.beta_kit.op_b", version="0.1.0"
+        ),
+        _host_port(harness, unit),
+    )
+
+    assert result.outcome.value == "success", result.data
+    assert result.data["status"] == "offline"

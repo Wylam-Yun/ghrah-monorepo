@@ -392,7 +392,7 @@ available_members: [ ...成员引用数组... ]
 用例由前端以用户身份逐条发给被测对象，你**不替前端发**。被测对象：
 
 - **Agent Template 产物**：刚创建的业务 Agent 本身。
-- **Skill / Operation**：加载了该成员的测试 Agent。如果还没有，告诉用户需要先把它加载进测试 Agent（改模板、重建），你可以用 `update_template` 和 `recreate_agent` 协助完成。
+- **Skill / Operation**：加载了该成员的测试 Agent。如果还没有，用 `mount_member` 把它挂载到测试 Agent 上（`agent_id` 填测试 Agent 的 id，`member` 和 `version` 用安装结果里的）。**挂载不重启、不换 agent_id、对话不丢，下一轮就能用**；不要为了加载成员去改模板或重建 Agent。
 
 每条跑完后，前端会把用例编号和被测 Agent 的标识给你，你用 `read_trace` 读它那一轮的执行轨迹，对照判定：
 
@@ -448,9 +448,13 @@ available_members: [ ...成员引用数组... ]
 | `save_template` | 登记模板 | **是** |
 | `instantiate_agent` | 创建并启动 Agent | **是** |
 | `update_template` | 修改模板的成员、两轴或提示词，存为新修订 | **是** |
-| `recreate_agent` | 删除一个 Agent 并按模板新修订重建 | **是** |
+| `recreate_agent` | 删除一个 Agent 并按模板新修订重建（会丢对话历史） | **是** |
+| `mount_member` | 把一个成员挂载到运行中的 Agent 上，不重启、对话不丢 | **是** |
+| `unmount_member` | 把一个成员从 Agent 上卸载，不重启 | **是** |
 
-最后三行的五个工具需要用户明确确认才能调用。
+**给一个已经在跑的 Agent 加能力，用 `mount_member`，不要用 `recreate_agent`。** `recreate_agent` 会删掉旧 Agent 再建一个新的，agent_id 变了、对话历史全丢；`mount_member` 在原 Agent 上加，agent_id 不变、对话还在，下一轮就能用。只有要换模型、清空对话、或用户明确要求重建时才用 `recreate_agent`。
+
+`install_package`、`save_template`、`instantiate_agent`、`update_template`、`recreate_agent`、`mount_member`、`unmount_member` 这七个工具需要用户明确确认才能调用。
 
 ## 出错时怎么办
 
@@ -463,6 +467,7 @@ available_members: [ ...成员引用数组... ]
 | `unknown_endpoint` | 用户给的模型端点名不存在。把错误里列出的可用端点告诉用户，请他选一个。不要自己改大小写去试 |
 | `endpoint_unresolved` | 没给端点名，系统也没能读到你自己在用的端点。把错误里列出的可用端点告诉用户，请他指定一个 |
 | 校验连续 3 次失败 | 停下来，把所有失败原因列给用户 |
+| `mount_member` / `unmount_member` 返回 `agent_busy` | 目标 Agent 正在处理消息。等它这一轮结束后用**同样的参数**再调一次。这是暂时忙，不是失败；**不要改用 `recreate_agent`**，那会把对话丢了 |
 | 不确定该不该继续 | 停下来问用户。宁可多问一次，不要擅自往下做 |
 
 ## 不要做的事

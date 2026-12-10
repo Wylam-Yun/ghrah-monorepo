@@ -113,6 +113,8 @@ EXPECTED_OPERATIONS = {
     "read_trace",
     "update_template",
     "recreate_agent",
+    "mount_member",
+    "unmount_member",
 }
 
 
@@ -173,7 +175,10 @@ def test_every_operation_passes_the_install_time_abi_precheck() -> None:
 
 @pytest.mark.parametrize("tool", sorted(EXPECTED_OPERATIONS))
 def test_state_changing_tools_require_human_approval(tool: str) -> None:
-    """三个会改状态的工具必须声明人工审批，其余不声明。"""
+    """会改状态的工具必须声明人工审批，其余不声明。
+
+    挂载/卸载会改变目标 Agent 的能力，和重建 Agent 同级，同样要审批。
+    """
     member = next(m for m in _definition()["members"] if m["member"].endswith("." + tool))
     hitl = bool((member["data"].get("permissions") or {}).get("require_hitl"))
     assert hitl == (
@@ -184,6 +189,8 @@ def test_state_changing_tools_require_human_approval(tool: str) -> None:
             "instantiate_agent",
             "update_template",
             "recreate_agent",
+            "mount_member",
+            "unmount_member",
         }
     )
 
@@ -1857,3 +1864,166 @@ async def test_http_closed_when_api_disabled(
     )
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "capability_unavailable"
+
+
+# ───────────────────────── mount_member / unmount_member ─────────────────────────
+
+
+async def test_mount_member_dispatches_the_host_command_with_bound_by_default() -> None:
+    module = _load_operation("mount_member")
+    port = _Port({"agent_mount_member": {"success": True, "data": {"status": "mounted"}}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "success"
+    assert result.data == {"status": "mounted", "member": "ns.kit.op"}
+    assert port.calls == [
+        (
+            "agent_mount_member",
+            {
+                "project_id": "proj-1",
+                "agent_id": "agent-x",
+                "member": "ns.kit.op",
+                "version": "0.1.0",
+                "bind": True,
+            },
+        )
+    ]
+
+
+async def test_mount_member_forwards_bind_false() -> None:
+    module = _load_operation("mount_member")
+    port = _Port({"agent_mount_member": {"success": True, "data": {"status": "mounted_unbound"}}})
+
+    result = await module.execute(
+        _op_call(
+            {"agent_id": "agent-x", "member": "ns.kit.guide", "version": "0.1.0", "bind": False}
+        ),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "success"
+    assert port.calls[0][1]["bind"] is False
+    assert result.data["status"] == "mounted_unbound"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("mounted", "mounted"), ("mounted_unbound", "mounted_unbound"), ("offline", "offline")],
+)
+async def test_mount_member_reports_the_status_the_host_returned(
+    status: str, expected: str
+) -> None:
+    module = _load_operation("mount_member")
+    port = _Port({"agent_mount_member": {"success": True, "data": {"status": status}}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.data["status"] == expected
+
+
+async def test_mount_member_busy_is_retryable_not_a_real_failure() -> None:
+    """Agent 正忙：告诉调用方重试，不要让它改走 recreate_agent 把对话丢了。"""
+    module = _load_operation("mount_member")
+    port = _Port({"agent_mount_member": {"success": False, "error": "agent_busy"}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "failure"
+    assert result.data["code"] == "agent_busy"
+    assert result.data["retry"] is True
+    assert "recreate_agent" in result.data["error"]
+
+
+async def test_mount_member_reports_why_the_host_rejected_it() -> None:
+    module = _load_operation("mount_member")
+    port = _Port(
+        {
+            "agent_mount_member": {
+                "success": False,
+                "error": "member_not_found",
+                "error_detail": "包里没有这个成员",
+            }
+        }
+    )
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.missing", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "failure"
+    assert result.data["code"] == "member_not_found"
+    assert "包里没有这个成员" in result.data["error"]
+
+
+async def test_unmount_member_dispatches_the_host_command() -> None:
+    module = _load_operation("unmount_member")
+    port = _Port({"agent_unmount_member": {"success": True, "data": {"status": "unmounted"}}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "success"
+    assert result.data == {"status": "unmounted", "member": "ns.kit.op"}
+    assert port.calls == [
+        (
+            "agent_unmount_member",
+            {
+                "project_id": "proj-1",
+                "agent_id": "agent-x",
+                "member": "ns.kit.op",
+                "version": "0.1.0",
+            },
+        )
+    ]
+
+
+async def test_unmount_member_busy_is_retryable() -> None:
+    module = _load_operation("unmount_member")
+    port = _Port({"agent_unmount_member": {"success": False, "error": "agent_busy"}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "failure"
+    assert result.data["code"] == "agent_busy"
+    assert result.data["retry"] is True
+
+
+async def test_unmount_member_reports_why_the_host_rejected_it() -> None:
+    module = _load_operation("unmount_member")
+    port = _Port({"agent_unmount_member": {"success": False, "error": "version_ambiguous"}})
+
+    result = await module.execute(
+        _op_call({"agent_id": "agent-x", "member": "ns.kit.op", "version": "0.1.0"}),
+        _op_services(port),
+    )
+
+    assert result.outcome.value == "failure"
+    assert result.data["code"] == "version_ambiguous"
+
+
+def test_mount_and_unmount_are_in_the_host_command_allow_list() -> None:
+    """两个工具各自只允许派发自己的那一个宿主命令。"""
+    from ghrah.subject.core_cluster.registry import _HOST_COMMAND_GRANTS
+
+    for tool, command in (
+        ("mount_member", "agent_mount_member"),
+        ("unmount_member", "agent_unmount_member"),
+    ):
+        grants = {key.split("/", 1)[1]: value for key, value in _HOST_COMMAND_GRANTS.items()}
+        assert grants[tool] == frozenset({command}), tool
