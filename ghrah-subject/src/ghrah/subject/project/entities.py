@@ -251,6 +251,42 @@ class AgentEntityManager:
             "next_before_seq": int(page.next_cursor) if page.next_cursor is not None else None,
         }
 
+    async def _member_change(
+        self, project: ProjectRecord, agent: AgentRecord, kind: str, op: dict[str, Any]
+    ) -> dict[str, Any]:
+        """把成员挂载/卸载转给 Core，并把结果折成稳定回执。
+
+        调用方要靠原因码决定下一步，所以能直接对应的原因码原样透出：
+        ``agent_busy``（稍后重试）、``*_not_found``（目标不存在）。其余失败归到
+        ``agent_member_mount_failed`` / ``agent_member_unmount_failed``，原始原因
+        放在 ``error_detail`` 里。
+
+        Raises:
+            StableError: Core 拒绝或失败。
+        """
+        mounting = kind == "member.mount"
+        failed = "agent_member_mount_failed" if mounting else "agent_member_unmount_failed"
+        handle = self._handle(project, agent)
+        if handle is None:
+            raise StableError("agent_runtime_unavailable", "Core 集群未挂载")
+        try:
+            if mounting:
+                result = await handle.mount_member(
+                    agent.agent_id, op["member"], op["version"], op.get("bind", True)
+                )
+            else:
+                result = await handle.unmount_member(agent.agent_id, op["member"], op["version"])
+        except Exception as exc:
+            raise StableError(failed, str(exc)) from exc
+        if not result.get("success"):
+            reason = str(result.get("error") or "")
+            if reason == "agent_busy" or reason.endswith("not_found"):
+                raise StableError(reason)
+            raise StableError(failed, reason)
+        # Core 的回执本身就是 {status, member, ...}，原样返回：调用方按 status
+        # 区分 mounted / mounted_unbound / already_mounted / offline / unmounted。
+        return dict(result.get("data") or {})
+
     async def _snapshot(self, project: ProjectRecord, agent: AgentRecord) -> dict[str, Any]:
         runtime = await self._runtime(project, agent)
         try:
@@ -371,6 +407,11 @@ class AgentEntityManager:
                     await mm.resume(op["delivery_id"], agent_id=agent.agent_id)
                 final = await mm.get_progress(op["delivery_id"], agent_id=agent.agent_id)
                 return {"delivery": final.delivery.model_dump(mode="json")}
+            if kind in {"member.mount", "member.unmount"}:
+                # 挂载/卸载不要求 Agent 在线（离线时只落库，下次启动生效），
+                # 也不改 Subject 的项目记录：成员事实只在 Core 的授权库与实例
+                # 快照里。放在版本与运行态校验之前，避免被「Agent 必须在线」拦住。
+                return await self._member_change(project, agent, kind, op)
             expected = op.get("expected_revision")
             if expected is not None and expected != project.version:
                 raise StableError("agent_specification_conflict")
