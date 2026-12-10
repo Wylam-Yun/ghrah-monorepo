@@ -23,7 +23,7 @@ from ghrah.ability.access import (
     GrantRule,
     StartupGrantMaterializer,
 )
-from ghrah.ability.access.mount import MountResult, mount_member, unmount_member
+from ghrah.ability.access.mount import MountError, MountResult, mount_member, unmount_member
 from ghrah.ability.assembly import AbilityAssembly
 from ghrah.ability.execution.executor import LocalAbilityExecutor
 from ghrah.ability.package.generate import build
@@ -585,3 +585,80 @@ async def test_member_can_be_mounted_again_after_unmount(harness: _Harness):
     snapshot = await harness.instances.get(AGENT)
     assert snapshot is not None
     assert [item["member"] for item in snapshot.members].count("beta.beta_kit.op_b") == 1
+
+
+async def test_mount_is_refused_while_the_agent_is_busy(harness: _Harness):
+    """Agent 正在一轮迭代里：拒绝挂载，关系库和内存都不变。"""
+    harness.agent._context_manager.begin_iteration()
+    try:
+        assert harness.agent.busy is True
+
+        with pytest.raises(MountError) as caught:
+            await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+
+        assert caught.value.code == "agent_busy"
+    finally:
+        harness.agent._context_manager.commit_iteration(ability_names=["probe"])
+
+    assert "op_b" not in harness.agent.get_abilities()
+    assert await _granted_members(harness, "beta_kit") == []
+    assert await _bound_tool_names(harness, "beta_kit") == []
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert [item["member"] for item in snapshot.members] == ["alpha.alpha_kit.op_a"]
+
+    # 空闲后同一请求能成功。
+    assert (await harness.mount("beta.beta_kit.op_b", version="0.1.0")).status == "mounted"
+
+
+async def test_unmount_is_refused_while_the_agent_is_busy(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    harness.agent._context_manager.begin_iteration()
+    try:
+        with pytest.raises(MountError) as caught:
+            await _unmount(harness, "beta.beta_kit.op_b", "0.1.0")
+        assert caught.value.code == "agent_busy"
+    finally:
+        harness.agent._context_manager.commit_iteration(ability_names=["probe"])
+
+    assert "op_b" in harness.agent.get_abilities()
+    assert await _granted_members(harness, "beta_kit") == ["op_b"]
+
+
+async def _mount_offline(harness: _Harness, member: str, version: str) -> MountResult:
+    return await mount_member(
+        materializer=harness.materializer,
+        store=harness.store,
+        instances=harness.instances,
+        agent=AGENT,
+        resolved=harness.resolved,
+        table=harness.table,
+        agent_handle=None,
+        member=member,
+        version=version,
+    )
+
+
+async def test_mount_while_offline_only_persists(harness: _Harness):
+    """Agent 未运行：只写授权、工具选择和快照，不碰任何运行中的对象。"""
+    await harness.materializer.release_registration(AGENT)
+    result = await _mount_offline(harness, "beta.beta_kit.op_b", version="0.1.0")
+
+    assert result.status == "offline"
+    assert await _granted_members(harness, "beta_kit") == ["op_b"]
+    assert await _bound_tool_names(harness, "beta_kit") == ["op_b"]
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert "beta.beta_kit.op_b" in [item["member"] for item in snapshot.members]
+    # 运行中的表没被碰（Agent 已离线，表是上一代留下的）。
+    assert "op_b" not in [a.name for a in harness.table]
+
+
+async def test_mount_while_offline_takes_effect_at_next_start(harness: _Harness):
+    await harness.materializer.release_registration(AGENT)
+    await _mount_offline(harness, "beta.beta_kit.op_b", version="0.1.0")
+    restarted = await _restart_from_snapshot(harness)
+
+    assert "op_b" in restarted.agent.get_abilities()
+    assert "op_b" in await restarted.visible_tools()
+    assert (await restarted.call("op_b")).outcome.value == "success"

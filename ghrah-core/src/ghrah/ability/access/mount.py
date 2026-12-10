@@ -40,6 +40,7 @@ __all__ = [
     "ALREADY_MOUNTED",
     "MOUNTED",
     "MOUNTED_UNBOUND",
+    "OFFLINE",
     "UNMOUNTED",
     "MountError",
     "MountResult",
@@ -52,6 +53,7 @@ __all__ = [
 MOUNTED = "mounted"
 MOUNTED_UNBOUND = "mounted_unbound"
 ALREADY_MOUNTED = "already_mounted"
+OFFLINE = "offline"
 UNMOUNTED = "unmounted"
 
 
@@ -72,6 +74,7 @@ class MountResult:
         status: 挂载为 :data:`MOUNTED` / :data:`MOUNTED_UNBOUND` /
             :data:`ALREADY_MOUNTED`；卸载为 :data:`UNMOUNTED` /
             :data:`ALREADY_MOUNTED`（成员本就不在）。
+            挂载时 Agent 未运行为 :data:`OFFLINE`（已落库，下次启动生效）。
         member: 成员全名。
         tool_name: 模型可见的工具名；没有可执行对象时为空串。
         changed: 是否真的改了状态（幂等命中时为 ``False``）。
@@ -194,7 +197,8 @@ async def mount_member(
         agent: 稳定 Agent ID。
         resolved: 当前运行的 Agent 装配结果。
         table: Agent 当前的授权工具表（带工具面）。
-        agent_handle: 运行中的 Agent 句柄。
+        agent_handle: 运行中的 Agent 句柄；``None`` 表示 Agent 未运行，
+            此时只落库，下次启动生效。
         member: 成员全名。
         version: 成员所属包的版本。
         bind: 是否绑定进模型上下文；``False`` 表示可见但未绑定。
@@ -296,6 +300,8 @@ async def mount_member(
             raise
         raise MountError("attach_failed", f"{member}: {error}") from error
 
+    if agent_handle is None:
+        return MountResult(OFFLINE, member)
     return MountResult(MOUNTED if bind else MOUNTED_UNBOUND, member, tool_name)
 
 
@@ -316,9 +322,17 @@ async def _attach(
 ) -> str:
     """登记对象、设绑定、写快照；失败时先撤掉自己已做的部分再抛出。
 
+    Agent 离线（``agent_handle`` 为 ``None``）时只写快照：没有运行中的对象可
+    登记，成员由下次启动的启动核定按快照授予并物化。
+
     Returns:
-        模型可见的工具名。
+        模型可见的工具名；离线时为空串。
     """
+    entry = _snapshot_entry(materializer, member, version, bind)
+    if agent_handle is None:
+        await instances.add_member(agent, entry)
+        return ""
+
     registered: list[Any] = []
     try:
         built = await materializer.instantiate_member(
@@ -337,7 +351,7 @@ async def _attach(
 
         # 先把成员写进快照再设绑定：set_member_bound 会把绑定状态持久化回
         # 快照，而它只对快照里已有的成员生效，顺序反了对快照不起作用。
-        await instances.add_member(agent, _snapshot_entry(materializer, member, version, bind))
+        await instances.add_member(agent, entry)
         await _apply_bind(table, tool_name, bind)
         return tool_name
     except Exception:
