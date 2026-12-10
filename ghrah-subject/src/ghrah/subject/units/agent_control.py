@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import typing
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -32,7 +33,11 @@ from ghrah.protocol.agent_control import (
     AgentSummaryView,
 )
 from ghrah.protocol.errors import ApiError
-from ghrah.protocol.payloads.entity import AgentEntityPayload
+from ghrah.protocol.payloads.entity import (
+    AgentEntityPayload,
+    EntityMemberMountOperation,
+    EntityMemberUnmountOperation,
+)
 from pydantic import ValidationError
 
 from ghrah.subject.config import SubjectConfig
@@ -66,6 +71,13 @@ _COMMAND_STATUS: dict[str, tuple[str, int]] = {
     "agent_specification_conflict": ("conflict", 409),
     "project_unavailable": ("not_found", 404),
     "abilities_managed_by_access_store": ("invalid_change", 400),
+    # 成员挂载/卸载：忙与冲突要调用方换时机或换参数，找不到是目标不存在。
+    "member_not_found": ("not_found", 404),
+    "version_ambiguous": ("conflict", 409),
+    "alias_conflict": ("conflict", 409),
+    "package_unavailable": ("invalid_change", 400),
+    "agent_member_mount_failed": ("agent_member_mount_failed", 400),
+    "agent_member_unmount_failed": ("agent_member_unmount_failed", 400),
     "invalid_request": ("invalid_request", 400),
 }
 
@@ -284,6 +296,47 @@ def build_agent_control_router(
         text = getattr(error, "detail", "") or wire
         raise AbilityApiError(wire, text, detail=detail or None, status=status) from error
 
+    def _member_operation(model: Any, raw: dict[str, Any], message: str) -> Any:
+        """用实体操作模型校验成员挂载/卸载的请求体。
+
+        HTTP 请求体不写 ``type``（路径与方法已表达意图）：这里补上标签再校验。
+        调用方自己带了 ``type`` 则拒绝，不静默忽略。
+
+        标签取自模型的 ``Literal`` 注解；``type`` 是必填字段，``default`` 取不到。
+        """
+        if "type" in raw:
+            raise AbilityApiError("invalid_request", message, detail={"errors": ["type 不需要传"]})
+        annotation = model.model_fields["type"].annotation
+        tag = typing.get_args(annotation)[0]
+        try:
+            return model.model_validate({"type": tag, **raw})
+        except ValidationError as error:
+            raise AbilityApiError(
+                "invalid_request", message, detail={"errors": error.errors(include_url=False)}
+            ) from error
+
+    async def _member_change(
+        projects: Any, project_id: str, agent_id: str, operation: Any
+    ) -> dict[str, Any]:
+        """把挂载/卸载交给实体操作，并原样返回 Core 的回执。
+
+        回执形如 ``{"status": ..., "member": ...}``，``status`` 取
+        ``mounted`` / ``mounted_unbound`` / ``already_mounted`` / ``offline`` / ``unmounted``。
+        """
+        try:
+            return await projects.agents.execute(
+                AgentEntityPayload.model_validate(
+                    {
+                        "project_id": project_id,
+                        "agent_id": agent_id,
+                        "operation": operation.model_dump(mode="json"),
+                    }
+                )
+            )
+        except Exception as error:
+            await _raise_domain(error, project_id, agent_id)
+            raise
+
     async def _body(request: Request) -> dict[str, Any]:
         try:
             raw = await request.json()
@@ -478,6 +531,43 @@ def build_agent_control_router(
         ).model_dump(mode="json")
 
     router.add_api_route("/projects/{project_id}/agents/{agent_id}", _delete, methods=["DELETE"])
+
+    async def _member(
+        project_id: str,
+        agent_id: str,
+        request: Request,
+        _: None = Depends(_ensure_enabled),
+    ) -> dict[str, Any]:
+        """运行期挂载一个成员：``PUT .../agents/{id}/members``。
+
+        请求体直接用实体操作的 ``member.mount`` 模型校验，保证与实体接口同形。
+        不要求 Agent 在线（离线时只落库，下次启动生效）。
+        """
+        await _project(request, project_id)
+        operation = _member_operation(
+            EntityMemberMountOperation, await _body(request), "成员挂载请求不合法"
+        )
+        return await _member_change(projects, project_id, agent_id, operation)
+
+    async def _member_removal(
+        project_id: str,
+        agent_id: str,
+        request: Request,
+        _: None = Depends(_ensure_enabled),
+    ) -> dict[str, Any]:
+        """运行期卸载一个成员：``DELETE .../agents/{id}/members``。"""
+        await _project(request, project_id)
+        operation = _member_operation(
+            EntityMemberUnmountOperation, await _body(request), "成员卸载请求不合法"
+        )
+        return await _member_change(projects, project_id, agent_id, operation)
+
+    router.add_api_route(
+        "/projects/{project_id}/agents/{agent_id}/members", _member, methods=["PUT"]
+    )
+    router.add_api_route(
+        "/projects/{project_id}/agents/{agent_id}/members", _member_removal, methods=["DELETE"]
+    )
     return router
 
 
