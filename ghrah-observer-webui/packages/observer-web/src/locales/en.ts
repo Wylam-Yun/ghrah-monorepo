@@ -459,8 +459,6 @@ export default {
       fileEdited: "我手工修改了草稿文件 {path}。后续请基于这个新版本。",
       revalidate:
         "请重新读取当前草稿，调用 build_package 和 validate_artifact，并把检查项原样贴出来。",
-      judgeCase:
-        "测试用例 {id} 已执行。被测 Agent：{agent}（{agentId}），轮次：{turn}。请用 read_trace 读取轨迹并判定回复要求。",
     },
     errors: {
       noRoom: "Workshop room is not ready.",
@@ -469,7 +467,8 @@ export default {
       joinFailed: "Failed to add the builder agent to the room.",
       projectVersion: "Project version is unavailable.",
       agentNameRequired: "Enter the new agent name first.",
-      noCasesInChat: "No JSON test-case block was found in the chat.",
+      noCasesInChat:
+        "No test-case code blocks found in the chat. Ask the builder agent to output each case as a separate ```test-case block.",
       noEndpoint:
         "No LLM endpoint is configured in this instance, so the builder agent cannot be created. Add one under Models & MCP first, then retry.",
     },
@@ -524,27 +523,42 @@ export default {
       cases: "Test cases",
       addCase: "Add case",
       importChat: "Import from chat",
-      upload: "Upload JSON/CSV",
+      importedAll: "Every case from the chat is already in the table.",
+      upload: "Upload case file",
       formatHint:
-        "JSON: array or {'{'} cases: [...] {'}'}; CSV headers: input,must_call,forbid_call,expected_output,reply_requirement. Use semicolons for lists in CSV.",
-      empty: "No test cases yet.",
-      input: "Case input",
-      mustCall: "Must call operations",
-      forbidCall: "Forbidden operations",
-      expectedOutput: "Expected output",
-      replyRequirement: "Reply requirement",
-      run: "Confirm cases and start testing",
+        "Ask the builder agent to draft cases, then click “Import from chat”. Each case is one test-case code block containing a plain sentence; it does not have to be JSON. You can also add cases yourself or upload an .md / .txt / .json file.",
+      empty: "No test cases yet. Click “Import from chat” or add one.",
+      caseLabel: "Case {n}",
+      input: "What this case says to the agent under test",
+      ran: "Ran",
+      run: "Start testing",
       running: "Running…",
+      noJudgeHint:
+        "Each case is sent to the agent under test in turn. The page does not judge pass or fail: click a case to see its run and decide yourself.",
       noTarget: "No test target agent was found.",
-      trace: "Target execution trace",
-      noTrace: "Run or select a case to inspect its trace.",
-      skipWarning: "Warning: there are no test cases. Confirm delivery without testing?",
+      trace: "Agent under test: execution trace",
+      noTrace: "Run the cases, or click a case that has run, to see its trace.",
+      skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
-        "The test target must load the new artifact first. Before running, confirm in the chat with the builder agent that the test agent has been updated (the builder uses update_template/recreate_agent), otherwise the cases test the old artifact.",
+        "The agent under test must load the new artifact first, otherwise you are testing the old one. Ask the builder agent in the chat to load it into the test agent.",
       prepareEnv: "Ask the builder to prepare the test environment",
       preparingEnv: "Sending…",
+      fileErrors: {
+        "empty-file": "The file is empty.",
+        "json-shape": "JSON must be an array, or an object with a cases array.",
+        "no-paragraphs": "No cases could be read from the file.",
+        rowEmpty: "Case {n} is empty",
+        jsonInvalid: "Could not parse the JSON: {detail}",
+      },
+      notRun: {
+        baseline: "Could not read the agent under test's turns: {detail}",
+        sendFailed: "Sending failed: {detail}",
+        noReceipt: "no receipt",
+        notFound: "No turn starting with this case was found within 120s",
+        notFoundInconclusive:
+          "Send outcome unknown (client timeout), and no turn starting with this case was found within 120s",
+      },
     },
-    results: { pass: "Pass", fail: "Fail", unknown: "Undecidable", pending: "Pending" },
     delivery: {
       title: "Delivery summary",
       package: "Package",

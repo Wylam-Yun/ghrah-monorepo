@@ -689,132 +689,184 @@ export function matchedInstallApproval(
   return draftId === expected.awaitedDraftId ? request.promiseId : null;
 }
 
+/**
+ * 一条测试用例就是一段自然语言。用例本来多为口语描述（「帮我找近一年的论文，列 10 篇」），
+ * 硬拆成 must_call / expected_output 这些字段并不增加信息，所以不再分列。
+ *
+ * - `content`：用例全文，也是点「开始测试」时原样发给被测 Agent 的话。
+ * - `turnId`：这一条跑过之后对应被测 Agent 的那一轮，用来看执行过程；没跑过没有。
+ * - 页面不自动判通过或失败，结论由用户自己看执行过程下（用户 2026-12-10 决定）。
+ */
 export interface WorkshopTestCase {
   id: string;
-  input: string;
-  must_call: string[];
-  forbid_call: string[];
-  expected_output: string;
-  reply_requirement: string;
-  result?: "pass" | "fail" | "unknown" | "";
-  resultDetail?: string;
+  content: string;
   turnId?: string;
 }
 
-function stringList(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
-  if (typeof value === "string") return value ? [value] : [];
-  return [];
+/** 用例代码块的语言标记。构造 Agent 每条用例单独一个这样的代码块。 */
+export const TEST_CASE_FENCE = "test-case";
+
+/**
+ * 从一段聊天文字里取出所有用例代码块，一个块一条用例。块里的内容原样保留（去掉首尾空白），
+ * 空块跳过。
+ *
+ * 换行统一成 `\n`：后面要把用例原样发给被测 Agent，再用「开头发的那句话」逐字比对找到它对应的
+ * 那一轮，残留的 `\r` 会让这两处对不上。
+ */
+export function parseTestCaseBlocks(text: string): WorkshopTestCase[] {
+  const pattern = new RegExp("```" + TEST_CASE_FENCE + "[^\\S\\r\\n]*\\r?\\n([\\s\\S]*?)```", "g");
+  const cases: WorkshopTestCase[] = [];
+  for (const match of text.matchAll(pattern)) {
+    const content = (match[1] ?? "").replace(/\r\n?/g, "\n").trim();
+    if (!content) continue;
+    cases.push({ id: `case-${cases.length + 1}`, content });
+  }
+  return cases;
 }
 
-export function normalizeTestCase(value: unknown, index: number): WorkshopTestCase | null {
+/** 从多条聊天文字里取用例（按顺序），并重新编号。 */
+export function parseTestCaseTexts(texts: readonly string[]): WorkshopTestCase[] {
+  const cases: WorkshopTestCase[] = [];
+  for (const text of texts) cases.push(...parseTestCaseBlocks(text));
+  return cases.map((item, index) => ({ ...item, id: `case-${index + 1}` }));
+}
+
+/**
+ * 把存过的用例（可能是旧格式）规整成当前格式。
+ *
+ * 旧格式的用例分五列（`input` / `must_call` / `forbid_call` / `expected_output` / `reply_requirement`），
+ * 还带自动判定的 `result`。这里只留正文，其他丢弃；旧记录里已经跑过的轮次保留，仍能看执行过程。
+ */
+export function coerceTestCase(value: unknown, index: number): WorkshopTestCase | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
-  const input = typeof row.input === "string" ? row.input : "";
-  if (!input.trim()) return null;
+  const content =
+    typeof row.content === "string" ? row.content : typeof row.input === "string" ? row.input : "";
+  if (!content.trim()) return null;
+  const item: WorkshopTestCase = { id: `case-${index + 1}`, content };
+  if (typeof row.id === "string" && row.id) item.id = row.id;
+  if (typeof row.turnId === "string" && row.turnId) item.turnId = row.turnId;
+  return item;
+}
+
+/** 一轮存过的用例（`WorkshopTestRoundSnapshot` 的形状，只用到这两项）。 */
+export interface StoredTestRound {
+  id?: string;
+  cases: readonly unknown[];
+}
+
+/**
+ * 决定环境测试页此刻应该显示哪些用例。
+ *
+ * 用例只存在页面内存里，刷新一次就没了；页面又不自动判定，用户要靠这些用例对照执行过程，
+ * 所以要把当前任务最近一轮存过的用例读回来。三条规则：
+ *
+ * - **换了任务就清空**：不能把上一个任务的用例带进新任务，再按新任务决定要不要恢复。
+ * - **只在环境测试节点、且表为空时恢复**：不覆盖用户这一页已经导入或手写的用例。
+ * - **恢复的是最近一轮**：记录里可能是旧格式的用例，用 `coerceTestCase` 规整。
+ *
+ * 返回 `null` 表示用例表不用动。
+ */
+export function syncCasesForTask(input: {
+  /** 用例表现在属于哪个任务；页面刚打开时是 null。 */
+  ownerTaskId: string | null;
+  cases: readonly WorkshopTestCase[];
+  taskId: string | null;
+  node: string;
+  /** 当前任务最近一轮存过的用例；没有就是 null。 */
+  lastRound: StoredTestRound | null;
+}): { ownerTaskId: string | null; cases: WorkshopTestCase[] } | null {
+  // 1. 换了任务：先清空。之后无论能不能恢复，归属都要改成新任务。
+  const switched = input.ownerTaskId !== input.taskId;
+  const current = switched ? [] : input.cases;
+  if (!switched && input.node !== "testing") return null;
+
+  // 2. 表里已经有用例：保留，不覆盖用户这一页导入或手写的。
+  if (current.length > 0) {
+    return switched ? { ownerTaskId: input.taskId, cases: [...current] } : null;
+  }
+
+  // 3. 表是空的：在环境测试节点、且有存过的用例时，恢复最近一轮；否则只清空。
+  const canRestore = input.node === "testing" && Boolean(input.taskId) && Boolean(input.lastRound);
+  const restored = canRestore
+    ? input
+        .lastRound!.cases.map((raw, index) => coerceTestCase(raw, index))
+        .filter((item): item is WorkshopTestCase => item !== null)
+    : [];
+  return switched || restored.length > 0 ? { ownerTaskId: input.taskId, cases: restored } : null;
+}
+
+/**
+ * 解析上传的用例文件，兼容三种写法，按文件内容自动判断：
+ * - 一个用例文件：里面是若干 ```` ```test-case ```` 代码块；
+ * - 纯文本 / Markdown：每个非空段落算一条（段落之间空行隔开）；
+ * - 旧格式 JSON：字符串数组，或对象数组（取 `content`，没有则取 `input`）。
+ */
+/** 用例文件读不出来的原因。带 `code`，由页面翻译成文案；解析器不写界面文案。 */
+export type TestCaseFileError =
+  | { code: "empty-file" }
+  | { code: "json-shape" }
+  | { code: "no-paragraphs" }
+  | { code: "row-empty"; index: number }
+  | { code: "json-invalid"; detail: string };
+
+export function parseTestCasesFile(text: string): {
+  cases: WorkshopTestCase[];
+  errors: TestCaseFileError[];
+} {
+  const trimmed = text.trim();
+  if (!trimmed) return { cases: [], errors: [{ code: "empty-file" }] };
+  const blocks = parseTestCaseBlocks(trimmed);
+  if (blocks.length > 0) return { cases: blocks, errors: [] };
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { cases?: unknown }).cases)
+          ? (parsed as { cases: unknown[] }).cases
+          : null;
+      if (!rows) return { cases: [], errors: [{ code: "json-shape" }] };
+      const cases: WorkshopTestCase[] = [];
+      const errors: TestCaseFileError[] = [];
+      rows.forEach((row, index) => {
+        const content =
+          typeof row === "string"
+            ? row
+            : row &&
+                typeof row === "object" &&
+                typeof (row as Record<string, unknown>).content === "string"
+              ? ((row as Record<string, unknown>).content as string)
+              : row &&
+                  typeof row === "object" &&
+                  typeof (row as Record<string, unknown>).input === "string"
+                ? ((row as Record<string, unknown>).input as string)
+                : "";
+        if (content.trim()) cases.push({ id: `case-${index + 1}`, content });
+        else errors.push({ code: "row-empty", index: index + 1 });
+      });
+      return { cases, errors };
+    } catch (error) {
+      return {
+        cases: [],
+        errors: [
+          { code: "json-invalid", detail: error instanceof Error ? error.message : String(error) },
+        ],
+      };
+    }
+  }
+  // 纯文本 / Markdown：空行分段，一段一条。
+  const paragraphs = trimmed
+    .split(/\n\s*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) return { cases: [], errors: [{ code: "no-paragraphs" }] };
   return {
-    id: typeof row.id === "string" && row.id ? row.id : `case-${index + 1}`,
-    input,
-    must_call: stringList(row.must_call),
-    forbid_call: stringList(row.forbid_call),
-    expected_output: typeof row.expected_output === "string" ? row.expected_output : "",
-    reply_requirement: typeof row.reply_requirement === "string" ? row.reply_requirement : "",
-    result: ["pass", "fail", "unknown"].includes(String(row.result))
-      ? (row.result as WorkshopTestCase["result"])
-      : "",
-    resultDetail: typeof row.resultDetail === "string" ? row.resultDetail : "",
-    turnId: typeof row.turnId === "string" ? row.turnId : undefined,
+    cases: paragraphs.map((content, index) => ({ id: `case-${index + 1}`, content })),
+    errors: [],
   };
-}
-
-export function parseTestCasesJson(text: string): { cases: WorkshopTestCase[]; errors: string[] } {
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    const rows = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === "object" && Array.isArray((parsed as { cases?: unknown }).cases)
-        ? ((parsed as { cases: unknown[] }).cases as unknown[])
-        : null;
-    if (!rows)
-      return { cases: [], errors: ["JSON must be an array or an object with a cases array"] };
-    const cases: WorkshopTestCase[] = [];
-    const errors: string[] = [];
-    rows.forEach((row, index) => {
-      const item = normalizeTestCase(row, index);
-      if (item) cases.push(item);
-      else errors.push(`Row ${index + 1} is missing a non-empty input`);
-    });
-    return { cases, errors };
-  } catch (error) {
-    return { cases: [], errors: [error instanceof Error ? error.message : String(error)] };
-  }
-}
-
-function csvRows(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let quoted = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-    if (quoted) {
-      if (char === '"' && text[index + 1] === '"') {
-        cell += '"';
-        index += 1;
-      } else if (char === '"') quoted = false;
-      else cell += char;
-      continue;
-    }
-    if (char === '"') quoted = true;
-    else if (char === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (char === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (char !== "\r") cell += char;
-  }
-  row.push(cell);
-  rows.push(row);
-  return rows.filter((item) => item.some((cellValue) => cellValue.trim() !== ""));
-}
-
-export function parseTestCasesCsv(text: string): { cases: WorkshopTestCase[]; errors: string[] } {
-  const rows = csvRows(text);
-  const header = rows.shift()?.map((cell) => cell.trim()) ?? [];
-  const inputIndex = header.indexOf("input");
-  if (inputIndex < 0) return { cases: [], errors: ["CSV header must contain input"] };
-  const pick = (row: string[], key: string) => {
-    const index = header.indexOf(key);
-    return index >= 0 ? (row[index] ?? "") : "";
-  };
-  const cases: WorkshopTestCase[] = [];
-  const errors: string[] = [];
-  rows.forEach((row, index) => {
-    const input = row[inputIndex] ?? "";
-    if (!input.trim()) {
-      errors.push(`Row ${index + 2} is missing input`);
-      return;
-    }
-    cases.push({
-      id: `case-${index + 1}`,
-      input,
-      must_call: pick(row, "must_call")
-        .split(";")
-        .map((item) => item.trim())
-        .filter(Boolean),
-      forbid_call: pick(row, "forbid_call")
-        .split(";")
-        .map((item) => item.trim())
-        .filter(Boolean),
-      expected_output: pick(row, "expected_output"),
-      reply_requirement: pick(row, "reply_requirement"),
-      result: "",
-    });
-  });
-  return { cases, errors };
 }
 
 /**

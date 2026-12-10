@@ -50,13 +50,15 @@ import {
 import {
   applySpecEdits,
   candidateCaseTurnIds,
+  coerceTestCase,
   deriveWorkshopState,
   isTerminalTurnStatus,
   matchedInstallApproval,
   parseGhrahSpecTexts,
-  parseTestCasesCsv,
-  parseTestCasesJson,
+  parseTestCaseTexts,
+  parseTestCasesFile,
   specDocument,
+  syncCasesForTask,
   turnNodesOpenWithInput,
   type SpecEdits,
   type SpecParseResult,
@@ -114,6 +116,41 @@ const testingError = ref("");
 const skipWarning = ref(false);
 const turnDetails = ref<Record<string, TurnDetailView>>({});
 const selectedCaseId = ref("");
+
+/** 当前任务最近一轮存过的用例快照；没有就是 null。 */
+const lastTestRoundId = computed(() => {
+  const taskId = task.value?.taskId;
+  return taskId ? (snapshots.value[taskId]?.testRounds.at(-1)?.id ?? null) : null;
+});
+
+/** 这些用例属于哪个任务：换任务时要清空，不能把上一个任务的用例带过来。 */
+const casesOwnerTaskId = ref<string | null>(null);
+
+/**
+ * 环境测试页的用例表跟着当前任务走：换任务就清空，刚进环境测试页且表为空时把最近一轮存过的
+ * 用例读回来。规则在纯函数 `syncCasesForTask` 里，测试直接测那个函数。
+ *
+ * 监听源带上最近一轮的 id：快照是挂载后异步加载的，页面一进来就在环境测试节点时，
+ * 第一次触发快照还是空的，要等它加载完再同步一次。
+ */
+watch(
+  () => [task.value?.taskId ?? null, viewNode.value, lastTestRoundId.value] as const,
+  ([taskId, node]) => {
+    const next = syncCasesForTask({
+      ownerTaskId: casesOwnerTaskId.value,
+      cases: cases.value,
+      taskId,
+      node,
+      lastRound: taskId ? (snapshots.value[taskId]?.testRounds.at(-1) ?? null) : null,
+    });
+    if (!next) return;
+    // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
+    if (casesOwnerTaskId.value !== taskId) selectedCaseId.value = "";
+    casesOwnerTaskId.value = next.ownerTaskId;
+    cases.value = next.cases;
+  },
+  { immediate: true },
+);
 const downloadBusy = ref(false);
 const actionError = ref("");
 const createConfirmationSent = ref(false);
@@ -854,26 +891,17 @@ async function prepareTestEnv() {
 }
 
 function addCase() {
-  cases.value.push({
+  const added: WorkshopTestCase = {
     id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}`,
-    input: "",
-    must_call: [],
-    forbid_call: [],
-    expected_output: "",
-    reply_requirement: "",
-    result: "",
-  });
+    content: "",
+  };
+  cases.value.push(added);
+  selectedCaseId.value = added.id;
 }
 
 function removeCase(id: string) {
   cases.value = cases.value.filter((item) => item.id !== id);
-}
-
-function updateListCase(item: WorkshopTestCase, key: "must_call" | "forbid_call", value: string) {
-  item[key] = value
-    .split(/[;,]/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+  if (selectedCaseId.value === id) selectedCaseId.value = "";
 }
 
 async function uploadCases(event: Event) {
@@ -881,58 +909,48 @@ async function uploadCases(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   const text = await file.text();
-  const parsed = file.name.endsWith(".csv") ? parseTestCasesCsv(text) : parseTestCasesJson(text);
-  cases.value = [...cases.value, ...parsed.cases];
-  testingError.value = parsed.errors.join("; ");
+  const parsed = parseTestCasesFile(text);
+  const imported: WorkshopTestCase[] = parsed.cases.map((item) => ({
+    ...item,
+    id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
+  }));
+  cases.value = [...cases.value, ...imported];
+  const reasons = parsed.errors.map((error) => {
+    switch (error.code) {
+      case "row-empty":
+        return t("workshop.testing.fileErrors.rowEmpty", { n: error.index });
+      case "json-invalid":
+        return t("workshop.testing.fileErrors.jsonInvalid", { detail: error.detail });
+      default:
+        return t(`workshop.testing.fileErrors.${error.code}`);
+    }
+  });
+  // 读出了用例就只报具体哪几条有问题；一条都没读出来才说文件读不懂。
+  testingError.value = imported.length ? reasons.join("; ") : (reasons[0] ?? "");
   input.value = "";
 }
 
+/**
+ * 从聊天里导入用例：构造 Agent 起草用例时每条单独一个 ```test-case 代码块，一个块一条。
+ * 重复点击不会重复导入同一条（按正文去重）。
+ */
 function importCasesFromChat() {
-  const errors: string[] = [];
-  const imported: WorkshopTestCase[] = [];
-  for (const entry of transcript.entriesOf(roomTarget.value ?? { projectId: "", roomId: "" })) {
-    for (const match of entry.content.matchAll(/```(?:ghrah-test-cases|json)\s*\n([\s\S]*?)```/g)) {
-      const parsed = parseTestCasesJson(match[1]);
-      imported.push(...parsed.cases);
-      errors.push(...parsed.errors);
-    }
-  }
-  cases.value = [...cases.value, ...imported];
-  testingError.value = imported.length ? errors.join("; ") : t("workshop.errors.noCasesInChat");
-}
-
-function judgeTurn(item: WorkshopTestCase, detail: TurnDetailView): WorkshopTestCase {
-  const tools = detail.nodes.flatMap((node) =>
-    (node.action_results ?? []).map((result) => ({
-      name: result.ability_name.split(".").at(-1) ?? result.ability_name,
-      data: result.action_result?.data ?? {},
-    })),
-  );
-  const names = new Set(tools.map((tool) => tool.name));
-  const missing = item.must_call.filter(
-    (name) => ![...names].some((tool) => tool === name || tool.endsWith(name)),
-  );
-  const forbidden = item.forbid_call.filter((name) =>
-    [...names].some((tool) => tool === name || tool.endsWith(name)),
-  );
-  let failed = missing.length > 0 || forbidden.length > 0;
-  if (!failed && item.expected_output.trim()) {
-    const haystack = JSON.stringify(tools.map((tool) => tool.data));
-    if (!haystack.includes(item.expected_output.trim())) failed = true;
-  }
-  const undecidable = item.reply_requirement.trim() !== "";
-  return {
-    ...item,
-    turnId: detail.turn.turn_id,
-    result: failed ? "fail" : undecidable ? "unknown" : "pass",
-    resultDetail: [
-      missing.length ? `missing: ${missing.join(",")}` : "",
-      forbidden.length ? `forbidden: ${forbidden.join(",")}` : "",
-      undecidable && !failed ? "reply requires builder judgment" : "",
-    ]
-      .filter(Boolean)
-      .join("; "),
-  };
+  const entries = transcript.entriesOf(roomTarget.value ?? { projectId: "", roomId: "" });
+  // 聊天记录按时间正序，导入后编号和构造 Agent 写的顺序一致。
+  const imported = parseTestCaseTexts(entries.map((entry) => entry.content));
+  const existing = new Set(cases.value.map((item) => item.content.trim()));
+  const fresh = imported
+    .filter((item) => !existing.has(item.content.trim()))
+    .map((item) => ({
+      ...item,
+      id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
+    }));
+  cases.value = [...cases.value, ...fresh];
+  testingError.value = imported.length
+    ? fresh.length
+      ? ""
+      : t("workshop.testing.importedAll")
+    : t("workshop.errors.noCasesInChat");
 }
 
 function sleep(ms: number): Promise<void> {
@@ -945,16 +963,19 @@ function sleep(ms: number): Promise<void> {
 const CASE_POLL_INTERVAL_MS = 2000;
 const CASE_POLL_BUDGET_MS = 120_000;
 
-function markCase(item: WorkshopTestCase, result: WorkshopTestCase["result"], detail: string) {
-  item.result = result;
-  item.resultDetail = detail;
+/**
+ * 一条用例这次没跑成的原因。页面不判通过或失败（那是用户的结论），这里只记
+ * 「页面自己没把这条跑起来」的客观情况：发送失败、找不到对应的执行过程、超时。
+ */
+function noteCaseNotRun(item: WorkshopTestCase, reason: string) {
+  testingError.value = `${item.id}：${reason}`;
 }
 
-/** 每跑完一轮就把当轮结果追加进 testRounds 快照，刷新页面不丢当轮判定。 */
+/** 每跑完一轮就把当轮的用例和各自对应的轮次追加进 testRounds 快照，刷新页面不丢。 */
 function appendTestRoundSnapshot() {
   if (!task.value) return;
-  const judged = cases.value.some((item) => item.result || item.turnId);
-  if (!judged) return;
+  const ran = cases.value.some((item) => item.turnId);
+  if (!ran) return;
   const serialized = JSON.parse(JSON.stringify(cases.value)) as WorkshopTestCase[];
   const snap = taskSnapshots();
   if (!snap) return;
@@ -968,40 +989,54 @@ function appendTestRoundSnapshot() {
   persistSnapshots();
 }
 
+/**
+ * 把一条用例发给被测 Agent，等它跑完，记下对应的轮次。
+ *
+ * 页面替用户发用例、替用户找回它对应的执行过程，但不替用户下「通过 / 失败」的结论：
+ * 用户自己看右栏的执行过程判断（用户 2026-12-10 决定）。
+ */
 async function runOneCase(
   target: AgentTarget,
   item: WorkshopTestCase,
   consumedTurnIds: Set<string>,
 ) {
+  // 每次重跑都先清掉上一轮的轮次：没跑成就不该还指着旧的执行过程。
+  item.turnId = undefined;
   // 1. 发送前记录最新轮次作 baseline：之后的「新轮次」才可能是本用例的。
   let baselineTurnId: string | null;
   try {
     const before = await listAgentTurns(target.projectId, target.agentId, 1);
     baselineTurnId = before.items[0]?.turn_id ?? null;
   } catch (error) {
-    markCase(
+    noteCaseNotRun(
       item,
-      "unknown",
-      `baseline unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      t("workshop.testing.notRun.baseline", {
+        detail: error instanceof Error ? error.message : String(error),
+      }),
     );
     return;
   }
-  // 2. 发送回执分两种失败：服务端明确拒绝（success:false）即 unknown 不进入轮询；
+  // 2. 发送回执分两种失败：服务端明确拒绝（success:false）就是没发出去；
   //    客户端层超时/异常（ws 60s 硬上限早于 Core 通讯超时）不代表发送失败——
-  //    轮次可能已在服务端正常执行，继续走归属核验，核验不上自然判 unknown。
+  //    轮次可能已在服务端正常执行，继续走归属核验，核验不上再报。
   let sendInconclusive = false;
   try {
-    const sent = await observer.sendMessage(target, item.input);
+    const sent = await observer.sendMessage(target, item.content);
     if (!sent?.success) {
-      markCase(item, "unknown", `send failed: ${sent?.error ?? "no receipt"}`);
+      noteCaseNotRun(
+        item,
+        t("workshop.testing.notRun.sendFailed", {
+          detail: sent?.error ?? t("workshop.testing.notRun.noReceipt"),
+        }),
+      );
       return;
     }
   } catch {
     sendInconclusive = true;
   }
   // 3. 归属核验：直发回执不带轮次身份，位置（baseline 后的新轮次）只够当候选；
-  //    必须读候选轮次的 opener 用户消息、与本用例输入逐字命中才认。核验不上
-  //    宁判 unknown，绝不拿并发轮次（用户手动聊的）的轨迹误判。
+  //    必须读候选轮次的开头用户消息、与本用例正文逐字命中才认。核验不上宁可报没跑成，
+  //    绝不把并发轮次（用户手动聊的）的执行过程错当成这条用例的。
   const deadline = Date.now() + CASE_POLL_BUDGET_MS;
   let detail: Awaited<ReturnType<typeof readAgentTurnDetail>> | null = null;
   let attributedTurnId: string | null = null;
@@ -1020,7 +1055,7 @@ async function runOneCase(
           target.agentId,
           candidateId,
         );
-        if (turnNodesOpenWithInput(candidateDetail.nodes, item.input)) {
+        if (turnNodesOpenWithInput(candidateDetail.nodes, item.content)) {
           attributedTurnId = candidateId;
           detail = candidateDetail;
           consumedTurnIds.add(candidateId);
@@ -1032,10 +1067,12 @@ async function runOneCase(
     }
   }
   if (!attributedTurnId || !detail) {
-    const reason = sendInconclusive
-      ? "send outcome inconclusive (client timeout) and no turn with matching opener within 120s"
-      : "attribution failed: no turn with matching opener within 120s";
-    markCase(item, "unknown", reason);
+    noteCaseNotRun(
+      item,
+      sendInconclusive
+        ? t("workshop.testing.notRun.notFoundInconclusive")
+        : t("workshop.testing.notRun.notFound"),
+    );
     return;
   }
   // 4. 等归属轮次到终态（sendMessage 是 await_reply，通常第一轮取回已是终态）。
@@ -1047,35 +1084,12 @@ async function runOneCase(
       // 单次轮询失败不消耗结论。
     }
   }
-  if (!isTerminalTurnStatus(detail.turn.status)) {
-    markCase(item, "unknown", "timeout: attributed turn not terminal within 120s");
-    return;
-  }
-  const terminalTurnId = attributedTurnId;
+  item.turnId = attributedTurnId;
   try {
-    const judged = judgeTurn(item, detail);
-    Object.assign(item, judged);
     turnDetails.value = { ...turnDetails.value, [item.id]: detail };
     selectedCaseId.value = item.id;
-  } catch (error) {
-    markCase(
-      item,
-      "unknown",
-      `turn detail unreadable: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-  try {
-    await sendWorkshopMessage(
-      t("workshop.messages.judgeCase", {
-        id: item.id,
-        agent: target.agentName,
-        agentId: target.agentId,
-        turn: terminalTurnId,
-      }),
-    );
   } catch {
-    // 给构造 Agent 的判定通知只是协作便利，发送失败不影响本条用例的判定结果。
+    // 轮次已记下，右栏读不到详情时仍可重试。
   }
 }
 
@@ -1088,12 +1102,11 @@ async function runTests() {
   const consumedTurnIds = new Set<string>();
   try {
     for (const item of cases.value) {
-      if (!item.input.trim()) continue;
+      if (!item.content.trim()) continue;
       try {
         await runOneCase(target, item, consumedTurnIds);
       } catch (error) {
-        // 单条用例的意外失败标 unknown 并继续下一条，不中断整轮。
-        markCase(item, "unknown", error instanceof Error ? error.message : String(error));
+        noteCaseNotRun(item, error instanceof Error ? error.message : String(error));
       }
     }
   } finally {
@@ -1102,8 +1115,35 @@ async function runTests() {
   }
 }
 
+const selectedCase = computed(() =>
+  selectedCaseId.value
+    ? (cases.value.find((item) => item.id === selectedCaseId.value) ?? null)
+    : null,
+);
+
+/**
+ * 右栏要显示的那一轮。跑的时候存进 `turnDetails`；刷新页面后用例恢复了、详情却没了，
+ * 所以缓存里没有而这条用例又跑过时，按 `turnId` 重新拉一次。
+ */
 const selectedTurnDetail = computed(() =>
   selectedCaseId.value ? (turnDetails.value[selectedCaseId.value] ?? null) : null,
+);
+watch(
+  () => [selectedCaseId.value, selectedCase.value?.turnId],
+  async () => {
+    const item = selectedCase.value;
+    const target = testTarget.value;
+    const turnId = item?.turnId;
+    if (!item || !turnId || !target || turnDetails.value[item.id]) return;
+    try {
+      const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
+      // 异步读完可能已经换了选中项；只在仍是这条时写回。
+      if (selectedCaseId.value === item.id) turnDetails.value[item.id] = detail;
+    } catch {
+      // 读不到就让右栏显示「没有执行过程」，不弹错。
+    }
+  },
+  { immediate: true },
 );
 const templatePreview = computed(() => {
   if (derived.value.artifacts.template) return derived.value.artifacts.template;
@@ -1111,15 +1151,11 @@ const templatePreview = computed(() => {
 });
 const artifactKinds: WorkshopArtifactKind[] = ["skill", "operation", "agent_template"];
 const canRollback = computed(() => furthestIndex.value >= WORKSHOP_NODE_KEYS.indexOf("generation"));
-function inputValue(event: Event): string {
-  return (event.target as HTMLInputElement).value;
-}
 
+/** 所有非空用例都跑过一轮（各自对应到一轮执行）才算测完。 */
 const testingComplete = computed(() => {
-  // 所有非空用例都有判定（result 或 turnId）才算跑过一轮：
-  // 「任一」会让只跑通一条的残缺轮次直接放行（聚合判据掩盖 per-instance 失败）。
-  const active = cases.value.filter((item) => item.input.trim().length > 0);
-  return active.every((item) => Boolean(item.result) || Boolean(item.turnId));
+  const active = cases.value.filter((item) => item.content.trim().length > 0);
+  return active.length > 0 && active.every((item) => Boolean(item.turnId));
 });
 
 function finishTesting() {
@@ -1128,7 +1164,7 @@ function finishTesting() {
     skipWarning.value = true;
     return;
   }
-  // runTests 每轮已追加快照；这里兜底（用户跑完后又手改了用例，或一键跳过）。
+  // runTests 每轮已追加快照；这里兜底（用户跑完后又手改了用例）。
   // appendTestRoundSnapshot 按内容去重，不会重复记录同一轮。
   appendTestRoundSnapshot();
   persistTask(advanceTaskNode({ ...task.value, testingFinished: true }, "delivery"));
@@ -1531,7 +1567,7 @@ onMounted(loadLocalState);
                     {{ t("workshop.testing.upload") }}
                     <input
                       type="file"
-                      accept=".json,.csv,application/json,text/csv"
+                      accept=".md,.txt,.json,text/plain,application/json"
                       @change="uploadCases"
                     />
                   </label>
@@ -1539,53 +1575,32 @@ onMounted(loadLocalState);
                 <p class="workshop-format-hint">{{ t("workshop.testing.formatHint") }}</p>
                 <p v-if="testingError" class="workshop-error" role="alert">{{ testingError }}</p>
                 <div class="workshop-case-list">
+                  <!-- 一条用例一个框，框里就是用例正文（一段自然语言）。页面不判通过或失败。 -->
                   <article
-                    v-for="item in cases"
+                    v-for="(item, index) in cases"
                     :key="item.id"
                     class="workshop-case"
-                    :class="{ selected: selectedCaseId === item.id }"
+                    :class="{
+                      selected: selectedCaseId === item.id,
+                      'workshop-case-ran': Boolean(item.turnId),
+                    }"
                     @click="selectedCaseId = item.id"
                   >
                     <div class="workshop-case-head">
-                      <strong>{{ item.id }}</strong>
-                      <span :class="`workshop-result-${item.result || 'pending'}`">{{
-                        item.result
-                          ? t(`workshop.results.${item.result}`)
-                          : t("workshop.results.pending")
-                      }}</span>
+                      <strong>{{ t("workshop.testing.caseLabel", { n: index + 1 }) }}</strong>
+                      <span v-if="item.turnId" class="workshop-case-ran-mark">
+                        {{ t("workshop.testing.ran") }}
+                      </span>
                       <UiButton size="xs" variant="ghost" @click.stop="removeCase(item.id)"
                         >×</UiButton
                       >
                     </div>
                     <textarea
-                      v-model="item.input"
-                      rows="2"
+                      v-model="item.content"
+                      rows="4"
                       :placeholder="t('workshop.testing.input')"
                       @click.stop
                     />
-                    <input
-                      :value="item.must_call.join(',')"
-                      :placeholder="t('workshop.testing.mustCall')"
-                      @click.stop
-                      @input="updateListCase(item, 'must_call', inputValue($event))"
-                    />
-                    <input
-                      :value="item.forbid_call.join(',')"
-                      :placeholder="t('workshop.testing.forbidCall')"
-                      @click.stop
-                      @input="updateListCase(item, 'forbid_call', inputValue($event))"
-                    />
-                    <input
-                      v-model="item.expected_output"
-                      :placeholder="t('workshop.testing.expectedOutput')"
-                      @click.stop
-                    />
-                    <input
-                      v-model="item.reply_requirement"
-                      :placeholder="t('workshop.testing.replyRequirement')"
-                      @click.stop
-                    />
-                    <p v-if="item.resultDetail">{{ item.resultDetail }}</p>
                   </article>
                   <p v-if="cases.length === 0" class="workshop-muted">
                     {{ t("workshop.testing.empty") }}
@@ -1599,6 +1614,7 @@ onMounted(loadLocalState);
                   >
                     {{ testingBusy ? t("workshop.testing.running") : t("workshop.testing.run") }}
                   </UiButton>
+                  <p class="workshop-muted">{{ t("workshop.testing.noJudgeHint") }}</p>
                   <p v-if="!testTarget" class="workshop-warning">
                     {{ t("workshop.testing.noTarget") }}
                   </p>
@@ -2155,13 +2171,16 @@ onMounted(loadLocalState);
                     · {{ formatTime(round.createdAt) }}
                   </span>
                   <ul>
-                    <li v-for="item in round.cases" :key="item.id">
-                      <span :class="`workshop-result-${item.result || 'pending'}`">{{
-                        item.result
-                          ? t(`workshop.results.${item.result}`)
-                          : t("workshop.results.pending")
+                    <!-- 记录里可能存着旧格式的用例（分五列、带自动判定），这里只显示正文。 -->
+                    <li v-for="(raw, caseIndex) in round.cases" :key="caseIndex">
+                      <span
+                        v-if="coerceTestCase(raw, caseIndex)?.turnId"
+                        class="workshop-case-ran-mark"
+                        >{{ t("workshop.testing.ran") }}</span
+                      >
+                      <span class="workshop-record-case">{{
+                        coerceTestCase(raw, caseIndex)?.content
                       }}</span>
-                      <span class="workshop-record-case">{{ item.input }}</span>
                     </li>
                   </ul>
                 </li>
@@ -2527,9 +2546,7 @@ onMounted(loadLocalState);
   grid-column: 1;
 }
 
-.workshop-editor,
-.workshop-case textarea,
-.workshop-case input {
+.workshop-editor {
   width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--color-border);
@@ -2538,6 +2555,26 @@ onMounted(loadLocalState);
   color: var(--color-text);
   font-family: var(--font-ui-code);
   font-size: var(--font-ui-note);
+}
+
+/* 用例是一段自然语言，不是代码：用正文字体，行高放松才好读。 */
+.workshop-case textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: var(--font-ui-body);
+  line-height: 1.6;
+  resize: vertical;
+  /* 框随内容伸缩：一行用例就一行高，不被固定的 rows 撑出空白。支持的浏览器下
+     rows 只是初始高度；不支持的退回固定四行。 */
+  field-sizing: content;
+  min-height: 4.5rem;
+  max-height: 18rem;
 }
 
 .workshop-code {
@@ -2630,17 +2667,15 @@ onMounted(loadLocalState);
   flex: 1;
 }
 
-.workshop-result-pass {
+/* 跑过的用例：框的标题行有个「已运行」标记，点它右栏显示执行过程。页面不标通过或失败。 */
+.workshop-case-ran-mark {
   color: var(--color-success);
+  font-size: var(--font-ui-note);
+  white-space: nowrap;
 }
 
-.workshop-result-fail {
-  color: var(--color-danger);
-}
-
-.workshop-result-unknown,
-.workshop-result-pending {
-  color: var(--color-warn);
+.workshop-case-ran {
+  border-color: var(--color-border-strong, var(--color-border));
 }
 
 .workshop-upload {
