@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _helpers import make_call, make_services
+from _helpers import make_call
 from ghrah.protocol.views.core import AgentAssemblySpec
 
 from ghrah.ability.access import (
@@ -68,6 +68,7 @@ POLICY = GrantPolicy(
         GrantRule(package="ghrah.core", operation="search_tools"),
         GrantRule(package="ghrah.core", operation="describe_tool"),
         GrantRule(package="ghrah.core", operation="execute_tool"),
+        GrantRule(package="ghrah.core", operation="load_skill"),
     ),
 )
 
@@ -87,6 +88,28 @@ def _install(root: Path, namespace: str, name: str, op: str) -> None:
         encoding="utf-8",
         newline="\n",
     )
+    build(source)
+    AbilityInstaller(root / "installed").install(source)
+    shutil.rmtree(source)
+
+
+SKILL_BODY = (
+    "---\nname: guide\ntitle: Guide\ndescription: 一份探针技能\n---\n\n# Guide\n\n正文：照着做。\n"
+)
+
+
+def _install_skill(root: Path, namespace: str, name: str, key: str) -> None:
+    """生成并安装一个只带一个 Skill 的包。"""
+    source = root / f"src-{namespace}-{name}"
+    (source / "skills" / key).mkdir(parents=True)
+    (source / "ability.yaml").write_text(
+        "format: ghrah.ability-definition\nschema_version: '1'\n"
+        f"identity: {{namespace: {namespace}, name: {name}, version: 0.1.0}}\n"
+        f"title: {name}\ndescription: probe {name}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (source / "skills" / key / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8", newline="\n")
     build(source)
     AbilityInstaller(root / "installed").install(source)
     shutil.rmtree(source)
@@ -161,14 +184,14 @@ class _Harness:
             tool_call_id=f"call-{tool_name}",
             arguments={"name": tool_name, "arguments": arguments or {}},
         )
-        return await executor.execute_ability(
-            meta, call, make_services(tool_surface=self.table.tool_surface)
-        )
+        # 用 Agent 自己的服务表组装，与真实循环同一条路径。
+        return await executor.execute_ability(meta, call, self.agent._build_services({}))
 
 
 async def _start(tmp_path: Path) -> _Harness:
     _install(tmp_path, "alpha", "alpha_kit", "op_a")
     _install(tmp_path, "beta", "beta_kit", "op_b")
+    _install_skill(tmp_path, "gamma", "gamma_kit", "guide")
     store = await AbilityAccessStore.open(
         tmp_path / "project.db",
         PROJECT,
@@ -662,3 +685,84 @@ async def test_mount_while_offline_takes_effect_at_next_start(harness: _Harness)
     assert "op_b" in restarted.agent.get_abilities()
     assert "op_b" in await restarted.visible_tools()
     assert (await restarted.call("op_b")).outcome.value == "success"
+
+
+SKILL = "gamma.gamma_kit.guide"
+
+
+async def _load_skill(harness: _Harness, name: str) -> ActionResult:
+    """经真实执行器调 load_skill，即模型读技能走的那条路。"""
+    loader = next(item for item in harness.table if item.name == "load_skill")
+    call = make_call(
+        member=loader.member_reference,
+        agent=AGENT,
+        run=RUN,
+        project_id=PROJECT,
+        tool_call_id="load-skill",
+        arguments={"full_name": name},
+    )
+    return await LocalAbilityExecutor(
+        agent_name="probe-agent", hooks=[], workspace_root=None
+    ).execute_ability(loader, call, harness.agent._build_services({}))
+
+
+async def test_mount_skill_makes_it_readable_without_restart(harness: _Harness):
+    before = await _load_skill(harness, "guide")
+    assert before.outcome.value == "failure"
+
+    result = await harness.mount(SKILL, version="0.1.0")
+
+    assert result.status == "mounted"
+    assert result.tool_name == ""
+    loaded = await _load_skill(harness, "guide")
+    assert loaded.outcome.value == "success"
+    assert "照着做" in loaded.data["content"]
+
+    # Skill 进了技能目录的已绑定组，模型下一轮知道有这个技能可读。
+    bound, _unbound = await harness.table.tool_surface.read_skill_groups()
+    assert "gamma.gamma_kit.guide" in {item.member.member for item in bound}
+
+    # Skill 没有可执行对象：不登记进 Agent，也不占工具选择。
+    assert "guide" not in harness.agent.get_abilities()
+    assert await _bound_tool_names(harness, "gamma_kit") == []
+
+
+async def test_mounted_skill_is_in_the_snapshot_and_survives_restart(harness: _Harness):
+    await harness.mount(SKILL, version="0.1.0")
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    entry = next(item for item in snapshot.members if item["member"] == SKILL)
+    assert entry["type"] == "skill"
+    assert entry["axes"] == {"visible": True, "bind": True}
+    assert "data" in entry and "package_digest" in entry
+
+    restarted = await _restart_from_snapshot(harness)
+    assert (await _load_skill(restarted, "guide")).outcome.value == "success"
+
+
+async def test_mount_skill_unbound_keeps_it_readable_but_out_of_the_catalog(
+    harness: _Harness,
+):
+    result = await harness.mount(SKILL, version="0.1.0", bind=False)
+
+    assert result.status == "mounted_unbound"
+    assert (await _load_skill(harness, "guide")).outcome.value == "success"
+    bound, unbound = await harness.table.tool_surface.read_skill_groups()
+    names = {item.member.member for item in bound}
+    assert SKILL not in names
+
+
+async def test_unmount_skill_makes_it_unreadable(harness: _Harness):
+    await harness.mount(SKILL, version="0.1.0")
+    assert (await _load_skill(harness, "guide")).outcome.value == "success"
+
+    result = await _unmount(harness, SKILL, "0.1.0")
+
+    assert result.status == "unmounted"
+    assert (await _load_skill(harness, "guide")).outcome.value == "failure"
+    snapshot = await harness.instances.get(AGENT)
+    assert snapshot is not None
+    assert SKILL not in [item["member"] for item in snapshot.members]
+
+    restarted = await _restart_from_snapshot(harness)
+    assert (await _load_skill(restarted, "guide")).outcome.value == "failure"

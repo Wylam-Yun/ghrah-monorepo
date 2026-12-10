@@ -27,7 +27,7 @@ from typing import Any
 from ghrah.protocol.ability_tree import BindToolRequest, RevokeAbilityRequest, UnbindToolRequest
 
 from ghrah.ability.access.errors import AccessError
-from ghrah.ability.access.facts import GrantFacts, stored_facts
+from ghrah.ability.access.facts import GrantFacts, skill_scope_facts, stored_facts
 from ghrah.ability.access.startup import AuthorizedToolTable, StartupGrantError, _instance_id
 from ghrah.ability.access.store import AbilityAccessStore, AccessIdentity
 from ghrah.core.agents.assembly import prepare_member_requests
@@ -110,6 +110,14 @@ def _in_snapshot(snapshot: Any, member: str, version: str | None) -> bool:
         item.get("member") == member and (version is None or item.get("version") == version)
         for item in snapshot.members
     )
+
+
+def snapshot_type(snapshot: Any, member: str, version: str) -> str:
+    """从实例快照读一个成员的类型（``operation`` / ``skill`` / ``mcp``）。"""
+    for item in snapshot.members:
+        if item.get("member") == member and item.get("version") == version:
+            return str(item.get("type") or "operation")
+    return "operation"
 
 
 async def _grant_record(
@@ -243,9 +251,13 @@ async def mount_member(
             f"别名 {package_name} 已被包 {package} 的另一个版本占用，请先卸载旧版本",
         )
     instance = await store.instance(instance_id)
-    if key not in instance["definition"]["operations"]:
-        raise MountError("member_not_found", f"包 {package}@{version} 里没有 Operation {key}")
-    wanted = before.with_member(key)
+    definition = instance["definition"]
+    if key in definition["operations"]:
+        kind, wanted = "operation", before.with_member(key)
+    elif key in definition.get("skills", {}):
+        kind, wanted = "skill", before.union(skill_scope_facts(definition, key))
+    else:
+        raise MountError("member_not_found", f"包 {package}@{version} 里没有成员 {key}")
     try:
         await store.write_grant(
             actor,
@@ -260,21 +272,22 @@ async def mount_member(
     except AccessError as error:
         raise MountError(error.code, f"写授权被关系库拒绝：{member}") from error
 
-    # 3. 写工具选择。
-    try:
-        await store.write_bind_tool(
-            actor,
-            agent,
-            BindToolRequest(
-                alias=package_name,
-                member=key,
-                tool_name=key,
-                expected_revision=await store.agent_revision(actor, agent),
-            ),
-        )
-    except AccessError as error:
-        await _rollback_grant(store, actor, agent, package_name, before_record, before)
-        raise MountError(error.code, f"写工具选择被关系库拒绝：{member}") from error
+    # 3. 写工具选择。Skill 是内容，没有可执行对象，不选为工具。
+    if kind == "operation":
+        try:
+            await store.write_bind_tool(
+                actor,
+                agent,
+                BindToolRequest(
+                    alias=package_name,
+                    member=key,
+                    tool_name=key,
+                    expected_revision=await store.agent_revision(actor, agent),
+                ),
+            )
+        except AccessError as error:
+            await _rollback_grant(store, actor, agent, package_name, before_record, before)
+            raise MountError(error.code, f"写工具选择被关系库拒绝：{member}") from error
 
     # 4–6. 造对象并登记、设绑定、写快照。三步任一失败都整体回滚，
     # 关系库与内存回到挂载前。
@@ -292,9 +305,11 @@ async def mount_member(
             key=key,
             version=version,
             bind=bind,
+            kind=kind,
         )
     except Exception as error:  # noqa: BLE001 - 任何一步失败都要回到挂载前
-        await _rollback_binding(store, actor, agent, key)
+        if kind == "operation":
+            await _rollback_binding(store, actor, agent, key)
         await _rollback_grant(store, actor, agent, package_name, before_record, before)
         if isinstance(error, MountError):
             raise
@@ -319,40 +334,48 @@ async def _attach(
     key: str,
     version: str,
     bind: bool,
+    kind: str,
 ) -> str:
     """登记对象、设绑定、写快照；失败时先撤掉自己已做的部分再抛出。
+
+    Skill 是内容，没有可执行对象：不物化、不登记，只写快照并进绑定集合
+    （技能目录每轮按绑定集合分组，决定模型是否常驻看到它）。
 
     Agent 离线（``agent_handle`` 为 ``None``）时只写快照：没有运行中的对象可
     登记，成员由下次启动的启动核定按快照授予并物化。
 
     Returns:
-        模型可见的工具名；离线时为空串。
+        模型可见的工具名；Skill 与离线时为空串。
     """
-    entry = _snapshot_entry(materializer, member, version, bind)
+    entry = _snapshot_entry(materializer, member, version, bind, kind)
     if agent_handle is None:
         await instances.add_member(agent, entry)
         return ""
 
     registered: list[Any] = []
     try:
-        built = await materializer.instantiate_member(
-            agent=agent, resolved=resolved, alias=alias, member=key
-        )
-        fresh = [item for item in built if item.name not in {a.name for a in table}]
-        if not fresh:
-            raise MountError("instantiate_failed", f"成员 {member} 未能物化出执行对象")
-        run = store.current_run(agent)
-        for ability in fresh:
-            table.append(ability)
-            agent_handle.register_ability(ability)
-            ability.bind_run(run)
-            registered.append(ability)
-        tool_name = fresh[0].name
+        tool_name = ""
+        if kind == "operation":
+            built = await materializer.instantiate_member(
+                agent=agent, resolved=resolved, alias=alias, member=key
+            )
+            fresh = [item for item in built if item.name not in {a.name for a in table}]
+            if not fresh:
+                raise MountError("instantiate_failed", f"成员 {member} 未能物化出执行对象")
+            run = store.current_run(agent)
+            for ability in fresh:
+                table.append(ability)
+                agent_handle.register_ability(ability)
+                ability.bind_run(run)
+                registered.append(ability)
+            tool_name = fresh[0].name
 
         # 先把成员写进快照再设绑定：set_member_bound 会把绑定状态持久化回
         # 快照，而它只对快照里已有的成员生效，顺序反了对快照不起作用。
         await instances.add_member(agent, entry)
-        await _apply_bind(table, tool_name, bind)
+        # set_member_bound 先按工具名找，找不到再到技能目录里按全名找。
+        # 所以 Operation 传工具名，Skill 传全名。
+        await _apply_bind(table, tool_name if kind == "operation" else member, bind)
         return tool_name
     except Exception:
         for ability in reversed(registered):
@@ -366,17 +389,25 @@ def key_of(member: str) -> str:
     return split_member(member)[2]
 
 
-async def _apply_bind(table: AuthorizedToolTable, tool_name: str, bind: bool) -> None:
-    """按需把成员加入/移出工具面的绑定集合。"""
+async def _apply_bind(table: AuthorizedToolTable, target: str, bind: bool) -> None:
+    """把成员加入/移出工具面的绑定集合（持久化到实例快照的 ``axes.bind``）。
+
+    Args:
+        table: Agent 当前的授权工具表（带工具面）。
+        target: Operation 传模型可见的工具名；Skill 传成员全名。
+        bind: 是否绑定。
+    """
     surface = table.tool_surface
     if surface is None:
         raise MountError("surface_unavailable", "工具面未接线，无法设置绑定")
-    ok, error = await surface.set_member_bound(tool_name, bind=bind)
+    ok, error = await surface.set_member_bound(target, bind=bind)
     if not ok:
         raise MountError("bind_failed", error)
 
 
-def _snapshot_entry(materializer: Any, member: str, version: str, bind: bool) -> dict[str, Any]:
+def _snapshot_entry(
+    materializer: Any, member: str, version: str, bind: bool, kind: str
+) -> dict[str, Any]:
     """按创建线的同一段解析产出快照成员条目。
 
     ``prepare_member_requests`` 是创建 Agent 时产出快照条目的函数：给它引用态
@@ -391,7 +422,7 @@ def _snapshot_entry(materializer: Any, member: str, version: str, bind: bool) ->
         [
             {
                 "member": member,
-                "type": "operation",
+                "type": kind,
                 "ability_type": "external",
                 "version": version,
                 "axes": {"visible": True, "bind": bind},
@@ -458,14 +489,20 @@ async def unmount_member(
                 tool_name = ability.name
 
     # 2. 部分撤销：只移除这个成员的地址，同别名下的其他成员保留；
-    #    关系库会一并清掉它对应的工具选择行。
+    #    关系库会一并清掉它对应的工具选择行。Skill 按前缀移除，带走它的
+    #    正文、资源与脚本可见性。
+    address = (
+        f"skill/{key}"
+        if snapshot_type(snapshot, member, version) == "skill"
+        else f"operations/{key}"
+    )
     try:
         await store.write_revoke(
             actor,
             agent,
             RevokeAbilityRequest(
                 alias=package_name,
-                members=[f"operations/{key}"],
+                members=[address],
                 expected_revision=await store.agent_revision(actor, agent),
             ),
         )
