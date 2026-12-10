@@ -5,14 +5,18 @@
 import type { ActionNode } from "@ghrah/protocol";
 import { describe, expect, it } from "vitest";
 import {
+  applySpecEdits,
   candidateCaseTurnIds,
   deriveWorkshopState,
   extractLatestSpec,
   isTerminalTurnStatus,
+  matchedInstallApproval,
   nextPackageVersion,
   parseGhrahSpecTexts,
   parseTestCasesCsv,
   parseTestCasesJson,
+  specDocument,
+  specIdentity,
   turnNodesOpenWithInput,
   wireMessageText,
 } from "./workshop-state";
@@ -59,12 +63,247 @@ function node(
 }
 
 const spec = `\`\`\`ghrah-spec\n${JSON.stringify({ kind: "skill", package: { namespace: "demo", name: "x", version: "0.1.0" }, key: "x", title: "X", description: "d", tags: [], body: "b" })}\n\`\`\``;
+
+describe("matchedInstallApproval", () => {
+  const expected = {
+    projectId: "p1",
+    builderAgentId: "builder-1",
+    awaitedDraftId: "draft-abc",
+  };
+  const installRequest = (
+    overrides: Partial<Parameters<typeof matchedInstallApproval>[0]> = {},
+  ) => ({
+    promiseId: "promise-1",
+    projectId: "p1",
+    agentId: "builder-1",
+    abilityName: "local.ability_creator.install_package",
+    toolArgs: { draft_id: "draft-abc" },
+    ...overrides,
+  });
+
+  it("用户点过「安装」后，构造 Agent 对本次草稿的 install_package 被认出来", () => {
+    expect(matchedInstallApproval(installRequest(), expected)).toBe("promise-1");
+  });
+
+  it("用户还没点「安装」时，任何请求都不自动批准", () => {
+    expect(
+      matchedInstallApproval(installRequest(), { ...expected, awaitedDraftId: null }),
+    ).toBeNull();
+  });
+
+  it("别的 Agent 发起的 install_package 不自动批准", () => {
+    expect(matchedInstallApproval(installRequest({ agentId: "other-agent" }), expected)).toBeNull();
+  });
+
+  it("别的项目的请求不自动批准", () => {
+    expect(matchedInstallApproval(installRequest({ projectId: "p2" }), expected)).toBeNull();
+  });
+
+  it("装的不是本次草稿时不自动批准", () => {
+    expect(
+      matchedInstallApproval(installRequest({ toolArgs: { draft_id: "draft-other" } }), expected),
+    ).toBeNull();
+    expect(matchedInstallApproval(installRequest({ toolArgs: {} }), expected)).toBeNull();
+  });
+
+  it("构造 Agent 的其他需要审批的工具不自动批准", () => {
+    for (const tool of [
+      "save_template",
+      "instantiate_agent",
+      "update_template",
+      "recreate_agent",
+    ]) {
+      expect(
+        matchedInstallApproval(
+          installRequest({ abilityName: `local.ability_creator.${tool}` }),
+          expected,
+        ),
+        tool,
+      ).toBeNull();
+    }
+  });
+
+  it("名字只是结尾碰巧相同的其他工具不自动批准", () => {
+    expect(
+      matchedInstallApproval(
+        installRequest({ abilityName: "wylam.tools.force_reinstall_package" }),
+        expected,
+      ),
+    ).toBeNull();
+    expect(
+      matchedInstallApproval(installRequest({ abilityName: "xinstall_package" }), expected),
+    ).toBeNull();
+  });
+
+  it("工具全名带前缀时照样认出来（不带前缀、带一层、带多层）", () => {
+    for (const abilityName of [
+      "install_package",
+      "ability_creator.install_package",
+      "local.ability_creator.install_package",
+    ]) {
+      expect(matchedInstallApproval(installRequest({ abilityName }), expected), abilityName).toBe(
+        "promise-1",
+      );
+    }
+  });
+});
+
 const progress = {
   currentNode: "requirements" as const,
   specConfirmed: false,
   testingFinished: false,
   deliveryFinished: false,
 };
+
+describe("specDocument / applySpecEdits", () => {
+  // 用户 2026-12-10 真机上看到的那份 Spec，原样作为样例。
+  const skillSpec = {
+    kind: "skill",
+    package: { namespace: "zcodecheck", name: "install_click_check", version: "0.1.0" },
+    key: "hello-check",
+    title: "安装点击验证",
+    description: "一个仅用于验证能力包安装流程的最小 Skill。",
+    tags: ["verification", "smoke-test"],
+    body: "# 安装点击验证\n\n## 适用场景\n仅用于验证。\n\n## 执行步骤\n1. 确认已加载。\n2. 回复确认信息。",
+  };
+  const operationSpec = {
+    kind: "operation",
+    package: { namespace: "demo", name: "triage", version: "0.1.0" },
+    key: "normalize_title",
+    recipe: "normalize_text",
+    title: "标题规范化",
+    summary: "合并标题里的空白",
+    tags: ["text"],
+    input: ["text"],
+    output: ["text"],
+    example: { input: { text: "  登录   失败  " }, output: { text: "登录 失败" } },
+  };
+
+  it("Skill 的 Spec 拆成文档：标题、标识、描述、标签和原样的 Markdown 正文", () => {
+    const doc = specDocument(skillSpec, "skill");
+    expect(doc.view).toBe("document");
+    if (doc.view !== "document") return;
+    expect(doc.title).toBe("安装点击验证");
+    expect(doc.identity).toBe("zcodecheck.install_click_check@0.1.0 · hello-check");
+    expect(doc.description).toBe("一个仅用于验证能力包安装流程的最小 Skill。");
+    expect(doc.tags).toEqual(["verification", "smoke-test"]);
+    // 正文必须是能直接渲染的 Markdown：换行还在，不是 JSON 里那串 \\n。
+    expect(doc.body).toContain("# 安装点击验证\n\n## 适用场景\n");
+    expect(doc.body).not.toContain("\\n");
+  });
+
+  it("标识在缺项时只显示有的部分", () => {
+    expect(specIdentity({ package: { name: "x" } })).toBe("x");
+    expect(specIdentity({ package: { name: "x" }, key: "k" })).toBe("x · k");
+    expect(specIdentity({ package: { namespace: "a.b", name: "x", version: "1.0.0" } })).toBe(
+      "a.b.x@1.0.0",
+    );
+    expect(specIdentity({})).toBe("");
+  });
+
+  it("Operation 的 Spec 拆成字段表，例子原样保留", () => {
+    const doc = specDocument(operationSpec, "operation");
+    expect(doc.view).toBe("fields");
+    if (doc.view !== "fields") return;
+    expect(doc.title).toBe("标题规范化");
+    expect(doc.identity).toBe("demo.triage@0.1.0 · normalize_title");
+    const byKey = Object.fromEntries(doc.fields.map((field) => [field.key, field.value]));
+    expect(byKey).toEqual({
+      recipe: "normalize_text",
+      summary: "合并标题里的空白",
+      input: "text",
+      output: "text",
+      tags: "text",
+    });
+    expect(JSON.parse(doc.example.input)).toEqual({ text: "  登录   失败  " });
+    expect(JSON.parse(doc.example.output)).toEqual({ text: "登录 失败" });
+  });
+
+  it("Agent 模板的 Spec 不硬套文档式，交给调用方结构化展示", () => {
+    expect(specDocument({ metadata: {}, available_members: [] }, "agent_template")).toEqual({
+      view: "raw",
+      kind: "agent_template",
+    });
+  });
+
+  it("编辑后拼回 Spec：只覆盖改过的字段，其余键原样保留", () => {
+    const original = { ...skillSpec, extra: "构造 Agent 以后可能加的字段" };
+    const next = applySpecEdits(original, {
+      namespace: "zcodecheck",
+      name: "install_click_check",
+      version: "0.2.0",
+      key: "hello-check",
+      title: "安装点击验证（改名）",
+      description: skillSpec.description,
+      body: "# 新正文\n\n## 步骤",
+    });
+    expect(next).toEqual({
+      ...skillSpec,
+      package: { namespace: "zcodecheck", name: "install_click_check", version: "0.2.0" },
+      title: "安装点击验证（改名）",
+      body: "# 新正文\n\n## 步骤",
+      extra: "构造 Agent 以后可能加的字段",
+    });
+  });
+
+  it("编辑框留空等于没改，不会把内容清空", () => {
+    const next = applySpecEdits(skillSpec, {
+      namespace: "",
+      name: "",
+      version: "",
+      key: "",
+      title: "",
+      description: "",
+      body: "",
+    });
+    expect(next).toEqual(skillSpec);
+  });
+
+  it("包信息三项没填全时不改包，避免拼出半截的 package", () => {
+    const next = applySpecEdits(skillSpec, {
+      namespace: "other",
+      name: "",
+      version: "1.0.0",
+      key: "k",
+      title: "t",
+      description: "d",
+      body: "b",
+    });
+    expect(next.package).toEqual(skillSpec.package);
+    expect(next.key).toBe("k");
+  });
+
+  it("Operation 改的是 summary，不会凭空多出一个 description", () => {
+    const next = applySpecEdits(operationSpec, {
+      namespace: "demo",
+      name: "triage",
+      version: "0.1.0",
+      key: "normalize_title",
+      title: "新标题",
+      description: "新的摘要",
+      body: "",
+    });
+    expect(next.summary).toBe("新的摘要");
+    expect("description" in next).toBe(false);
+    // 数组字段不被编辑碰成字符串。
+    expect(next.input).toEqual(["text"]);
+  });
+
+  it("改完的 Spec 仍能通过解析器的字段检查", () => {
+    const next = applySpecEdits(skillSpec, {
+      namespace: "zcodecheck",
+      name: "install_click_check",
+      version: "0.2.0",
+      key: "hello-check",
+      title: "安装点击验证",
+      description: "改过的描述",
+      body: "改过的正文",
+    });
+    // 解析器读的是聊天里带语言标记的代码块，按真实格式包上。
+    const block = `\`\`\`ghrah-spec\n${JSON.stringify(next)}\n\`\`\``;
+    expect(parseGhrahSpecTexts([block]).status).toBe("valid");
+  });
+});
 
 describe("deriveWorkshopState", () => {
   it("detects the latest ghrah-spec block and completes requirements", () => {

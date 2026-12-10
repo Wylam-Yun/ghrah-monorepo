@@ -228,6 +228,150 @@ function missingSpecFields(value: Record<string, unknown>): {
   return { kind: "skill", missing: [...new Set(missing)] };
 }
 
+/** Spec 页上给人看的一个字段（标签 + 值）。 */
+export interface SpecDocField {
+  key: string;
+  label: string;
+  value: string;
+}
+
+/**
+ * Spec 拆成给人读的部分。`ghrah-spec` 的 JSON 只是它在对话里传递的格式，不直接给用户看：
+ * Skill 是一份文档（标题 + 包信息 + Markdown 正文），Operation 是一份字段表，Agent 模板
+ * 结构差异大、保持原样由调用方结构化展示。`sections` 非空时按 Markdown 渲染。
+ */
+export type SpecDocument =
+  | {
+      view: "document";
+      kind: "skill";
+      title: string;
+      /** 一行标识：`namespace.name@version` · `key`，缺哪项就少哪项。 */
+      identity: string;
+      description: string;
+      tags: string[];
+      body: string;
+    }
+  | {
+      view: "fields";
+      kind: "operation";
+      title: string;
+      identity: string;
+      fields: SpecDocField[];
+      /** 输入输出例子，原样展示（JSON）。 */
+      example: { input: string; output: string };
+    }
+  | { view: "raw"; kind: "agent_template" };
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/** 包的 `namespace.name@version`；命名空间允许含点、包名不含点。 */
+export function specIdentity(spec: Record<string, unknown>): string {
+  const pkg = spec.package;
+  const parts =
+    pkg && typeof pkg === "object" && !Array.isArray(pkg)
+      ? [
+          text((pkg as Record<string, unknown>).namespace),
+          text((pkg as Record<string, unknown>).name),
+        ]
+      : [];
+  const version =
+    pkg && typeof pkg === "object" && !Array.isArray(pkg)
+      ? text((pkg as Record<string, unknown>).version)
+      : "";
+  const name = parts.filter(Boolean).join(".");
+  const versioned = version && name ? `${name}@${version}` : name;
+  const key = text(spec.key);
+  return [versioned, key].filter(Boolean).join(" · ");
+}
+
+export function specDocument(
+  spec: Record<string, unknown>,
+  kind: WorkshopArtifactKind,
+): SpecDocument {
+  if (kind === "operation") {
+    const example = (spec.example ?? {}) as Record<string, unknown>;
+    const list = (value: unknown): string =>
+      Array.isArray(value) ? value.map(String).join(", ") : text(value);
+    return {
+      view: "fields",
+      kind: "operation",
+      title: text(spec.title),
+      identity: specIdentity(spec),
+      example: {
+        input: JSON.stringify(example.input ?? {}, null, 2),
+        output: JSON.stringify(example.output ?? {}, null, 2),
+      },
+      fields: [
+        { key: "recipe", label: "recipe", value: text(spec.recipe) },
+        { key: "summary", label: "summary", value: text(spec.summary) },
+        { key: "input", label: "input", value: list(spec.input) },
+        { key: "output", label: "output", value: list(spec.output) },
+        { key: "tags", label: "tags", value: list(spec.tags) },
+      ],
+    };
+  }
+  if (kind === "agent_template") return { view: "raw", kind: "agent_template" };
+  const tags = Array.isArray(spec.tags) ? spec.tags.map(String) : [];
+  return {
+    view: "document",
+    kind: "skill",
+    title: text(spec.title),
+    identity: specIdentity(spec),
+    description: text(spec.description),
+    tags,
+    body: text(spec.body),
+  };
+}
+
+/** 用户在 Spec 页能改的部分。没出现在这里的东西（模型配置等）原样保留。 */
+export interface SpecEdits {
+  namespace: string;
+  name: string;
+  version: string;
+  key: string;
+  title: string;
+  description: string;
+  body: string;
+}
+
+function nonBlank(value: string): string | null {
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * 把表单里的修改拼回 Spec：只覆盖用户能改且填了内容的字段，其余原样保留，所以 Spec 里
+ * 多出来的任何键都不会在往返中丢失。空串视为「没改」，防止误把内容清空。
+ * 包信息（namespace/name/version）只在三项都填了时才整体覆盖。
+ */
+export function applySpecEdits(
+  spec: Record<string, unknown>,
+  edits: SpecEdits,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...spec };
+  const namespace = nonBlank(edits.namespace);
+  const name = nonBlank(edits.name);
+  const version = nonBlank(edits.version);
+  if (namespace && name && version) {
+    next.package = { namespace, name, version };
+  }
+  const key = nonBlank(edits.key);
+  if (key) next.key = key;
+  const title = nonBlank(edits.title);
+  if (title) next.title = title;
+  const summary = nonBlank(edits.description);
+  if (summary) {
+    // Operation 的这段文字叫 summary，Skill 叫 description。
+    if (next.kind === "operation") next.summary = summary;
+    else next.description = summary;
+  }
+  const body = nonBlank(edits.body);
+  if (body) next.body = body;
+  return next;
+}
+
 export function parseGhrahSpecTexts(texts: readonly string[]): SpecParseResult {
   let latest: string | null = null;
   for (const text of texts) {
@@ -508,6 +652,41 @@ export function nextPackageVersion(installedVersions: readonly string[]): string
   }
   if (best === null) return "0.1.0";
   return `${best[0]}.${best[1] + 1}.0`;
+}
+
+/** 一条待审批请求里，自动批准判定用得到的字段。 */
+export interface WorkshopHitlCandidate {
+  promiseId: string;
+  projectId: string;
+  agentId: string;
+  abilityName: string;
+  toolArgs: Record<string, unknown>;
+}
+
+/**
+ * 判断一条待审批请求是不是用户在审阅页点「安装」触发的那一次，是则返回 promise_id。
+ *
+ * 用户点「安装」即视为对这次安装的确认：构造 Agent 随后调 `install_package` 时，运行时
+ * 仍会照常发 HITL，由前端替用户批准，用户不必再点一次。四个条件缺一不可，核不上就返回
+ * null，请求照旧留给审批条由用户亲自处理：
+ * - 是本项目的构造 Agent 发起的；
+ * - 工具是 `install_package`；
+ * - 装的是本次任务的草稿（`draft_id` 逐字相同）；
+ * - 用户确实在审阅页点了「安装」且这次安装尚未获批（`awaitedDraftId` 非空）。
+ */
+export function matchedInstallApproval(
+  request: WorkshopHitlCandidate,
+  expected: { projectId: string; builderAgentId: string; awaitedDraftId: string | null },
+): string | null {
+  if (!expected.awaitedDraftId) return null;
+  if (request.projectId !== expected.projectId) return null;
+  if (request.agentId !== expected.builderAgentId) return null;
+  // 只认最后一段，且前面必须是分隔点：`force_reinstall_package` 这类只是结尾碰巧相同的不算。
+  const ability = request.abilityName;
+  const isInstall = ability === "install_package" || ability.endsWith(".install_package");
+  if (!isInstall) return null;
+  const draftId = request.toolArgs.draft_id;
+  return draftId === expected.awaitedDraftId ? request.promiseId : null;
 }
 
 export interface WorkshopTestCase {

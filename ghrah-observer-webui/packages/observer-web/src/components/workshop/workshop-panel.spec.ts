@@ -1,0 +1,787 @@
+// SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// @vitest-environment happy-dom
+
+import { useActionChainsStore, useAgentsStore, useHitlStore } from "@ghrah/observer-core";
+import { flushPromises, mount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const observerMock = vi.hoisted(() => ({
+  roomSend: vi.fn(),
+  sendHitlResponse: vi.fn(),
+  createRoom: vi.fn(),
+  joinRoom: vi.fn(),
+  loadTranscript: vi.fn(),
+  listAgents: vi.fn(),
+}));
+vi.mock("@/composables/useObserver", () => ({
+  useObserver: () => observerMock,
+}));
+vi.mock("@/components/chat/chat-panel.vue", () => ({
+  default: { name: "ChatPanel", template: "<div class='chat-stub' />" },
+}));
+vi.mock("@/components/room/turn-card.vue", () => ({
+  default: { name: "TurnCard", template: "<div class='turn-card-stub' />" },
+}));
+vi.mock("./workshop-api", () => ({
+  BUILDER_AGENT_NAME: "ability-builder",
+  readDraftFile: vi.fn(),
+  writeDraftFile: vi.fn(),
+  listAgentTurns: vi.fn(),
+  readAgentTurnDetail: vi.fn(),
+}));
+
+import WorkshopPanel from "./workshop-panel.vue";
+import {
+  blankTaskSnapshots,
+  createTaskRecord,
+  saveWorkshopSnapshots,
+  saveWorkshopTasks,
+  workshopTaskIndexStorageKey,
+  type WorkshopTaskRecord,
+} from "./workshop-storage";
+
+const PROJECT_ID = "p1";
+const BUILDER = { projectId: PROJECT_ID, agentId: "builder-1", agentName: "ability-builder" };
+const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
+
+/** 工坊任务记录：Skill 类型，已到审阅节点。 */
+function storeTask(overrides: Record<string, unknown> = {}) {
+  localStorage.setItem(
+    `ghrah:ability-workshop:v1:${PROJECT_ID}:task`,
+    JSON.stringify({
+      version: 1,
+      taskId: "task-1",
+      projectId: PROJECT_ID,
+      kind: "skill",
+      startAfterNodeId: null,
+      startedAt: "2026-01-01T00:00:00Z",
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      reviewActionRequested: false,
+      testingFinished: false,
+      deliveryFinished: false,
+      packageDownloaded: false,
+      invalidateAfterNodeId: null,
+      updatedAt: "2026-01-01T00:00:00Z",
+      ...overrides,
+    }),
+  );
+}
+
+/** 直接按 v2 索引格式预置若干任务（新行为的测试用）。 */
+function storeTasks(tasks: WorkshopTaskRecord[], currentTaskId: string | null = null) {
+  saveWorkshopTasks(localStorage, PROJECT_ID, {
+    version: 2,
+    currentTaskId,
+    tasks: Object.fromEntries(tasks.map((task) => [task.taskId, task])),
+  });
+}
+
+function makeTask(taskId: string, overrides: Partial<WorkshopTaskRecord> = {}): WorkshopTaskRecord {
+  return {
+    ...createTaskRecord({
+      projectId: PROJECT_ID,
+      kind: "skill",
+      startAfterNodeId: null,
+      taskId,
+      now: "2026-01-01T00:00:00Z",
+    }),
+    ...overrides,
+  };
+}
+
+/** 链节点：create_draft(draft-abc) → author_skill → validate_artifact 通过；`installed` 时再带一步安装成功。 */
+function installableChain(installed = false) {
+  const step = (id: string, iteration: number, tool: string, data: Record<string, unknown>) => ({
+    id,
+    parent_id: iteration === 0 ? null : String(iteration - 1),
+    agent_name: "ability-builder",
+    timestamp: `2026-01-01T00:00:0${iteration}Z`,
+    iteration,
+    ability_names: [`local.ability_creator.${tool}`],
+    agent_state: {},
+    messages_delta: [],
+    messages_snapshot: null,
+    is_snapshot: false,
+    action_results: [
+      {
+        ability_name: `local.ability_creator.${tool}`,
+        action_result: { outcome: "success", data, next_action_hint: null },
+      },
+    ],
+    metadata: {},
+    session_id: "s1",
+    created_on_branch_id: "b1",
+    turn_id: null,
+  });
+  const nodes = [
+    step("0", 0, "create_draft", { draft_id: "draft-abc", package: {} }),
+    step("1", 1, "author_skill", {
+      draft_id: "draft-abc",
+      path: "skills/x/SKILL.md",
+      member: "demo.x",
+    }),
+    step("2", 2, "validate_artifact", {
+      passed: true,
+      checks: [{ name: "ok", ok: true, detail: "" }],
+    }),
+  ];
+  if (installed) {
+    nodes.push(
+      step("3", 3, "install_package", {
+        full_name: "demo.x",
+        version: "0.1.0",
+        already_installed: false,
+      }) as (typeof nodes)[number],
+    );
+  }
+  return nodes;
+}
+
+/** 已安装的链（时间戳错开，模拟刷新后历史一次性补齐）。 */
+function installedChain() {
+  const nodes = installableChain(true);
+  const last = nodes.at(-1)!;
+  return [...nodes.slice(0, -1), { ...last, timestamp: "2026-01-01T00:00:20Z" }];
+}
+
+function installHitlRequest(overrides: Record<string, unknown> = {}) {
+  useHitlStore().onHitlRequest({
+    promise_id: "promise-1",
+    project_id: PROJECT_ID,
+    agent_id: "builder-1",
+    agent_name: "ability-builder",
+    ability_name: "local.ability_creator.install_package",
+    tool_args: { draft_id: "draft-abc" },
+    context: {},
+    reason: "",
+    ...overrides,
+  });
+}
+
+function footerPrimary(wrapper: ReturnType<typeof mount>) {
+  const footer = wrapper.find(".workshop-footer");
+  const button = footer
+    .findAll("button")
+    .find((item) => item.classes().includes("ui-button-primary"));
+  if (!button) throw new Error("footer primary button not found");
+  return button;
+}
+
+/** 通用挂载：预置任务索引（走迁移路径）、链和快照，然后挂载并等一拍。 */
+async function mountPanel(
+  options: {
+    tasks?: WorkshopTaskRecord[];
+    currentTaskId?: string | null;
+    chain?: unknown[];
+    snapshots?: Record<string, unknown>;
+  } = {},
+) {
+  setActivePinia(createPinia());
+  useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+    { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+  ]);
+  if (options.tasks) storeTasks(options.tasks, options.currentTaskId ?? null);
+  if (options.chain) useActionChainsStore().setChain(CHAIN, options.chain as never);
+  if (options.snapshots) {
+    saveWorkshopSnapshots(localStorage, PROJECT_ID, options.snapshots as never);
+  }
+  observerMock.roomSend.mockResolvedValue({ success: true });
+  observerMock.sendHitlResponse.mockResolvedValue(undefined);
+  const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  await flushPromises();
+  return wrapper;
+}
+
+async function mountAtReview() {
+  setActivePinia(createPinia());
+  storeTask();
+  useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+    { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+  ]);
+  useActionChainsStore().setChain(CHAIN, installableChain() as never);
+  observerMock.roomSend.mockResolvedValue({ success: true });
+  observerMock.sendHitlResponse.mockResolvedValue(undefined);
+  const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  await flushPromises();
+  return wrapper;
+}
+
+/** 链节点：只有一段文字（构造 Agent 的回复），没有工具调用。 */
+function textNode(id: string, text: string, timestamp: string) {
+  return {
+    id,
+    parent_id: null,
+    agent_name: "ability-builder",
+    timestamp,
+    iteration: 0,
+    ability_names: [],
+    agent_state: {},
+    messages_delta: [
+      {
+        role: "ai",
+        content_blocks: [{ type: "text", text }],
+        source: "agent:ability-builder",
+        metadata: {},
+      },
+    ],
+    messages_snapshot: null,
+    is_snapshot: false,
+    action_results: [],
+    metadata: {},
+    session_id: "s1",
+    created_on_branch_id: "b1",
+    turn_id: null,
+  };
+}
+
+/** 样例 Spec（用户 2026-12-10 真机上看到的那类 Skill）。 */
+const SKILL_SPEC = {
+  kind: "skill",
+  package: { namespace: "zcodecheck", name: "install_click_check", version: "0.1.0" },
+  key: "hello-check",
+  title: "安装点击验证",
+  description: "一个仅用于验证安装流程的最小 Skill。",
+  tags: ["verification"],
+  body: "# 安装点击验证\n\n## 适用场景\n仅用于验证。\n\n## 执行步骤\n1. 确认已加载。",
+};
+/** 快照里存的格式：代码块里的内容（JSON 字符串）。 */
+const SKILL_SPEC_RAW = JSON.stringify(SKILL_SPEC);
+/** 聊天里的格式：带语言标记的代码块。 */
+const specText = (raw: string): string => `\`\`\`ghrah-spec\n${raw}\n\`\`\``;
+const SKILL_SPEC_TEXT = specText(SKILL_SPEC_RAW);
+
+describe("WorkshopPanel 审阅页的安装按钮", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset();
+    observerMock.sendHitlResponse.mockReset();
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("主按钮在页脚，和其他节点的「下一步」同一位置；内容区不再单独放一个", async () => {
+    const wrapper = await mountAtReview();
+    const footer = wrapper.find(".workshop-footer");
+    expect(footer.exists()).toBe(true);
+    expect(footerPrimary(wrapper).text()).toBe("Install");
+    const main = wrapper.find(".workshop-main-pane");
+    expect(main.findAll("button").map((item) => item.text())).not.toContain("Install");
+  });
+
+  it("点「安装」→ 构造 Agent 触发本次草稿的安装审批 → 自动批准，不用再点一次", async () => {
+    const wrapper = await mountAtReview();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+
+    // 点击只是发出「确认安装」，此刻还没有审批可批。
+    expect(observerMock.roomSend).toHaveBeenCalledWith(
+      { projectId: PROJECT_ID, roomId: "room-1" },
+      expect.any(Number),
+      "确认安装",
+    );
+    expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
+
+    installHitlRequest();
+    await flushPromises();
+
+    expect(observerMock.sendHitlResponse).toHaveBeenCalledTimes(1);
+    expect(observerMock.sendHitlResponse).toHaveBeenCalledWith("promise-1", true);
+  });
+
+  it("用户没点「安装」时，同一个安装审批不会被自动批准", async () => {
+    await mountAtReview();
+    installHitlRequest();
+    await flushPromises();
+    expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
+  });
+
+  it("审批请求装的不是本次草稿时不自动批准，留给审批条", async () => {
+    const wrapper = await mountAtReview();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    installHitlRequest({ tool_args: { draft_id: "draft-other" } });
+    await flushPromises();
+    expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
+  });
+
+  it("别的 Agent 的安装审批不自动批准", async () => {
+    const wrapper = await mountAtReview();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    installHitlRequest({ agent_id: "someone-else", agent_name: "other" });
+    await flushPromises();
+    expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
+  });
+
+  it("一条审批只批一次", async () => {
+    const wrapper = await mountAtReview();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    installHitlRequest();
+    await flushPromises();
+    await flushPromises();
+    expect(observerMock.sendHitlResponse).toHaveBeenCalledTimes(1);
+  });
+
+  it("批准没送达时报错，请求仍留在审批条里由用户处理", async () => {
+    const wrapper = await mountAtReview();
+    observerMock.sendHitlResponse.mockRejectedValue(new Error("ws closed"));
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    installHitlRequest();
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').text()).toContain("ws closed");
+  });
+
+  /** 模拟「安装成功后刷新页面」：任务还停在审阅，链里已有安装成功的节点。 */
+  async function mountAfterInstalled() {
+    const current = makeTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      reviewActionRequested: true,
+    });
+    return mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installedChain(),
+      snapshots: {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          installReceipts: [{ full_name: "demo.x", version: "0.1.0" }],
+        },
+      },
+    });
+  }
+
+  it("安装成功后刷新页面：直接回到环境测试，不会停在早已做完的审阅页让用户再点一次", async () => {
+    const wrapper = await mountAfterInstalled();
+    expect(wrapper.find(".workshop-body").classes()).toContain("workshop-layout-testing");
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    expect(index.tasks["cur-1"].currentNode).toBe("testing");
+  });
+
+  it("重复进入不会往记录里重复追加同一条安装回执", async () => {
+    await mountAfterInstalled();
+    await flushPromises();
+    await flushPromises();
+    const snaps = JSON.parse(
+      Object.keys(localStorage)
+        .filter((k) => k.endsWith(":snapshots"))
+        .map((k) => localStorage.getItem(k))[0] ?? "{}",
+    );
+    expect(snaps["cur-1"].installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
+  });
+});
+
+/** 头部按钮：按文字找。 */
+function headButton(wrapper: ReturnType<typeof mount>, text: string) {
+  const button = wrapper
+    .findAll(".workshop-type-picker button")
+    .find((item) => item.text() === text);
+  if (!button) throw new Error(`head button "${text}" not found`);
+  return button;
+}
+
+describe("WorkshopPanel 新建能力", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("第一次进来没有任务：空白页上有醒目的「新建能力」按钮和说明", async () => {
+    const wrapper = await mountPanel();
+    const start = wrapper.find(".workshop-start");
+    expect(start.exists()).toBe(true);
+    expect(start.text()).toContain("Start a new ability");
+    expect(start.find("button.ui-button-primary").text()).toBe("New ability");
+  });
+
+  it("点「新建能力」：开一个新任务并发一句不带类型的开场，不弹确认框", async () => {
+    const confirmSpy = vi.spyOn(globalThis, "confirm");
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    // 不弹「会重置进度」的确认框。
+    expect(confirmSpy).not.toHaveBeenCalled();
+    const sent = observerMock.roomSend.mock.calls.map((call) => call[2]);
+    expect(sent).toEqual(["I want to build a new ability. I'll describe what I need next."]);
+    // 进入流水线，停在需求节点。
+    expect(wrapper.find(".workshop-start").exists()).toBe(false);
+    expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+    confirmSpy.mockRestore();
+  });
+
+  it("旧任务没做完也能开新的，旧任务原样留在记录里不被覆盖", async () => {
+    const old = makeTask("old-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      title: "上一个能力",
+      updatedAt: "2026-01-01T00:00:00Z",
+    });
+    const wrapper = await mountPanel({ tasks: [old], currentTaskId: "old-1" });
+    // 当前在流水线里，用头部的「新建能力」。
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    // 旧任务还在，而且内容和开新任务之前一样。
+    expect(index.tasks["old-1"]).toMatchObject({
+      currentNode: "review",
+      title: "上一个能力",
+    });
+    // 当前任务换成了新的那个。
+    expect(index.currentTaskId).not.toBe("old-1");
+    expect(Object.keys(index.tasks)).toHaveLength(2);
+  });
+
+  it("直接点某个类型：开场白带上类型，任务类型就是它", async () => {
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "Operation").trigger("click");
+    await flushPromises();
+    expect(observerMock.roomSend.mock.calls.map((call) => call[2])).toEqual([
+      "I want to build an Operation.",
+    ]);
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    expect(index.tasks[index.currentTaskId].kind).toBe("operation");
+  });
+
+  it("类型待定的任务：Spec 出来后按 Spec 回填类型，并记下标题", async () => {
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    // 构造 Agent 回了一版 Operation 的 Spec。
+    useActionChainsStore().setChain(CHAIN, [
+      textNode(
+        "n1",
+        `\`\`\`ghrah-spec\n${JSON.stringify({
+          kind: "operation",
+          package: { namespace: "demo", name: "triage", version: "0.1.0" },
+          key: "normalize_title",
+          recipe: "normalize_text",
+          title: "标题规范化",
+          summary: "合并空白",
+          tags: [],
+          input: ["text"],
+          output: ["text"],
+          example: { input: { text: "a  b" }, output: { text: "a b" } },
+        })}\n\`\`\``,
+        "2026-01-01T00:00:05Z",
+      ),
+    ] as never);
+    await flushPromises();
+
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const current = index.tasks[index.currentTaskId];
+    // 开始时类型是占位的 skill，Spec 出来后回填成 Spec 里声明的类型。
+    expect(current.kind).toBe("operation");
+    expect(current.title).toBe("标题规范化");
+    // 用户点「查看 Spec」进到 Spec 页后，按回填后的类型展示（Operation 是字段表）。
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-spec-fields").exists()).toBe(true);
+  });
+});
+
+describe("WorkshopPanel 记录", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("没有记录时「记录」按钮不可点；有记录后点开能看到列表", async () => {
+    const empty = await mountPanel();
+    expect(headButton(empty, "Records").attributes("disabled")).toBeDefined();
+
+    const done = makeTask("done-1", {
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      deliveryFinished: true,
+      title: "做完了的能力",
+      updatedAt: "2026-01-02T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [done, makeTask("doing-1", { title: "正在做的", updatedAt: "2026-01-03T00:00:00Z" })],
+      currentTaskId: "doing-1",
+    });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+
+    const rows = wrapper.findAll(".workshop-record-row").map((row) => row.text());
+    // 新的在前。
+    expect(rows[0]).toContain("正在做的");
+    expect(rows[0]).toContain("In progress");
+    expect(rows[1]).toContain("做完了的能力");
+    expect(rows[1]).toContain("Finished");
+    expect(rows[1]).toContain("Reached: Delivery");
+  });
+
+  it("点一条记录进入详情：能看到当时的 Spec（渲染成文档）、校验、安装回执、测试、文件", async () => {
+    const done = makeTask("done-1", {
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      deliveryFinished: true,
+      title: "安装点击验证",
+      updatedAt: "2026-01-02T00:00:00Z",
+    });
+    const blank = createTaskRecord({
+      projectId: PROJECT_ID,
+      kind: "skill",
+      startAfterNodeId: null,
+      taskId: "done-1",
+    });
+    const wrapper = await mountPanel({
+      tasks: [done],
+      currentTaskId: null,
+      snapshots: {
+        "done-1": {
+          ...blank,
+          specVersions: [
+            {
+              id: "s1",
+              createdAt: "",
+              source: "agent",
+              raw: SKILL_SPEC_RAW,
+              valid: true,
+            },
+          ],
+          fileVersions: [
+            {
+              id: "f1",
+              path: "skills/hello-check/SKILL.md",
+              createdAt: "",
+              source: "agent",
+              content: "# 安装点击验证\n正文",
+            },
+          ],
+          validations: [
+            {
+              id: "v1",
+              createdAt: "",
+              attempt: 1,
+              passed: true,
+              checks: [{ name: "strict_build", ok: true, detail: "构建器严格校验通过" }],
+            },
+          ],
+          installReceipts: [{ full_name: "zcodecheck.install_click_check", version: "0.1.0" }],
+          templateVersions: [],
+          testRounds: [],
+          delivery: null,
+        },
+      },
+    });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.find(".workshop-record-row").trigger("click");
+    await flushPromises();
+
+    const detail = wrapper.find(".workshop-record-detail");
+    // Spec 渲染成了文档：有标题，正文里的 Markdown 标题变成了 h2。
+    expect(detail.find(".workshop-spec-doc-head h5").text()).toBe("安装点击验证");
+    expect(detail.findAll(".markdown-body h2").map((h) => h.text())).toContain("适用场景");
+    expect(detail.text()).not.toContain("\\n");
+    expect(detail.text()).toContain("strict_build");
+    expect(detail.text()).toContain("zcodecheck.install_click_check@0.1.0");
+    expect(detail.text()).toContain("skills/hello-check/SKILL.md");
+    expect(detail.text()).toContain("No test was recorded.");
+  });
+
+  it("详情里能切换看不同版本的 Spec", async () => {
+    const done = makeTask("done-1", { title: "t", updatedAt: "2026-01-02T00:00:00Z" });
+    const raw = SKILL_SPEC_RAW;
+    const blank = createTaskRecord({
+      projectId: PROJECT_ID,
+      kind: "skill",
+      startAfterNodeId: null,
+      taskId: "done-1",
+    });
+    const wrapper = await mountPanel({
+      tasks: [done],
+      snapshots: {
+        "done-1": {
+          ...blank,
+          specVersions: [
+            { id: "s1", createdAt: "", source: "agent", raw, valid: true },
+            {
+              id: "s2",
+              createdAt: "",
+              source: "user",
+              raw: JSON.stringify({ ...JSON.parse(raw), title: "改过的标题" }),
+              valid: true,
+            },
+          ],
+          fileVersions: [],
+          validations: [],
+          installReceipts: [],
+          templateVersions: [],
+          testRounds: [],
+          delivery: null,
+        },
+      },
+    });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.find(".workshop-record-row").trigger("click");
+    await flushPromises();
+    // 默认看最新一版。
+    expect(wrapper.find(".workshop-record-detail .workshop-spec-doc-head h5").text()).toBe(
+      "改过的标题",
+    );
+    // 切回第一版。
+    await wrapper.findAll(".workshop-record-tabs button")[0]!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-record-detail .workshop-spec-doc-head h5").text()).toBe(
+      "安装点击验证",
+    );
+  });
+
+  it("从记录返回当前任务；推进当前任务时不会被从别处踢回来", async () => {
+    const current = makeTask("cur-1", { title: "当前", updatedAt: "2026-01-03T00:00:00Z" });
+    const wrapper = await mountPanel({ tasks: [current], currentTaskId: "cur-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-records").exists()).toBe(true);
+    await headButton(wrapper, "Back to current task").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+  });
+
+  it("开新任务时如果正停在记录页，会自动回到流水线", async () => {
+    const current = makeTask("cur-1", { title: "当前", updatedAt: "2026-01-03T00:00:00Z" });
+    const wrapper = await mountPanel({ tasks: [current], currentTaskId: "cur-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    // 在记录页直接点「新建能力」。
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-records").exists()).toBe(false);
+    expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+  });
+});
+
+describe("WorkshopPanel Spec 页的文档式展示", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  /** 挂一个「需求已出 Spec、用户已点查看 Spec」的页面。 */
+  async function mountAtSpec(text = SKILL_SPEC_TEXT) {
+    const current = makeTask("cur-1", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [textNode("n1", text, "2026-01-01T00:00:05Z")],
+    });
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("Spec 按文档展示：标题、标识、渲染后的 Markdown 正文，不再出现 JSON", async () => {
+    const wrapper = await mountAtSpec();
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.find(".workshop-spec-doc-head h4").text()).toBe("安装点击验证");
+    expect(pane.find(".workshop-spec-identity").text()).toBe(
+      "zcodecheck.install_click_check@0.1.0 · hello-check",
+    );
+    // 正文里的 Markdown 被渲染：二级标题变成 h2，编号列表变成 ol。
+    expect(pane.findAll(".markdown-body h1").map((h) => h.text())).toEqual(["安装点击验证"]);
+    expect(pane.findAll(".markdown-body h2").map((h) => h.text())).toEqual([
+      "适用场景",
+      "执行步骤",
+    ]);
+    expect(pane.findAll(".markdown-body ol li")).toHaveLength(1);
+    // 用户不再看到字段名和转义的换行。
+    expect(pane.text()).not.toContain("\\n");
+    expect(pane.text()).not.toContain('"kind"');
+    expect(pane.find("pre.workshop-code").exists()).toBe(false);
+  });
+
+  it("点「编辑」是表单而不是 JSON：改正文后发回的是拼好的 Spec，其余字段原样保留", async () => {
+    const wrapper = await mountAtSpec();
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Edit")!
+      .trigger("click");
+    await flushPromises();
+
+    const form = wrapper.find(".workshop-spec-form");
+    expect(form.exists()).toBe(true);
+    const body = form.find(".workshop-spec-body-editor");
+    expect((body.element as HTMLTextAreaElement).value).toContain("# 安装点击验证");
+    // 标题输入框里是标题本身，不是 JSON。
+    const inputs = form.findAll("input").map((i) => (i.element as HTMLInputElement).value);
+    expect(inputs).toContain("安装点击验证");
+    expect(inputs).toContain("hello-check");
+
+    await body.setValue("# 改过的正文\n\n## 新的一节");
+    // 保存按钮在表单下方的操作条里，不在表单内部。
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Save and send to builder")!
+      .trigger("click");
+    await flushPromises();
+
+    const sent = observerMock.roomSend.mock.calls.at(-1)?.[2] as string;
+    const block = /```ghrah-spec\n([\s\S]*?)\n```/.exec(sent)?.[1];
+    const spec = JSON.parse(block ?? "{}");
+    expect(spec.body).toBe("# 改过的正文\n\n## 新的一节");
+    // 没改的字段原样保留。
+    expect(spec.title).toBe("安装点击验证");
+    expect(spec.key).toBe("hello-check");
+    expect(spec.package).toEqual({
+      namespace: "zcodecheck",
+      name: "install_click_check",
+      version: "0.1.0",
+    });
+    expect(spec.tags).toEqual(["verification"]);
+  });
+
+  it("Spec 正文里的原始 HTML 不会被当作标签渲染", async () => {
+    const wrapper = await mountAtSpec(
+      specText(
+        JSON.stringify({
+          ...SKILL_SPEC,
+          body: '# 标题\n\n<img src=x onerror="alert(1)">\n\n<script>alert(2)</script>',
+        }),
+      ),
+    );
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.find("img").exists()).toBe(false);
+    expect(pane.find("script").exists()).toBe(false);
+  });
+});

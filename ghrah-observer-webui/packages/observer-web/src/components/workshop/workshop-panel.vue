@@ -27,6 +27,7 @@ import type { StageStepperNode } from "@/components/ui/stage-stepper";
 import UiButton from "@/components/ui/button.vue";
 import UiTextField from "@/components/ui/text-field.vue";
 import { useObserver } from "@/composables/useObserver";
+import { useMarkdown } from "@/composables/useMarkdown";
 import {
   agentBundleExportPath,
   BUILDER_AGENT_NAME,
@@ -47,12 +48,18 @@ import {
   type WorkshopNodeKey,
 } from "./workshop-nodes";
 import {
+  applySpecEdits,
   candidateCaseTurnIds,
   deriveWorkshopState,
   isTerminalTurnStatus,
+  matchedInstallApproval,
+  parseGhrahSpecTexts,
   parseTestCasesCsv,
   parseTestCasesJson,
+  specDocument,
   turnNodesOpenWithInput,
+  type SpecEdits,
+  type SpecParseResult,
   type WorkshopTestCase,
 } from "./workshop-state";
 import {
@@ -60,10 +67,13 @@ import {
   blankTaskSnapshots,
   createTaskRecord,
   loadWorkshopSnapshots,
-  loadWorkshopTask,
+  loadWorkshopTasks,
+  renameTask,
   saveWorkshopSnapshots,
-  saveWorkshopTask,
+  upsertWorkshopTask,
   type WorkshopSnapshotMap,
+  type WorkshopSpecSnapshot,
+  type WorkshopTaskIndex,
   type WorkshopTaskRecord,
 } from "./workshop-storage";
 
@@ -79,6 +89,8 @@ const branches = useBranchesStore();
 const actionChains = useActionChainsStore();
 const transcript = useTranscriptStore();
 const hitl = useHitlStore();
+// Spec 正文按 Markdown 渲染，和聊天消息用同一个渲染器（已禁原始 HTML、限制链接协议）。
+const { render: renderMarkdown } = useMarkdown();
 
 const roomId = ref("");
 const roomError = ref("");
@@ -88,7 +100,6 @@ const task = ref<WorkshopTaskRecord | null>(null);
 const snapshots = ref<WorkshopSnapshotMap>({});
 const viewNode = ref<WorkshopNodeKey>("requirements");
 const editingSpec = ref(false);
-const specDraft = ref("");
 const specEditError = ref("");
 const selectedPath = ref("");
 const fileContent = ref("");
@@ -121,9 +132,14 @@ function storage(): Storage {
   return globalThis.localStorage;
 }
 
+/** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
+const taskIndex = ref<WorkshopTaskIndex>({ version: 2, currentTaskId: null, tasks: {} });
+
 function persistTask(next: WorkshopTaskRecord) {
-  task.value = { ...next, updatedAt: new Date().toISOString() };
-  saveWorkshopTask(storage(), task.value);
+  const saved = { ...next, updatedAt: new Date().toISOString() };
+  task.value = saved;
+  // 旧任务不会被新任务挤掉：这里只更新它自己那一条。
+  taskIndex.value = upsertWorkshopTask(storage(), props.projectId, taskIndex.value, saved);
 }
 
 function persistSnapshots() {
@@ -137,8 +153,10 @@ function taskSnapshots() {
 }
 
 function loadLocalState() {
-  task.value = loadWorkshopTask(storage(), props.projectId);
+  taskIndex.value = loadWorkshopTasks(storage(), props.projectId);
   snapshots.value = loadWorkshopSnapshots(storage(), props.projectId);
+  const current = taskIndex.value.currentTaskId;
+  task.value = current ? (taskIndex.value.tasks[current] ?? null) : null;
   if (task.value) viewNode.value = task.value.currentNode;
 }
 
@@ -349,23 +367,31 @@ async function createBuilder() {
   }
 }
 
-async function startTask(kind: WorkshopArtifactKind, restart = false) {
+/**
+ * 当前任务的产物类型还没定。用户点「新建能力」时不说类型，由构造 Agent 按需求判断；
+ * Spec 出来之前页面上所有和类型有关的判断都还用不到，所以 `kind` 先占位，
+ * 等解析出 Spec 再按 Spec 回填（见下方 watcher）。
+ */
+const kindPending = ref(false);
+
+/**
+ * 开始一次新的构造。`kind` 省略表示用户没指定类型（「新建能力」入口），
+ * 由构造 Agent 按需求判断。旧任务原样留在记录里，不会被覆盖。
+ */
+async function startTask(kind?: WorkshopArtifactKind) {
   const current = task.value;
-  // 点击当前已选中的产物类型是无操作：静默重置任务会丢掉边界与进度。
-  if (!restart && current && current.kind === kind) return;
-  if (
-    current &&
-    !current.deliveryFinished &&
-    globalThis.confirm?.(t("workshop.confirmRestart")) === false
-  ) {
-    return;
-  }
+  // 点了当前任务已选中的类型：什么都不做，不然会无声地丢掉进度。
+  if (kind && current && current.kind === kind && !kindPending.value) return;
+  // 上一个任务还停在审阅页、正等安装审批：换任务后不再替用户批它的安装。
+  awaitedInstallDraftId.value = null;
   const next = createTaskRecord({
     projectId: props.projectId,
-    kind,
+    // 类型待定时先用 skill 占位，Spec 出来后回填。
+    kind: kind ?? "skill",
     startAfterNodeId: latestNodeId.value,
     taskId: globalThis.crypto?.randomUUID?.() ?? `task-${Date.now()}`,
   });
+  kindPending.value = !kind;
   persistTask(next);
   taskSnapshots();
   persistSnapshots();
@@ -376,30 +402,107 @@ async function startTask(kind: WorkshopArtifactKind, restart = false) {
   // 先等 Room 就绪再发起始消息；ensureRoom 由 watcher 异步触发，直接发会在开局竞态里静默失败。
   await ensureRoom();
   try {
-    await sendWorkshopMessage(t(`workshop.startMessages.${kind}`));
+    await sendWorkshopMessage(
+      kind ? t(`workshop.startMessages.${kind}`) : t("workshop.startMessages.any"),
+    );
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error);
   }
 }
 
-function formattedSpec(): string {
+/** Spec 页给人看的部分：Skill 是文档，Operation 是字段表，Agent 模板保持原样。 */
+const specDoc = computed(() =>
+  derived.value.spec.status === "valid"
+    ? specDocument(derived.value.spec.value, derived.value.spec.kind)
+    : null,
+);
+// 模板里按形态分支：vue-tsc 无法在 v-else-if 里收窄联合类型，这里拆成三个独立的计算属性。
+const specSkillDoc = computed(() => (specDoc.value?.view === "document" ? specDoc.value : null));
+const specFieldDoc = computed(() => (specDoc.value?.view === "fields" ? specDoc.value : null));
+
+const specTitle = computed(() => {
+  const doc = specDoc.value;
+  return doc && doc.view !== "raw" ? doc.title : "";
+});
+/** Spec 里声明的产物类型；Spec 还没起草或解析不了时为 null。 */
+const specKind = computed<WorkshopArtifactKind | null>(() => {
   const spec = derived.value.spec;
-  if (spec.status !== "valid") return "";
-  return JSON.stringify(spec.value, null, 2);
+  return spec.status === "valid" ? spec.kind : null;
+});
+
+/**
+ * Spec 出来或被修改后，同步两样东西到任务记录：
+ * - 类型：「新建能力」开始时类型待定，按 Spec 回填一次；
+ * - 标题：记录列表靠它显示名字，Spec 改了标题就跟着改。
+ */
+watch(
+  () => [specKind.value, specTitle.value] as const,
+  ([parsedKind, title]) => {
+    const current = task.value;
+    if (parsedKind === null || !current) return;
+    const nextKind = kindPending.value ? parsedKind : current.kind;
+    const next = renameTask({ ...current, kind: nextKind }, title);
+    kindPending.value = false;
+    // 类型或标题都没变时不写盘。
+    if (next === current && nextKind === current.kind) return;
+    persistTask(next);
+  },
+);
+const emptySpecForm = (): SpecEdits => ({
+  namespace: "",
+  name: "",
+  version: "",
+  key: "",
+  title: "",
+  description: "",
+  body: "",
+});
+
+function specPackageOf(spec: Record<string, unknown>): {
+  namespace: string;
+  name: string;
+  version: string;
+} {
+  const pkg = spec.package;
+  const record =
+    pkg && typeof pkg === "object" && !Array.isArray(pkg) ? (pkg as Record<string, unknown>) : {};
+  return {
+    namespace: typeof record.namespace === "string" ? record.namespace : "",
+    name: typeof record.name === "string" ? record.name : "",
+    version: typeof record.version === "string" ? record.version : "",
+  };
 }
 
+/** 编辑表单：只装用户能改的字段。Operation 的摘要在 Spec 里叫 summary，这里统一放 description。 */
+const specForm = ref<SpecEdits>(emptySpecForm());
+
 function beginEditSpec() {
-  specDraft.value =
-    formattedSpec() || (derived.value.spec.status === "invalid" ? derived.value.spec.raw : "");
+  const spec = derived.value.spec;
+  // 解析不了的 Spec 拆不成表单：模板那一支不提供编辑按钮，这里直接返回。
+  if (spec.status !== "valid") return;
   specEditError.value = "";
+  const value = spec.value;
+  const pkg = specPackageOf(value);
+  specForm.value = {
+    ...pkg,
+    key: typeof value.key === "string" ? value.key : "",
+    title: typeof value.title === "string" ? value.title : "",
+    description:
+      typeof value[spec.kind === "operation" ? "summary" : "description"] === "string"
+        ? String(value[spec.kind === "operation" ? "summary" : "description"])
+        : "",
+    body: typeof value.body === "string" ? value.body : "",
+  };
   editingSpec.value = true;
 }
 
 async function saveSpecEdit() {
+  const spec = derived.value.spec;
+  if (spec.status !== "valid") return;
   try {
-    const parsed = JSON.parse(specDraft.value) as unknown;
-    const compact = JSON.stringify(parsed, null, 2);
-    specDraft.value = compact;
+    // 只覆盖用户改了的字段，Spec 里其余内容原样保留。
+    const next = applySpecEdits(spec.value, specForm.value);
+    const compact = JSON.stringify(next, null, 2);
     const snap = taskSnapshots();
     snap?.specVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `spec-${Date.now()}`,
@@ -416,6 +519,11 @@ async function saveSpecEdit() {
   } catch (error) {
     specEditError.value = error instanceof Error ? error.message : String(error);
   }
+}
+
+function cancelEditSpec() {
+  editingSpec.value = false;
+  specEditError.value = "";
 }
 
 async function confirmSpec() {
@@ -475,6 +583,50 @@ function beginEditFile() {
   editingFile.value = true;
 }
 
+/**
+ * 进入审阅页后，把这次生成的文件各存一份到记录里。
+ * 快照原本只在用户手改时才存文件，构造 Agent 生成的内容从不落快照，
+ * 记录里就看不到当时生成了什么。按内容去重：某个文件的最新一版内容和磁盘上相同
+ * 就不重复存；构造 Agent 重新生成了不同的内容，就追加一版。
+ */
+watch(
+  () => [viewNode.value, derived.value.artifacts.draftId, derived.value.artifacts.files.join("\n")],
+  async () => {
+    const currentTask = task.value;
+    const draftId = derived.value.artifacts.draftId;
+    const files = derived.value.artifacts.files;
+    if (
+      !currentTask ||
+      !draftId ||
+      viewNode.value !== "review" ||
+      currentTask.kind === "agent_template"
+    )
+      return;
+    for (const path of files) {
+      try {
+        const result = await readDraftFile(draftId, path);
+        // 异步读完可能已经换了任务，不再写回。
+        if (task.value?.taskId !== currentTask.taskId) return;
+        const snap = taskSnapshots();
+        const latest = snap?.fileVersions.filter((item) => item.path === path).at(-1);
+        if (snap && latest?.content !== result.content) {
+          snap.fileVersions.push({
+            id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
+            path,
+            createdAt: new Date().toISOString(),
+            source: "agent",
+            content: result.content,
+          });
+          persistSnapshots();
+        }
+      } catch {
+        // 读不到就不存（草稿目录可能已被清理），不影响审阅页本身。
+      }
+    }
+  },
+  { immediate: true },
+);
+
 async function saveFileEdit() {
   if (!task.value || !selectedPath.value || !derived.value.artifacts.draftId) return;
   try {
@@ -521,6 +673,16 @@ const hitlWaiting = computed(() => {
   );
 });
 
+/**
+ * 用户在审阅页点「安装」后，等待自动批准的那份草稿 id。
+ *
+ * 点「安装」即视为对这次安装的确认：构造 Agent 随后调 `install_package` 时运行时照常发
+ * HITL，由页面替用户批准（见下方 watcher），不必再点一次审批条。只记草稿 id，
+ * 判定在 `matchedInstallApproval`（构造 Agent 本人 + install_package + 同一份草稿）。
+ * 只放在内存里：刷新页面后用户没有「刚点过安装」这回事，不该替他批任何请求。
+ */
+const awaitedInstallDraftId = ref<string | null>(null);
+
 async function confirmReviewAction() {
   if (!task.value) return;
   actionError.value = "";
@@ -532,13 +694,41 @@ async function confirmReviewAction() {
       }
       await sendWorkshopMessage("\u786e\u8ba4\u4fdd\u5b58");
     } else {
+      const draftId = derived.value.artifacts.draftId;
+      // 先记下要等的草稿再发消息：构造 Agent 可能在消息回执返回前就触发审批。
+      if (draftId) awaitedInstallDraftId.value = draftId;
       await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5");
     }
     persistTask({ ...task.value, reviewActionRequested: true });
   } catch (error) {
+    awaitedInstallDraftId.value = null;
     actionError.value = error instanceof Error ? error.message : String(error);
   }
 }
+
+watch(
+  () => hitl.requests.map((request) => request.promiseId).join("\n"),
+  () => {
+    const current = builder.value;
+    const awaitedDraftId = awaitedInstallDraftId.value;
+    if (!current || !awaitedDraftId) return;
+    for (const request of hitl.requests) {
+      const promiseId = matchedInstallApproval(request, {
+        projectId: props.projectId,
+        builderAgentId: current.agentId,
+        awaitedDraftId,
+      });
+      if (!promiseId) continue;
+      // 一条请求只批一次；先清标记再发，避免 watcher 重入时重复响应。
+      awaitedInstallDraftId.value = null;
+      observer.sendHitlResponse(promiseId, true).catch((error: unknown) => {
+        // 批准没送达：请求仍留在审批条里，由用户亲自处理，这里只说明原因。
+        actionError.value = error instanceof Error ? error.message : String(error);
+      });
+      return;
+    }
+  },
+);
 
 watch(
   () => derived.value.artifacts.savedTemplate,
@@ -563,14 +753,37 @@ watch(
   },
 );
 
+/**
+ * 审阅完成（安装成功）后推进到环境测试。
+ *
+ * 监听源带上当前任务 id 和链节点数：只盯 `reviewComplete` 的值的话，刷新页面后它一开始
+ * 就是 true、从不「变化」，用户会停在早就做完的审阅页、再点一次安装。链历史是异步补齐的，
+ * 所以要等节点到了再判断，而不是只在挂载时看一眼。
+ */
 watch(
-  () => derived.value.reviewComplete,
-  (complete) => {
+  () =>
+    [
+      derived.value.reviewComplete,
+      task.value?.taskId ?? null,
+      orderedBuilderNodes.value.length,
+    ] as const,
+  ([complete]) => {
     if (!complete || !task.value || task.value.currentNode !== "review") return;
-    if (derived.value.artifacts.install) {
-      taskSnapshots()?.installReceipts.push(derived.value.artifacts.install);
-      persistSnapshots();
+    const install = derived.value.artifacts.install;
+    if (install) {
+      // 回执按「包全名 + 版本」去重，刷新页面或链补齐时不会重复追加。
+      const snap = taskSnapshots();
+      const key = `${String(install.full_name ?? "")}@${String(install.version ?? "")}`;
+      const recorded = snap?.installReceipts.some(
+        (item) => `${String(item.full_name ?? "")}@${String(item.version ?? "")}` === key,
+      );
+      if (snap && !recorded) {
+        snap.installReceipts.push(install);
+        persistSnapshots();
+      }
     }
+    // 这次安装已经完成，之后构造 Agent 再触发安装审批（例如调优重装）要用户亲自批。
+    awaitedInstallDraftId.value = null;
     persistTask(advanceTaskNode(task.value, "testing"));
     viewNode.value = "testing";
   },
@@ -995,6 +1208,8 @@ function finishDelivery() {
 
 function rollbackToSpec() {
   if (!task.value || globalThis.confirm?.(t("workshop.confirmRollback")) === false) return;
+  // 回退后不再等任何安装审批；重新走到审阅页再点「安装」才会重新开始等。
+  awaitedInstallDraftId.value = null;
   persistTask({
     ...task.value,
     currentNode: "spec",
@@ -1013,6 +1228,11 @@ const nextLabel = computed(() => {
   if (key === "requirements") return t("workshop.actions.toSpec");
   if (key === "spec") return t("workshop.actions.confirmSpec");
   if (key === "generation") return t("workshop.actions.toReview");
+  // 审阅页的主按钮就是这一步的「下一步」：Skill/Operation 是安装，模板是保存并创建。
+  if (key === "review")
+    return task.value.kind === "agent_template"
+      ? t("workshop.review.saveAndCreate")
+      : t("workshop.review.install");
   if (key === "testing") return t("workshop.actions.finishTesting");
   if (key === "delivery") return t("workshop.actions.finishDelivery");
   return "";
@@ -1023,6 +1243,7 @@ const nextEnabled = computed(() => {
   if (key === "requirements") return derived.value.spec.status !== "none";
   if (key === "spec") return derived.value.spec.status === "valid";
   if (key === "generation") return derived.value.validation.passed;
+  if (key === "review") return !hitlWaiting.value;
   if (key === "testing") return testingComplete.value;
   if (key === "delivery") return true;
   return false;
@@ -1030,6 +1251,7 @@ const nextEnabled = computed(() => {
 
 async function clickNext() {
   const key = viewNode.value;
+  if (key === "review") await confirmReviewAction();
   if (key === "requirements" && task.value) {
     persistTask(advanceTaskNode(task.value, "spec"));
     viewNode.value = "spec";
@@ -1077,6 +1299,114 @@ watch(
   },
 );
 
+/* ───────────────────────── 记录：做过的能力 ─────────────────────────
+   只读回看。数据全部来自本地快照（snapshots[taskId]），不请求实例。 */
+
+/** 页面在流水线还是记录里：`flow` = 六节点流水线，`records` = 记录列表，`record` = 某条记录。 */
+const panelView = ref<"flow" | "records" | "record">("flow");
+const openedRecordId = ref("");
+/** 记录里用户选中的 Spec 版本（默认最新一版）。 */
+const recordSpecIndex = ref<number | null>(null);
+
+interface RecordRow {
+  task: WorkshopTaskRecord;
+  title: string;
+  specCount: number;
+  fileCount: number;
+  hasInstall: boolean;
+  testRoundCount: number;
+}
+
+/** 新的在前；没有更新时间的排最后。 */
+const recordRows = computed<RecordRow[]>(() => {
+  const rows = Object.values(taskIndex.value.tasks).map((task) => {
+    const snap = snapshots.value[task.taskId];
+    return {
+      task,
+      title: task.title,
+      specCount: snap?.specVersions.length ?? 0,
+      fileCount: snap?.fileVersions.length ?? 0,
+      hasInstall: Boolean(snap?.installReceipts.length),
+      testRoundCount: snap?.testRounds.length ?? 0,
+    };
+  });
+  return rows.sort((left, right) => right.task.updatedAt.localeCompare(left.task.updatedAt));
+});
+
+function openRecords() {
+  panelView.value = "records";
+}
+
+function openRecord(taskId: string) {
+  openedRecordId.value = taskId;
+  recordSpecIndex.value = null;
+  panelView.value = "record";
+}
+
+/** 从记录回到流水线。当前没有任务时回到空白页。 */
+function backToFlow() {
+  panelView.value = "flow";
+  openedRecordId.value = "";
+}
+
+/**
+ * 只在「换成了另一个任务」时回到流水线。不能监听 task 本身：推进节点也会更新 task，
+ * 那样用户每走一步都会被从记录页踢回来。
+ */
+watch(
+  () => task.value?.taskId ?? null,
+  () => {
+    panelView.value = "flow";
+    openedRecordId.value = "";
+  },
+);
+
+const openedRecord = computed(() => {
+  const id = openedRecordId.value;
+  return id ? (taskIndex.value.tasks[id] ?? null) : null;
+});
+
+const openedSnapshots = computed(() =>
+  openedRecord.value ? (snapshots.value[openedRecord.value.taskId] ?? null) : null,
+);
+
+/** 用户选中的那一版 Spec；没选就看最新一版。 */
+const openedSpecVersions = computed(() => openedSnapshots.value?.specVersions ?? []);
+const openedSpec = computed(() => {
+  const versions = openedSpecVersions.value;
+  if (versions.length === 0) return null;
+  const index = recordSpecIndex.value === null ? versions.length - 1 : recordSpecIndex.value;
+  return versions[index] ?? versions.at(-1) ?? null;
+});
+
+/** 记录里的 Spec 用同一套文档式展示：能解析就渲染，解析不了就显示原文。 */
+const openedSpecParsed = computed<SpecParseResult>(() => {
+  const raw = openedSpec.value?.raw ?? "";
+  // 快照里存的是代码块里的内容，按对话里的格式包回去再解析。
+  return raw ? parseGhrahSpecTexts([`\`\`\`ghrah-spec\n${raw}\n\`\`\``]) : { status: "none" };
+});
+const openedSpecDoc = computed(() =>
+  openedSpecParsed.value.status === "valid"
+    ? specDocument(openedSpecParsed.value.value, openedSpecParsed.value.kind)
+    : null,
+);
+const openedSpecSkillDoc = computed(() =>
+  openedSpecDoc.value?.view === "document" ? openedSpecDoc.value : null,
+);
+const openedSpecFieldDoc = computed(() =>
+  openedSpecDoc.value?.view === "fields" ? openedSpecDoc.value : null,
+);
+
+function formatTime(iso: string): string {
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
+}
+
+/** 记录里 Spec 版本号后面的标注：用户手改过的版本标出来。 */
+function specVersionSuffix(version: WorkshopSpecSnapshot): string {
+  return version.source === "user" ? ` · ${t("workshop.records.userEdited")}` : "";
+}
+
 watch(
   () => [props.projectId, builder.value?.agentId],
   () => void ensureRoom(),
@@ -1111,12 +1441,16 @@ onMounted(loadLocalState);
           <p class="workshop-subtitle">{{ t("workshop.subtitle") }}</p>
         </div>
         <div class="workshop-type-picker" role="group" :aria-label="t('workshop.typeLabel')">
+          <UiButton variant="primary" size="sm" @click="startTask()">
+            {{ t("workshop.newTask") }}
+          </UiButton>
+          <span class="workshop-type-divider" aria-hidden="true">|</span>
           <UiButton
             v-for="kind in artifactKinds"
             :key="kind"
             variant="secondary"
             size="sm"
-            :class="{ 'workshop-kind-active': task?.kind === kind }"
+            :class="{ 'workshop-kind-active': task?.kind === kind && !kindPending }"
             @click="startTask(kind)"
           >
             {{ t(`workshop.kinds.${kind}`) }}
@@ -1124,394 +1458,737 @@ onMounted(loadLocalState);
           <UiButton
             variant="ghost"
             size="sm"
-            :disabled="!task"
-            @click="task && startTask(task.kind, true)"
+            :disabled="recordRows.length === 0 && panelView === 'flow'"
+            @click="panelView === 'flow' ? openRecords() : backToFlow()"
           >
-            {{ t("workshop.newTask") }}
+            {{ panelView === "flow" ? t("workshop.records.open") : t("workshop.records.back") }}
           </UiButton>
         </div>
       </header>
 
-      <p v-if="roomError" class="workshop-error" role="alert">{{ roomError }}</p>
-      <p v-if="actionError" class="workshop-error" role="alert">{{ actionError }}</p>
+      <p v-if="roomError && panelView === 'flow'" class="workshop-error" role="alert">
+        {{ roomError }}
+      </p>
+      <p v-if="actionError && panelView === 'flow'" class="workshop-error" role="alert">
+        {{ actionError }}
+      </p>
       <p v-if="builderEndpointNote" class="workshop-endpoint-note" role="note">
         {{ builderEndpointNote }}
       </p>
 
-      <div v-if="!task" class="workshop-start">
-        <p>{{ t("workshop.chooseType") }}</p>
-      </div>
+      <template v-if="panelView === 'flow'">
+        <div v-if="!task" class="workshop-start">
+          <h3>{{ t("workshop.start.title") }}</h3>
+          <p>{{ t("workshop.chooseType") }}</p>
+          <UiButton variant="primary" size="md" @click="startTask()">
+            {{ t("workshop.newTask") }}
+          </UiButton>
+        </div>
 
-      <template v-else>
-        <StageStepper
-          :nodes="stepperNodes"
-          :selectable-keys="selectableNodeKeys"
-          :aria-label="t('workshop.progress')"
-          @select="selectNode"
-        />
+        <template v-else>
+          <StageStepper
+            :nodes="stepperNodes"
+            :selectable-keys="selectableNodeKeys"
+            :aria-label="t('workshop.progress')"
+            @select="selectNode"
+          />
 
-        <div class="workshop-body" :class="`workshop-layout-${viewNode}`">
-          <template v-if="viewNode === 'requirements'">
-            <div class="workshop-chat workshop-chat-full">
-              <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
-            </div>
-          </template>
-
-          <template v-else-if="viewNode === 'testing'">
-            <section class="workshop-testing-cases" :aria-label="t('workshop.testing.cases')">
-              <header class="workshop-section-head">
-                <h3>{{ t("workshop.testing.cases") }}</h3>
-                <UiButton size="xs" variant="secondary" @click="addCase">{{
-                  t("workshop.testing.addCase")
-                }}</UiButton>
-              </header>
-              <div v-if="showEnvPrepareHint" class="workshop-env-warning" role="note">
-                <p>{{ t("workshop.testing.envWarning") }}</p>
-                <UiButton
-                  size="xs"
-                  variant="secondary"
-                  :disabled="prepareEnvBusy"
-                  @click="prepareTestEnv"
-                >
-                  {{
-                    prepareEnvBusy
-                      ? t("workshop.testing.preparingEnv")
-                      : t("workshop.testing.prepareEnv")
-                  }}
-                </UiButton>
+          <div class="workshop-body" :class="`workshop-layout-${viewNode}`">
+            <template v-if="viewNode === 'requirements'">
+              <div class="workshop-chat workshop-chat-full">
+                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
               </div>
-              <div class="workshop-case-actions">
-                <UiButton size="xs" variant="ghost" @click="importCasesFromChat">{{
-                  t("workshop.testing.importChat")
-                }}</UiButton>
-                <label class="workshop-upload">
-                  {{ t("workshop.testing.upload") }}
-                  <input
-                    type="file"
-                    accept=".json,.csv,application/json,text/csv"
-                    @change="uploadCases"
-                  />
-                </label>
-              </div>
-              <p class="workshop-format-hint">{{ t("workshop.testing.formatHint") }}</p>
-              <p v-if="testingError" class="workshop-error" role="alert">{{ testingError }}</p>
-              <div class="workshop-case-list">
-                <article
-                  v-for="item in cases"
-                  :key="item.id"
-                  class="workshop-case"
-                  :class="{ selected: selectedCaseId === item.id }"
-                  @click="selectedCaseId = item.id"
-                >
-                  <div class="workshop-case-head">
-                    <strong>{{ item.id }}</strong>
-                    <span :class="`workshop-result-${item.result || 'pending'}`">{{
-                      item.result
-                        ? t(`workshop.results.${item.result}`)
-                        : t("workshop.results.pending")
-                    }}</span>
-                    <UiButton size="xs" variant="ghost" @click.stop="removeCase(item.id)"
-                      >×</UiButton
-                    >
-                  </div>
-                  <textarea
-                    v-model="item.input"
-                    rows="2"
-                    :placeholder="t('workshop.testing.input')"
-                    @click.stop
-                  />
-                  <input
-                    :value="item.must_call.join(',')"
-                    :placeholder="t('workshop.testing.mustCall')"
-                    @click.stop
-                    @input="updateListCase(item, 'must_call', inputValue($event))"
-                  />
-                  <input
-                    :value="item.forbid_call.join(',')"
-                    :placeholder="t('workshop.testing.forbidCall')"
-                    @click.stop
-                    @input="updateListCase(item, 'forbid_call', inputValue($event))"
-                  />
-                  <input
-                    v-model="item.expected_output"
-                    :placeholder="t('workshop.testing.expectedOutput')"
-                    @click.stop
-                  />
-                  <input
-                    v-model="item.reply_requirement"
-                    :placeholder="t('workshop.testing.replyRequirement')"
-                    @click.stop
-                  />
-                  <p v-if="item.resultDetail">{{ item.resultDetail }}</p>
-                </article>
-                <p v-if="cases.length === 0" class="workshop-muted">
-                  {{ t("workshop.testing.empty") }}
-                </p>
-              </div>
-              <footer class="workshop-testing-actions">
-                <UiButton
-                  variant="primary"
-                  :disabled="testingBusy || !testTarget || cases.length === 0"
-                  @click="runTests"
-                >
-                  {{ testingBusy ? t("workshop.testing.running") : t("workshop.testing.run") }}
-                </UiButton>
-                <p v-if="!testTarget" class="workshop-warning">
-                  {{ t("workshop.testing.noTarget") }}
-                </p>
-              </footer>
-            </section>
-            <div class="workshop-chat">
-              <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
-            </div>
-            <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
-              <h3>{{ t("workshop.testing.trace") }}</h3>
-              <TurnCard
-                v-if="selectedTurnDetail && roomId"
-                :room-id="roomId"
-                :project-id="projectId"
-                :turn="selectedTurnDetail.turn"
-                :detail="selectedTurnDetail"
-              />
-              <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
-            </section>
-          </template>
+            </template>
 
-          <template v-else>
-            <section class="workshop-main-pane">
-              <template v-if="viewNode === 'spec'">
-                <h3>{{ t("workshop.spec.title") }}</h3>
-                <p v-if="derived.spec.status === 'none'" class="workshop-muted">
-                  {{ t("workshop.spec.empty") }}
-                </p>
-                <template v-else-if="derived.spec.status === 'invalid'">
-                  <p class="workshop-error" role="alert">
-                    {{ t("workshop.spec.invalid", { error: derived.spec.error }) }}
-                  </p>
-                  <pre>{{ derived.spec.raw }}</pre>
-                </template>
-                <template v-else>
-                  <div class="workshop-spec-meta">
-                    {{ t(`workshop.kinds.${derived.spec.kind}`) }}
-                  </div>
-                  <textarea
-                    v-if="editingSpec"
-                    v-model="specDraft"
-                    class="workshop-editor"
-                    rows="18"
-                    spellcheck="false"
-                  />
-                  <pre v-else class="workshop-code">{{ formattedSpec() }}</pre>
-                  <p v-if="specEditError" class="workshop-error">{{ specEditError }}</p>
-                  <div v-if="!readonlyView" class="workshop-inline-actions">
-                    <UiButton
-                      v-if="!editingSpec"
-                      variant="secondary"
-                      size="sm"
-                      @click="beginEditSpec"
-                      >{{ t("workshop.spec.edit") }}</UiButton
-                    >
-                    <template v-else>
-                      <UiButton variant="primary" size="sm" @click="saveSpecEdit">{{
-                        t("workshop.spec.save")
-                      }}</UiButton>
-                      <UiButton variant="ghost" size="sm" @click="editingSpec = false">{{
-                        t("common.cancel")
-                      }}</UiButton>
-                    </template>
-                  </div>
-                </template>
-              </template>
-
-              <template v-else-if="viewNode === 'generation'">
-                <h3>{{ t("workshop.generation.title") }}</h3>
-                <div v-if="derived.validation.passed" class="workshop-success">
-                  {{ t("workshop.generation.passed") }}
-                </div>
-                <div v-if="derived.validation.failed" class="workshop-error">
-                  {{ t("workshop.generation.failed", { n: derived.validation.attempts }) }}
-                </div>
-                <div class="workshop-live-list">
-                  <NodeRow
-                    v-for="node in derived.taskNodes"
-                    :key="node.id"
-                    :node="node"
-                    :project-id="projectId"
-                  />
-                  <p v-if="derived.taskNodes.length === 0" class="workshop-muted">
-                    {{ t("workshop.generation.empty") }}
-                  </p>
-                </div>
-                <section class="workshop-checks">
-                  <h4>{{ t("workshop.generation.checks") }}</h4>
-                  <p v-if="!derived.validation.attempted" class="workshop-muted">
-                    {{ t("workshop.generation.noChecks") }}
-                  </p>
-                  <ul v-else>
-                    <li
-                      v-for="check in derived.validation.checks"
-                      :key="check.name"
-                      :class="check.ok ? 'workshop-check-pass' : 'workshop-check-fail'"
-                    >
-                      <strong>{{ check.ok ? "✓" : "✕" }} {{ check.name }}</strong>
-                      <span>{{ check.detail }}</span>
-                    </li>
-                  </ul>
-                </section>
-              </template>
-
-              <template v-else-if="viewNode === 'review'">
-                <h3>{{ t("workshop.review.title") }}</h3>
-                <p v-if="hitlWaiting" class="workshop-warning">
-                  {{ t("workshop.review.waitingHitl") }}
-                </p>
-                <template v-if="task.kind === 'agent_template'">
-                  <pre class="workshop-code">{{ JSON.stringify(templatePreview, null, 2) }}</pre>
-                </template>
-                <template v-else>
-                  <div class="workshop-file-browser">
-                    <aside class="workshop-file-tree">
-                      <button
-                        v-for="path in derived.artifacts.files"
-                        :key="path"
-                        type="button"
-                        :class="{ active: selectedPath === path }"
-                        @click="selectedPath = path"
-                      >
-                        {{ path }}
-                      </button>
-                      <p v-if="derived.artifacts.files.length === 0" class="workshop-muted">
-                        {{ t("workshop.review.noFiles") }}
-                      </p>
-                    </aside>
-                    <div class="workshop-file-content">
-                      <p v-if="fileLoading" class="workshop-muted">{{ t("common.loading") }}</p>
-                      <p v-if="fileError" class="workshop-error">{{ fileError }}</p>
-                      <textarea
-                        v-if="editingFile"
-                        v-model="fileDraft"
-                        class="workshop-editor"
-                        rows="18"
-                        spellcheck="false"
-                      />
-                      <pre v-else class="workshop-code">{{ fileContent }}</pre>
-                    </div>
-                  </div>
-                  <div v-if="!readonlyView && selectedPath" class="workshop-inline-actions">
-                    <UiButton
-                      v-if="!editingFile"
-                      variant="secondary"
-                      size="sm"
-                      @click="beginEditFile"
-                      >{{ t("workshop.review.editFile") }}</UiButton
-                    >
-                    <template v-else>
-                      <UiButton variant="primary" size="sm" @click="saveFileEdit">{{
-                        t("workshop.review.saveFile")
-                      }}</UiButton>
-                      <UiButton variant="ghost" size="sm" @click="editingFile = false">{{
-                        t("common.cancel")
-                      }}</UiButton>
-                    </template>
-                    <UiButton
-                      v-if="task.invalidateAfterNodeId"
-                      variant="secondary"
-                      size="sm"
-                      @click="requestRevalidation"
-                      >{{ t("workshop.review.revalidate") }}</UiButton
-                    >
-                  </div>
-                </template>
-                <div v-if="!readonlyView" class="workshop-review-action">
-                  <UiTextField
-                    v-if="task.kind === 'agent_template'"
-                    v-model="agentName"
-                    :placeholder="t('workshop.review.agentName')"
-                  />
-                  <UiButton variant="primary" :disabled="hitlWaiting" @click="confirmReviewAction">
+            <template v-else-if="viewNode === 'testing'">
+              <section class="workshop-testing-cases" :aria-label="t('workshop.testing.cases')">
+                <header class="workshop-section-head">
+                  <h3>{{ t("workshop.testing.cases") }}</h3>
+                  <UiButton size="xs" variant="secondary" @click="addCase">{{
+                    t("workshop.testing.addCase")
+                  }}</UiButton>
+                </header>
+                <div v-if="showEnvPrepareHint" class="workshop-env-warning" role="note">
+                  <p>{{ t("workshop.testing.envWarning") }}</p>
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    :disabled="prepareEnvBusy"
+                    @click="prepareTestEnv"
+                  >
                     {{
-                      task.kind === "agent_template"
-                        ? t("workshop.review.saveAndCreate")
-                        : t("workshop.review.install")
+                      prepareEnvBusy
+                        ? t("workshop.testing.preparingEnv")
+                        : t("workshop.testing.prepareEnv")
                     }}
                   </UiButton>
                 </div>
-              </template>
+                <div class="workshop-case-actions">
+                  <UiButton size="xs" variant="ghost" @click="importCasesFromChat">{{
+                    t("workshop.testing.importChat")
+                  }}</UiButton>
+                  <label class="workshop-upload">
+                    {{ t("workshop.testing.upload") }}
+                    <input
+                      type="file"
+                      accept=".json,.csv,application/json,text/csv"
+                      @change="uploadCases"
+                    />
+                  </label>
+                </div>
+                <p class="workshop-format-hint">{{ t("workshop.testing.formatHint") }}</p>
+                <p v-if="testingError" class="workshop-error" role="alert">{{ testingError }}</p>
+                <div class="workshop-case-list">
+                  <article
+                    v-for="item in cases"
+                    :key="item.id"
+                    class="workshop-case"
+                    :class="{ selected: selectedCaseId === item.id }"
+                    @click="selectedCaseId = item.id"
+                  >
+                    <div class="workshop-case-head">
+                      <strong>{{ item.id }}</strong>
+                      <span :class="`workshop-result-${item.result || 'pending'}`">{{
+                        item.result
+                          ? t(`workshop.results.${item.result}`)
+                          : t("workshop.results.pending")
+                      }}</span>
+                      <UiButton size="xs" variant="ghost" @click.stop="removeCase(item.id)"
+                        >×</UiButton
+                      >
+                    </div>
+                    <textarea
+                      v-model="item.input"
+                      rows="2"
+                      :placeholder="t('workshop.testing.input')"
+                      @click.stop
+                    />
+                    <input
+                      :value="item.must_call.join(',')"
+                      :placeholder="t('workshop.testing.mustCall')"
+                      @click.stop
+                      @input="updateListCase(item, 'must_call', inputValue($event))"
+                    />
+                    <input
+                      :value="item.forbid_call.join(',')"
+                      :placeholder="t('workshop.testing.forbidCall')"
+                      @click.stop
+                      @input="updateListCase(item, 'forbid_call', inputValue($event))"
+                    />
+                    <input
+                      v-model="item.expected_output"
+                      :placeholder="t('workshop.testing.expectedOutput')"
+                      @click.stop
+                    />
+                    <input
+                      v-model="item.reply_requirement"
+                      :placeholder="t('workshop.testing.replyRequirement')"
+                      @click.stop
+                    />
+                    <p v-if="item.resultDetail">{{ item.resultDetail }}</p>
+                  </article>
+                  <p v-if="cases.length === 0" class="workshop-muted">
+                    {{ t("workshop.testing.empty") }}
+                  </p>
+                </div>
+                <footer class="workshop-testing-actions">
+                  <UiButton
+                    variant="primary"
+                    :disabled="testingBusy || !testTarget || cases.length === 0"
+                    @click="runTests"
+                  >
+                    {{ testingBusy ? t("workshop.testing.running") : t("workshop.testing.run") }}
+                  </UiButton>
+                  <p v-if="!testTarget" class="workshop-warning">
+                    {{ t("workshop.testing.noTarget") }}
+                  </p>
+                </footer>
+              </section>
+              <div class="workshop-chat">
+                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
+              </div>
+              <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
+                <h3>{{ t("workshop.testing.trace") }}</h3>
+                <TurnCard
+                  v-if="selectedTurnDetail && roomId"
+                  :room-id="roomId"
+                  :project-id="projectId"
+                  :turn="selectedTurnDetail.turn"
+                  :detail="selectedTurnDetail"
+                />
+                <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
+              </section>
+            </template>
 
-              <template v-else-if="viewNode === 'delivery'">
-                <h3>{{ t("workshop.delivery.title") }}</h3>
-                <dl class="workshop-summary">
-                  <div>
-                    <dt>{{ t("workshop.delivery.package") }}</dt>
-                    <dd>
-                      {{ packageInfo?.namespace }}.{{ packageInfo?.name }}@{{
-                        packageInfo?.version
-                      }}
-                    </dd>
+            <template v-else>
+              <section class="workshop-main-pane">
+                <template v-if="viewNode === 'spec'">
+                  <h3>{{ t("workshop.spec.title") }}</h3>
+                  <p v-if="derived.spec.status === 'none'" class="workshop-muted">
+                    {{ t("workshop.spec.empty") }}
+                  </p>
+                  <template v-else-if="derived.spec.status === 'invalid'">
+                    <p class="workshop-error" role="alert">
+                      {{ t("workshop.spec.invalid", { error: derived.spec.error }) }}
+                    </p>
+                    <pre>{{ derived.spec.raw }}</pre>
+                  </template>
+                  <template v-else-if="specSkillDoc">
+                    <!-- Skill 的 Spec 是一份文档：标题 + 标识 + 渲染后的 Markdown 正文，不展示 JSON。 -->
+                    <template v-if="editingSpec">
+                      <div class="workshop-spec-form">
+                        <label>
+                          <span>{{ t("workshop.spec.field.title") }}</span>
+                          <UiTextField v-model="specForm.title" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.namespace") }}</span>
+                          <UiTextField v-model="specForm.namespace" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.name") }}</span>
+                          <UiTextField v-model="specForm.name" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.version") }}</span>
+                          <UiTextField v-model="specForm.version" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.key") }}</span>
+                          <UiTextField v-model="specForm.key" />
+                        </label>
+                        <label class="workshop-spec-form-wide">
+                          <span>{{ t("workshop.spec.field.description") }}</span>
+                          <textarea
+                            v-model="specForm.description"
+                            rows="2"
+                            class="workshop-editor"
+                          />
+                        </label>
+                        <label class="workshop-spec-form-wide">
+                          <span>{{ t("workshop.spec.field.body") }}</span>
+                          <textarea
+                            v-model="specForm.body"
+                            class="workshop-editor workshop-spec-body-editor"
+                            rows="18"
+                            spellcheck="false"
+                          />
+                        </label>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <article class="workshop-spec-doc">
+                        <header class="workshop-spec-doc-head">
+                          <h4>{{ specSkillDoc?.title }}</h4>
+                          <p v-if="specSkillDoc?.identity" class="workshop-spec-identity">
+                            {{ specSkillDoc.identity }}
+                          </p>
+                          <p v-if="specSkillDoc?.tags.length" class="workshop-spec-identity">
+                            {{ specSkillDoc.tags.join(" · ") }}
+                          </p>
+                        </header>
+                        <p v-if="specSkillDoc?.description" class="workshop-spec-lead">
+                          {{ specSkillDoc.description }}
+                        </p>
+                        <!-- markdown-it 已关闭原始 HTML 并限制链接协议（与聊天消息同一套）。 -->
+                        <div
+                          class="markdown-body"
+                          v-html="renderMarkdown(specSkillDoc?.body ?? '')"
+                        />
+                      </article>
+                    </template>
+                    <p v-if="specEditError" class="workshop-error">{{ specEditError }}</p>
+                    <div v-if="!readonlyView" class="workshop-inline-actions">
+                      <UiButton
+                        v-if="!editingSpec"
+                        variant="secondary"
+                        size="sm"
+                        @click="beginEditSpec"
+                        >{{ t("workshop.spec.edit") }}</UiButton
+                      >
+                      <template v-else>
+                        <UiButton variant="primary" size="sm" @click="saveSpecEdit">{{
+                          t("workshop.spec.save")
+                        }}</UiButton>
+                        <UiButton variant="ghost" size="sm" @click="cancelEditSpec">{{
+                          t("common.cancel")
+                        }}</UiButton>
+                      </template>
+                    </div>
+                  </template>
+                  <template v-else-if="specFieldDoc">
+                    <!-- Operation 没有大段正文：字段表 + 输入输出例子。 -->
+                    <template v-if="editingSpec">
+                      <div class="workshop-spec-form">
+                        <label>
+                          <span>{{ t("workshop.spec.field.title") }}</span>
+                          <UiTextField v-model="specForm.title" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.namespace") }}</span>
+                          <UiTextField v-model="specForm.namespace" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.name") }}</span>
+                          <UiTextField v-model="specForm.name" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.version") }}</span>
+                          <UiTextField v-model="specForm.version" />
+                        </label>
+                        <label>
+                          <span>{{ t("workshop.spec.field.key") }}</span>
+                          <UiTextField v-model="specForm.key" />
+                        </label>
+                        <label class="workshop-spec-form-wide">
+                          <span>{{ t("workshop.spec.field.summary") }}</span>
+                          <textarea
+                            v-model="specForm.description"
+                            rows="2"
+                            class="workshop-editor"
+                          />
+                        </label>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <article class="workshop-spec-doc">
+                        <header class="workshop-spec-doc-head">
+                          <h4>{{ specFieldDoc.title }}</h4>
+                          <p v-if="specFieldDoc.identity" class="workshop-spec-identity">
+                            {{ specFieldDoc.identity }}
+                          </p>
+                        </header>
+                        <dl class="workshop-spec-fields">
+                          <template v-for="field in specFieldDoc.fields" :key="field.key">
+                            <dt>{{ field.label }}</dt>
+                            <dd>{{ field.value || "—" }}</dd>
+                          </template>
+                        </dl>
+                        <div class="workshop-spec-example">
+                          <h4>{{ t("workshop.spec.example") }}</h4>
+                          <pre class="workshop-code">{{ specFieldDoc.example.input }}</pre>
+                          <p class="workshop-spec-arrow">→</p>
+                          <pre class="workshop-code">{{ specFieldDoc.example.output }}</pre>
+                        </div>
+                      </article>
+                    </template>
+                    <p v-if="specEditError" class="workshop-error">{{ specEditError }}</p>
+                    <div v-if="!readonlyView" class="workshop-inline-actions">
+                      <UiButton
+                        v-if="!editingSpec"
+                        variant="secondary"
+                        size="sm"
+                        @click="beginEditSpec"
+                        >{{ t("workshop.spec.edit") }}</UiButton
+                      >
+                      <template v-else>
+                        <UiButton variant="primary" size="sm" @click="saveSpecEdit">{{
+                          t("workshop.spec.save")
+                        }}</UiButton>
+                        <UiButton variant="ghost" size="sm" @click="cancelEditSpec">{{
+                          t("common.cancel")
+                        }}</UiButton>
+                      </template>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <!-- Agent 模板的 Spec 结构不同（成员、模型、提示词），保持结构化展示。 -->
+                    <pre class="workshop-code">{{
+                      JSON.stringify(derived.spec.value, null, 2)
+                    }}</pre>
+                  </template>
+                </template>
+
+                <template v-else-if="viewNode === 'generation'">
+                  <h3>{{ t("workshop.generation.title") }}</h3>
+                  <div v-if="derived.validation.passed" class="workshop-success">
+                    {{ t("workshop.generation.passed") }}
                   </div>
-                  <div v-if="derived.artifacts.savedTemplate">
-                    <dt>{{ t("workshop.delivery.template") }}</dt>
-                    <dd>
-                      {{ derived.artifacts.savedTemplate.template_id }} · r{{
-                        derived.artifacts.savedTemplate.revision
-                      }}
-                    </dd>
+                  <div v-if="derived.validation.failed" class="workshop-error">
+                    {{ t("workshop.generation.failed", { n: derived.validation.attempts }) }}
                   </div>
-                  <div v-if="derived.artifacts.createdAgent">
-                    <dt>{{ t("workshop.delivery.agent") }}</dt>
-                    <dd>{{ derived.artifacts.createdAgent.agent_id }}</dd>
+                  <div class="workshop-live-list">
+                    <NodeRow
+                      v-for="node in derived.taskNodes"
+                      :key="node.id"
+                      :node="node"
+                      :project-id="projectId"
+                    />
+                    <p v-if="derived.taskNodes.length === 0" class="workshop-muted">
+                      {{ t("workshop.generation.empty") }}
+                    </p>
                   </div>
-                  <div>
-                    <dt>{{ t("workshop.delivery.tests") }}</dt>
-                    <dd>{{ cases.length }}</dd>
+                  <section class="workshop-checks">
+                    <h4>{{ t("workshop.generation.checks") }}</h4>
+                    <p v-if="!derived.validation.attempted" class="workshop-muted">
+                      {{ t("workshop.generation.noChecks") }}
+                    </p>
+                    <ul v-else>
+                      <li
+                        v-for="check in derived.validation.checks"
+                        :key="check.name"
+                        :class="check.ok ? 'workshop-check-pass' : 'workshop-check-fail'"
+                      >
+                        <strong>{{ check.ok ? "✓" : "✕" }} {{ check.name }}</strong>
+                        <span>{{ check.detail }}</span>
+                      </li>
+                    </ul>
+                  </section>
+                </template>
+
+                <template v-else-if="viewNode === 'review'">
+                  <h3>{{ t("workshop.review.title") }}</h3>
+                  <!-- Skill/Operation 的安装审批由页面替用户批准（见 awaitedInstallDraftId），
+                     这里只说明「正在安装」；模板分支和其他审批仍要用户亲自去审批条处理。 -->
+                  <p v-if="hitlWaiting" class="workshop-warning">
+                    {{
+                      task.kind === "agent_template"
+                        ? t("workshop.review.waitingOtherHitl")
+                        : t("workshop.review.installing")
+                    }}
+                  </p>
+                  <template v-if="task.kind === 'agent_template'">
+                    <pre class="workshop-code">{{ JSON.stringify(templatePreview, null, 2) }}</pre>
+                  </template>
+                  <template v-else>
+                    <div class="workshop-file-browser">
+                      <aside class="workshop-file-tree">
+                        <button
+                          v-for="path in derived.artifacts.files"
+                          :key="path"
+                          type="button"
+                          :class="{ active: selectedPath === path }"
+                          @click="selectedPath = path"
+                        >
+                          {{ path }}
+                        </button>
+                        <p v-if="derived.artifacts.files.length === 0" class="workshop-muted">
+                          {{ t("workshop.review.noFiles") }}
+                        </p>
+                      </aside>
+                      <div class="workshop-file-content">
+                        <p v-if="fileLoading" class="workshop-muted">{{ t("common.loading") }}</p>
+                        <p v-if="fileError" class="workshop-error">{{ fileError }}</p>
+                        <textarea
+                          v-if="editingFile"
+                          v-model="fileDraft"
+                          class="workshop-editor"
+                          rows="18"
+                          spellcheck="false"
+                        />
+                        <pre v-else class="workshop-code">{{ fileContent }}</pre>
+                      </div>
+                    </div>
+                    <div v-if="!readonlyView && selectedPath" class="workshop-inline-actions">
+                      <UiButton
+                        v-if="!editingFile"
+                        variant="secondary"
+                        size="sm"
+                        @click="beginEditFile"
+                        >{{ t("workshop.review.editFile") }}</UiButton
+                      >
+                      <template v-else>
+                        <UiButton variant="primary" size="sm" @click="saveFileEdit">{{
+                          t("workshop.review.saveFile")
+                        }}</UiButton>
+                        <UiButton variant="ghost" size="sm" @click="editingFile = false">{{
+                          t("common.cancel")
+                        }}</UiButton>
+                      </template>
+                      <UiButton
+                        v-if="task.invalidateAfterNodeId"
+                        variant="secondary"
+                        size="sm"
+                        @click="requestRevalidation"
+                        >{{ t("workshop.review.revalidate") }}</UiButton
+                      >
+                    </div>
+                  </template>
+                  <!-- 主按钮统一在页脚（和其他节点的「下一步」同一位置）；模板分支的名字输入框留在这里。 -->
+                  <div
+                    v-if="!readonlyView && task.kind === 'agent_template'"
+                    class="workshop-review-action"
+                  >
+                    <UiTextField
+                      v-model="agentName"
+                      :placeholder="t('workshop.review.agentName')"
+                    />
                   </div>
-                </dl>
-                <UiButton
-                  variant="primary"
-                  :disabled="!exportTarget || downloadBusy"
-                  @click="downloadExport"
-                >
+                </template>
+
+                <template v-else-if="viewNode === 'delivery'">
+                  <h3>{{ t("workshop.delivery.title") }}</h3>
+                  <dl class="workshop-summary">
+                    <div>
+                      <dt>{{ t("workshop.delivery.package") }}</dt>
+                      <dd>
+                        {{ packageInfo?.namespace }}.{{ packageInfo?.name }}@{{
+                          packageInfo?.version
+                        }}
+                      </dd>
+                    </div>
+                    <div v-if="derived.artifacts.savedTemplate">
+                      <dt>{{ t("workshop.delivery.template") }}</dt>
+                      <dd>
+                        {{ derived.artifacts.savedTemplate.template_id }} · r{{
+                          derived.artifacts.savedTemplate.revision
+                        }}
+                      </dd>
+                    </div>
+                    <div v-if="derived.artifacts.createdAgent">
+                      <dt>{{ t("workshop.delivery.agent") }}</dt>
+                      <dd>{{ derived.artifacts.createdAgent.agent_id }}</dd>
+                    </div>
+                    <div>
+                      <dt>{{ t("workshop.delivery.tests") }}</dt>
+                      <dd>{{ cases.length }}</dd>
+                    </div>
+                  </dl>
+                  <UiButton
+                    variant="primary"
+                    :disabled="!exportTarget || downloadBusy"
+                    @click="downloadExport"
+                  >
+                    {{
+                      downloadBusy
+                        ? t("workshop.delivery.downloading")
+                        : t("workshop.delivery.download")
+                    }}
+                  </UiButton>
+                  <p class="workshop-muted">{{ t("workshop.delivery.installedNote") }}</p>
+                </template>
+              </section>
+              <div class="workshop-chat">
+                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
+              </div>
+            </template>
+          </div>
+
+          <footer class="workshop-footer">
+            <div class="workshop-footer-status">
+              <span v-if="readonlyView">{{ t("workshop.readonlyPast") }}</span>
+              <span v-else-if="viewNode === 'testing' && skipWarning" class="workshop-warning">{{
+                t("workshop.testing.skipWarning")
+              }}</span>
+              <span v-else-if="task.invalidateAfterNodeId && viewNode !== 'spec'">{{
+                t("workshop.staleSnapshot")
+              }}</span>
+            </div>
+            <div class="workshop-footer-actions">
+              <UiButton v-if="canRollback" variant="ghost" size="sm" @click="rollbackToSpec">
+                {{ t("workshop.rollback") }}
+              </UiButton>
+              <UiButton
+                v-if="nextLabel"
+                variant="primary"
+                :disabled="!nextEnabled"
+                @click="clickNext"
+              >
+                {{ nextLabel }}
+              </UiButton>
+            </div>
+          </footer>
+          <p class="workshop-immutable">{{ t("workshop.immutableNote") }}</p>
+        </template>
+      </template>
+
+      <!-- 记录列表：做过的每个能力一条，只读。 -->
+      <section v-else-if="panelView === 'records'" class="workshop-records">
+        <h3>{{ t("workshop.records.title") }}</h3>
+        <p v-if="recordRows.length === 0" class="workshop-muted">
+          {{ t("workshop.records.empty") }}
+        </p>
+        <ul v-else class="workshop-record-list">
+          <li v-for="row in recordRows" :key="row.task.taskId">
+            <button type="button" class="workshop-record-row" @click="openRecord(row.task.taskId)">
+              <span class="workshop-record-main">
+                <strong>{{ row.title || t("workshop.records.untitled") }}</strong>
+                <span class="workshop-record-meta">
+                  {{ t(`workshop.kinds.${row.task.kind}`) }}
+                  ·
                   {{
-                    downloadBusy
-                      ? t("workshop.delivery.downloading")
-                      : t("workshop.delivery.download")
+                    t("workshop.records.reached", {
+                      node: t(`workshop.nodes.${row.task.furthestNode}`),
+                    })
                   }}
-                </UiButton>
-                <p class="workshop-muted">{{ t("workshop.delivery.installedNote") }}</p>
+                  <template v-if="row.specCount">· Spec ×{{ row.specCount }}</template>
+                  <template v-if="row.fileCount">
+                    · {{ t("workshop.records.fileCount", { n: row.fileCount }) }}
+                  </template>
+                </span>
+              </span>
+              <span class="workshop-record-side">
+                <span
+                  :class="
+                    row.task.deliveryFinished ? 'workshop-record-done' : 'workshop-record-active'
+                  "
+                  >{{
+                    row.task.deliveryFinished
+                      ? t("workshop.records.finished")
+                      : t("workshop.records.current")
+                  }}</span
+                >
+                <time>{{ formatTime(row.task.updatedAt) }}</time>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </section>
+
+      <!-- 记录详情：回看当时的 Spec、文件、校验、安装回执、测试结果。 -->
+      <section v-else class="workshop-record-detail">
+        <template v-if="openedRecord && openedSnapshots">
+          <header class="workshop-record-detail-head">
+            <div>
+              <h3>{{ openedRecord.title || t("workshop.records.untitled") }}</h3>
+              <p class="workshop-muted">
+                {{ t(`workshop.kinds.${openedRecord.kind}`) }}
+                ·
+                {{ t("workshop.records.startedAt", { time: formatTime(openedRecord.startedAt) }) }}
+                ·
+                {{
+                  t("workshop.records.reached", {
+                    node: t(`workshop.nodes.${openedRecord.furthestNode}`),
+                  })
+                }}
+              </p>
+            </div>
+          </header>
+
+          <div class="workshop-record-grid">
+            <section class="workshop-record-card workshop-record-card-wide">
+              <h4>{{ t("workshop.records.spec") }}</h4>
+              <p v-if="!openedSpec" class="workshop-muted">
+                {{ t("workshop.records.specEmpty") }}
+              </p>
+              <template v-else>
+                <div v-if="openedSpecVersions.length > 1" class="workshop-record-tabs">
+                  <span class="workshop-muted">{{
+                    t("workshop.records.specVersions", { n: openedSpecVersions.length })
+                  }}</span>
+                  <button
+                    v-for="(version, index) in openedSpecVersions"
+                    :key="version.id"
+                    type="button"
+                    :class="{ 'workshop-record-tab-active': openedSpec?.id === version.id }"
+                    @click="recordSpecIndex = index"
+                  >
+                    v{{ index + 1 }}{{ specVersionSuffix(version) }}
+                  </button>
+                </div>
+                <article v-if="openedSpecSkillDoc" class="workshop-spec-doc">
+                  <header class="workshop-spec-doc-head">
+                    <h5>{{ openedSpecSkillDoc.title }}</h5>
+                    <p v-if="openedSpecSkillDoc.identity" class="workshop-spec-identity">
+                      {{ openedSpecSkillDoc.identity }}
+                    </p>
+                  </header>
+                  <div class="markdown-body" v-html="renderMarkdown(openedSpecSkillDoc.body)" />
+                </article>
+                <article v-else-if="openedSpecFieldDoc" class="workshop-spec-doc">
+                  <header class="workshop-spec-doc-head">
+                    <h5>{{ openedSpecFieldDoc.title }}</h5>
+                    <p v-if="openedSpecFieldDoc.identity" class="workshop-spec-identity">
+                      {{ openedSpecFieldDoc.identity }}
+                    </p>
+                  </header>
+                  <dl class="workshop-spec-fields">
+                    <template v-for="field in openedSpecFieldDoc.fields" :key="field.key">
+                      <dt>{{ field.label }}</dt>
+                      <dd>{{ field.value || "—" }}</dd>
+                    </template>
+                  </dl>
+                </article>
+                <pre v-else class="workshop-code">{{ openedSpec.raw }}</pre>
               </template>
             </section>
-            <div class="workshop-chat">
-              <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
-            </div>
-          </template>
-        </div>
 
-        <footer class="workshop-footer">
-          <div class="workshop-footer-status">
-            <span v-if="readonlyView">{{ t("workshop.readonlyPast") }}</span>
-            <span v-else-if="viewNode === 'testing' && skipWarning" class="workshop-warning">{{
-              t("workshop.testing.skipWarning")
-            }}</span>
-            <span v-else-if="task.invalidateAfterNodeId && viewNode !== 'spec'">{{
-              t("workshop.staleSnapshot")
-            }}</span>
+            <section class="workshop-record-card">
+              <h4>{{ t("workshop.records.validations") }}</h4>
+              <p v-if="openedSnapshots.validations.length === 0" class="workshop-muted">
+                {{ t("workshop.records.validationsEmpty") }}
+              </p>
+              <ul v-else class="workshop-record-checks">
+                <li v-for="item in openedSnapshots.validations" :key="item.id">
+                  <span :class="item.passed ? 'workshop-check-pass' : 'workshop-check-fail'">
+                    {{ item.passed ? "✓" : "✕" }}
+                    {{ t("workshop.note.attempt", { n: item.attempt }) }}
+                  </span>
+                  <span class="workshop-muted">{{ formatTime(item.createdAt) }}</span>
+                  <ul>
+                    <li v-for="check in item.checks" :key="check.name">
+                      {{ check.ok ? "✓" : "✕" }} {{ check.name }}
+                      <span class="workshop-muted">{{ check.detail }}</span>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+            </section>
+
+            <section class="workshop-record-card">
+              <h4>{{ t("workshop.records.install") }}</h4>
+              <p v-if="openedSnapshots.installReceipts.length === 0" class="workshop-muted">
+                {{ t("workshop.records.installEmpty") }}
+              </p>
+              <ul v-else class="workshop-record-receipts">
+                <li v-for="(receipt, index) in openedSnapshots.installReceipts" :key="index">
+                  <code>{{ receipt.full_name }}@{{ receipt.version }}</code>
+                  <span class="workshop-muted">{{
+                    receipt.already_installed
+                      ? t("workshop.records.installReused")
+                      : t("workshop.records.installFresh")
+                  }}</span>
+                </li>
+              </ul>
+            </section>
+
+            <section class="workshop-record-card">
+              <h4>{{ t("workshop.records.tests") }}</h4>
+              <p v-if="openedSnapshots.testRounds.length === 0" class="workshop-muted">
+                {{ t("workshop.records.testsEmpty") }}
+              </p>
+              <ul v-else class="workshop-record-tests">
+                <li v-for="(round, index) in openedSnapshots.testRounds" :key="round.id">
+                  <strong>{{ t("workshop.records.testsRound", { n: index + 1 }) }}</strong>
+                  <span class="workshop-muted">
+                    {{ t("workshop.records.caseCount", { n: round.cases.length }) }}
+                    · {{ formatTime(round.createdAt) }}
+                  </span>
+                  <ul>
+                    <li v-for="item in round.cases" :key="item.id">
+                      <span :class="`workshop-result-${item.result || 'pending'}`">{{
+                        item.result
+                          ? t(`workshop.results.${item.result}`)
+                          : t("workshop.results.pending")
+                      }}</span>
+                      <span class="workshop-record-case">{{ item.input }}</span>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+            </section>
+
+            <section class="workshop-record-card">
+              <h4>{{ t("workshop.records.files") }}</h4>
+              <p v-if="openedSnapshots.fileVersions.length === 0" class="workshop-muted">
+                {{ t("workshop.records.filesEmpty") }}
+              </p>
+              <details
+                v-for="(file, index) in openedSnapshots.fileVersions"
+                :key="file.id ?? index"
+                class="workshop-record-file"
+              >
+                <summary>
+                  <code>{{ file.path }}</code>
+                  <span class="workshop-muted">{{ formatTime(file.createdAt) }}</span>
+                </summary>
+                <pre class="workshop-code">{{ file.content }}</pre>
+              </details>
+            </section>
           </div>
-          <div class="workshop-footer-actions">
-            <UiButton v-if="canRollback" variant="ghost" size="sm" @click="rollbackToSpec">
-              {{ t("workshop.rollback") }}
-            </UiButton>
-            <UiButton
-              v-if="nextLabel"
-              variant="primary"
-              :disabled="!nextEnabled"
-              @click="clickNext"
-            >
-              {{ nextLabel }}
-            </UiButton>
-          </div>
-        </footer>
-        <p class="workshop-immutable">{{ t("workshop.immutableNote") }}</p>
-      </template>
+        </template>
+        <p v-else class="workshop-muted">{{ t("workshop.records.notFound") }}</p>
+      </section>
     </template>
   </section>
 </template>
@@ -1601,6 +2278,198 @@ onMounted(loadLocalState);
   margin: 0;
   color: var(--color-text-muted);
   font-size: var(--font-ui-note);
+}
+
+/* Spec 文档：标题 + 标识 + 渲染后的 Markdown 正文 */
+.workshop-spec-doc {
+  max-width: 46rem;
+}
+
+.workshop-spec-doc-head h4 {
+  margin: 0;
+  font-size: var(--font-ui-eyebrow);
+  font-weight: 600;
+}
+
+.workshop-spec-identity,
+.workshop-spec-lead {
+  margin: var(--spacing-1) 0 0;
+}
+
+.workshop-spec-identity {
+  color: var(--color-text-muted);
+  font-size: var(--font-ui-note);
+  overflow-wrap: anywhere;
+}
+
+.workshop-spec-lead {
+  font-size: var(--font-ui-body);
+}
+
+/* 正文按 Markdown 渲染。聊天里的同名样式是 scoped 的，这里要自己写一份；
+   写法照 entry-content.vue（UnoCSS preflight 会重置列表样式，需恢复）。 */
+.workshop-spec-doc :deep(.markdown-body) {
+  margin-top: var(--spacing-3);
+}
+
+.workshop-spec-doc :deep(.markdown-body > :first-child) {
+  margin-top: 0;
+}
+
+.workshop-spec-doc :deep(.markdown-body p) {
+  margin: 0.25rem 0;
+}
+
+.workshop-spec-doc :deep(.markdown-body h1),
+.workshop-spec-doc :deep(.markdown-body h2),
+.workshop-spec-doc :deep(.markdown-body h3),
+.workshop-spec-doc :deep(.markdown-body h4) {
+  font-weight: 600;
+  margin: 0.75rem 0 0.25rem;
+}
+
+.workshop-spec-doc :deep(.markdown-body h1) {
+  font-size: 1.125rem;
+}
+
+.workshop-spec-doc :deep(.markdown-body h2) {
+  font-size: 1rem;
+}
+
+.workshop-spec-doc :deep(.markdown-body h3),
+.workshop-spec-doc :deep(.markdown-body h4) {
+  font-size: 0.9375rem;
+}
+
+.workshop-spec-doc :deep(.markdown-body ul) {
+  margin: 0.25rem 0;
+  padding-left: 1.25rem;
+  list-style-type: disc;
+}
+
+.workshop-spec-doc :deep(.markdown-body ol) {
+  margin: 0.25rem 0;
+  padding-left: 1.25rem;
+  list-style-type: decimal;
+}
+
+.workshop-spec-doc :deep(.markdown-body li) {
+  margin: 0.125rem 0;
+}
+
+.workshop-spec-doc :deep(.markdown-body pre) {
+  background: var(--color-surface-2);
+  padding: 0.25rem 0.5rem;
+  border-radius: var(--radius-md);
+  overflow-x: auto;
+}
+
+.workshop-spec-doc :deep(.markdown-body code) {
+  background: var(--color-surface-2);
+  border-radius: var(--radius-md);
+  padding: 0 0.25rem;
+  font-family: var(--font-ui-code);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-spec-doc :deep(.markdown-body pre code) {
+  background: transparent;
+  padding: 0;
+}
+
+.workshop-spec-doc :deep(.markdown-body blockquote) {
+  margin: 0.25rem 0;
+  padding-left: 0.5rem;
+  border-left: 3px solid var(--color-border);
+}
+
+.workshop-spec-doc :deep(.markdown-body a) {
+  text-decoration: underline;
+}
+
+.workshop-spec-doc :deep(.markdown-body table) {
+  border-collapse: collapse;
+  margin: 0.25rem 0;
+}
+
+.workshop-spec-doc :deep(.markdown-body th),
+.workshop-spec-doc :deep(.markdown-body td) {
+  border: 1px solid var(--color-border);
+  padding: 0.125rem 0.375rem;
+}
+
+/* Operation 的 Spec：字段表 + 输入输出例子 */
+.workshop-spec-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--spacing-1) var(--spacing-3);
+  margin: var(--spacing-3) 0 0;
+}
+
+.workshop-spec-fields dt {
+  color: var(--color-text-muted);
+  font-family: var(--font-ui-code);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-spec-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.workshop-spec-example {
+  margin-top: var(--spacing-3);
+}
+
+.workshop-spec-example h4 {
+  margin: 0 0 var(--spacing-1);
+  font-weight: 600;
+}
+
+.workshop-spec-arrow {
+  margin: var(--spacing-1) 0;
+  color: var(--color-text-muted);
+}
+
+.workshop-spec-example .workshop-code {
+  max-height: none;
+}
+
+/* Spec 编辑表单 */
+.workshop-spec-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-2);
+}
+
+.workshop-spec-form label {
+  display: grid;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.workshop-spec-form label > span {
+  color: var(--color-text-muted);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-spec-form-wide {
+  grid-column: 1 / -1;
+}
+
+.workshop-spec-form .workshop-editor {
+  padding: var(--spacing-1) var(--spacing-2);
+}
+
+.workshop-spec-body-editor {
+  min-height: 18rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 48rem) {
+  .workshop-spec-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .workshop-success {
@@ -1833,6 +2702,192 @@ onMounted(loadLocalState);
   .workshop-trace,
   .workshop-chat {
     min-height: 18rem;
+  }
+}
+
+/* ───────── 记录：做过的能力 ───────── */
+.workshop-type-divider {
+  color: var(--color-text-muted);
+}
+
+.workshop-records,
+.workshop-record-detail {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  padding: var(--spacing-3);
+}
+
+.workshop-record-list {
+  list-style: none;
+  margin: var(--spacing-2) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--spacing-1);
+}
+
+.workshop-record-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-3);
+  width: 100%;
+  padding: var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.workshop-record-row:hover {
+  border-color: var(--color-action);
+}
+
+.workshop-record-main {
+  display: grid;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.workshop-record-meta,
+.workshop-record-side {
+  color: var(--color-text-muted);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-record-side {
+  display: grid;
+  gap: var(--spacing-1);
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.workshop-record-done {
+  color: var(--color-success);
+}
+
+.workshop-record-active {
+  color: var(--color-action);
+}
+
+/* 记录详情 */
+.workshop-record-detail-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--spacing-3);
+}
+
+.workshop-record-detail-head h3 {
+  margin: 0;
+}
+
+.workshop-record-detail-head p {
+  margin: var(--spacing-1) 0 0;
+}
+
+.workshop-record-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-2);
+  margin-top: var(--spacing-3);
+  align-items: start;
+}
+
+.workshop-record-card {
+  padding: var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  min-width: 0;
+}
+
+.workshop-record-card-wide {
+  grid-column: 1 / -1;
+}
+
+.workshop-record-card h4,
+.workshop-record-card h5 {
+  margin: 0 0 var(--spacing-1);
+  font-weight: 600;
+}
+
+.workshop-record-card > ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--spacing-2);
+}
+
+.workshop-record-card p {
+  margin: 0;
+}
+
+.workshop-record-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-1);
+  margin-bottom: var(--spacing-2);
+}
+
+.workshop-record-tabs button {
+  padding: 0 var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.workshop-record-tab-active {
+  border-color: var(--color-action);
+}
+
+.workshop-record-checks li,
+.workshop-record-tests li {
+  display: grid;
+  gap: var(--spacing-1);
+}
+
+.workshop-record-checks ul ul,
+.workshop-record-tests ul ul {
+  list-style: none;
+  margin: 0;
+  padding-left: var(--spacing-2);
+  display: grid;
+  gap: var(--spacing-1);
+}
+
+.workshop-record-receipts li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-2);
+}
+
+.workshop-record-case {
+  overflow-wrap: anywhere;
+}
+
+.workshop-record-file summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-2);
+  margin-bottom: var(--spacing-1);
+}
+
+.workshop-record-file .workshop-code {
+  max-height: none;
+}
+
+@media (max-width: 64rem) {
+  .workshop-record-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
