@@ -377,12 +377,6 @@ export default {
     start: {
       title: "Start a new ability",
     },
-    startMessages: {
-      skill: "I want to build a Skill.",
-      operation: "I want to build an Operation.",
-      agent_template: "I want to build an Agent Template.",
-      any: "I want to build a new ability. I'll describe what I need next.",
-    },
     records: {
       open: "Records",
       title: "Abilities you have built",
@@ -417,11 +411,8 @@ export default {
     },
     progress: "Workshop progress",
     roomName: "Ability workshop",
-    confirmRollback:
-      "Roll back to the Spec step? Generated files remain in history and installed packages or agents are not removed.",
     readonlyPast: "Read-only view of a previous step.",
     staleSnapshot: "Generated content is based on an older Spec and is stale.",
-    rollback: "Roll back to Spec",
     immutableNote:
       "Installed packages cannot be withdrawn, and running agents do not follow new template revisions automatically.",
     kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent template" },

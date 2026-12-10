@@ -57,6 +57,7 @@ import {
   parseGhrahSpecTexts,
   parseTestCaseTexts,
   parseTestCasesFile,
+  roomMessageWithinBoundary,
   specDocument,
   syncCasesForTask,
   turnNodesOpenWithInput,
@@ -72,6 +73,7 @@ import {
   loadWorkshopTasks,
   renameTask,
   saveWorkshopSnapshots,
+  saveWorkshopTasks,
   upsertWorkshopTask,
   type WorkshopSnapshotMap,
   type WorkshopSpecSnapshot,
@@ -254,13 +256,33 @@ function progressForDerive() {
   };
 }
 
+/**
+ * 当前任务的消息窗口。只有开始边界会让旧任务继续吃到后续任务的节点；
+ * 这里用「下一个任务的开始点」补出结束边界。MVP 假设任务是顺序创建/推进的，
+ * 并行任务归属由后续的一任务一会话架构解决。
+ */
+const currentTaskBoundary = computed(() => {
+  const current = task.value;
+  if (!current) return null;
+  const orderedTasks = Object.values(taskIndex.value.tasks).sort((left, right) => {
+    const byTime = left.startedAt.localeCompare(right.startedAt);
+    return byTime || left.taskId.localeCompare(right.taskId);
+  });
+  const index = orderedTasks.findIndex((item) => item.taskId === current.taskId);
+  const next = index >= 0 ? orderedTasks[index + 1] : undefined;
+  return {
+    startAfterNodeId: current.startAfterNodeId,
+    startedAt: current.startedAt,
+    endAtNodeId: next?.startAfterNodeId ?? null,
+    endedAt: current.endedAt ?? next?.startedAt ?? "",
+  };
+});
+
 const derived = computed(() =>
   deriveWorkshopState({
     nodes: orderedBuilderNodes.value,
     messages: roomMessages.value,
-    boundary: task.value
-      ? { startAfterNodeId: task.value.startAfterNodeId, startedAt: task.value.startedAt }
-      : null,
+    boundary: currentTaskBoundary.value,
     progress: progressForDerive(),
     kind: task.value?.kind ?? "skill",
   }),
@@ -313,8 +335,12 @@ function selectNode(key: string) {
 
 async function sendWorkshopMessage(content: string) {
   const target = roomTarget.value;
+  const current = builder.value;
   if (!target) throw new Error(t("workshop.errors.noRoom"));
-  const result = await observer.roomSend(target, Date.now(), content);
+  if (!current) throw new Error(t("workshop.noBuilder"));
+  // 工坊消息只发给构造 Agent。Room 里后续还会有测试 Agent / 业务 Agent，
+  // 不传 targets 时后端会默认投递给整室 Agent，造成串任务和误触发。
+  const result = await observer.roomSend(target, Date.now(), content, [current.agentId]);
   if (!result?.success) throw new Error(result?.error || t("workshop.errors.sendFailed"));
 }
 
@@ -421,12 +447,25 @@ async function startTask(kind?: WorkshopArtifactKind) {
   if (kind && current && current.kind === kind && !kindPending.value) return;
   // 上一个任务还停在审阅页、正等安装审批：换任务后不再替用户批它的安装。
   awaitedInstallDraftId.value = null;
+  const now = new Date().toISOString();
+  // 点击只划边界：上一任务到此结束。第一句话必须由用户自己发，
+  // 页面不再替用户说「我想做一个 Skill/Operation」，否则任务起点会被这句自动消息弄糊。
+  if (current && !current.endedAt) {
+    const closed = { ...current, endedAt: now, updatedAt: now };
+    taskIndex.value = {
+      version: 2,
+      currentTaskId: taskIndex.value.currentTaskId,
+      tasks: { ...taskIndex.value.tasks, [closed.taskId]: closed },
+    };
+    saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
+  }
   const next = createTaskRecord({
     projectId: props.projectId,
     // 类型待定时先用 skill 占位，Spec 出来后回填。
     kind: kind ?? "skill",
     startAfterNodeId: latestNodeId.value,
     taskId: globalThis.crypto?.randomUUID?.() ?? `task-${Date.now()}`,
+    now,
   });
   kindPending.value = !kind;
   persistTask(next);
@@ -436,15 +475,8 @@ async function startTask(kind?: WorkshopArtifactKind) {
   // 新任务重开停止点确认链路：上一任务的「确认创建」已发标记不能带过来，
   // 否则第二个 agent_template 任务永远等不到补发。
   createConfirmationSent.value = false;
-  // 先等 Room 就绪再发起始消息；ensureRoom 由 watcher 异步触发，直接发会在开局竞态里静默失败。
+  // 只确保 Room 和聊天记录就绪，不向构造 Agent 发任何开场消息。
   await ensureRoom();
-  try {
-    await sendWorkshopMessage(
-      kind ? t(`workshop.startMessages.${kind}`) : t("workshop.startMessages.any"),
-    );
-  } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
-  }
 }
 
 /** Spec 页给人看的部分：Skill 是文档，Operation 是字段表，Agent 模板保持原样。 */
@@ -459,7 +491,7 @@ const specFieldDoc = computed(() => (specDoc.value?.view === "fields" ? specDoc.
 
 const specTitle = computed(() => {
   const doc = specDoc.value;
-  return doc && doc.view !== "raw" ? doc.title : "";
+  return doc ? doc.title : "";
 });
 /** Spec 里声明的产物类型；Spec 还没起草或解析不了时为 null。 */
 const specKind = computed<WorkshopArtifactKind | null>(() => {
@@ -935,8 +967,10 @@ async function uploadCases(event: Event) {
  * 重复点击不会重复导入同一条（按正文去重）。
  */
 function importCasesFromChat() {
-  const entries = transcript.entriesOf(roomTarget.value ?? { projectId: "", roomId: "" });
-  // 聊天记录按时间正序，导入后编号和构造 Agent 写的顺序一致。
+  const entries = transcript
+    .entriesOf(roomTarget.value ?? { projectId: "", roomId: "" })
+    .filter((entry) => roomMessageWithinBoundary(entry.timestamp, currentTaskBoundary.value));
+  // 聊天记录按时间正序，导入后编号和构造 Agent 写的顺序一致；边界外属于别的任务。
   const imported = parseTestCaseTexts(entries.map((entry) => entry.content));
   const existing = new Set(cases.value.map((item) => item.content.trim()));
   const fresh = imported
@@ -1150,7 +1184,6 @@ const templatePreview = computed(() => {
   return derived.value.spec.status === "valid" ? derived.value.spec.value : null;
 });
 const artifactKinds: WorkshopArtifactKind[] = ["skill", "operation", "agent_template"];
-const canRollback = computed(() => furthestIndex.value >= WORKSHOP_NODE_KEYS.indexOf("generation"));
 
 /** 所有非空用例都跑过一轮（各自对应到一轮执行）才算测完。 */
 const testingComplete = computed(() => {
@@ -1240,22 +1273,6 @@ function finishDelivery() {
     persistSnapshots();
   }
   persistTask({ ...task.value, deliveryFinished: true, currentNode: "delivery" });
-}
-
-function rollbackToSpec() {
-  if (!task.value || globalThis.confirm?.(t("workshop.confirmRollback")) === false) return;
-  // 回退后不再等任何安装审批；重新走到审阅页再点「安装」才会重新开始等。
-  awaitedInstallDraftId.value = null;
-  persistTask({
-    ...task.value,
-    currentNode: "spec",
-    specConfirmed: false,
-    reviewActionRequested: false,
-    testingFinished: false,
-    deliveryFinished: false,
-    invalidateAfterNodeId: latestNodeId.value,
-  });
-  viewNode.value = "spec";
 }
 
 const nextLabel = computed(() => {
@@ -1991,9 +2008,6 @@ onMounted(loadLocalState);
               }}</span>
             </div>
             <div class="workshop-footer-actions">
-              <UiButton v-if="canRollback" variant="ghost" size="sm" @click="rollbackToSpec">
-                {{ t("workshop.rollback") }}
-              </UiButton>
               <UiButton
                 v-if="nextLabel"
                 variant="primary"

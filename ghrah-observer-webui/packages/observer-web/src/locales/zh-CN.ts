@@ -356,12 +356,6 @@ export default {
     start: {
       title: "开始做一个新能力",
     },
-    startMessages: {
-      skill: "我要构造一个 Skill。",
-      operation: "我要构造一个 Operation。",
-      agent_template: "我要构造一个 Agent Template。",
-      any: "我想做一个新能力，需求我接下来告诉你。",
-    },
     records: {
       open: "记录",
       title: "做过的能力",
@@ -396,11 +390,8 @@ export default {
     },
     progress: "工坊进度",
     roomName: "能力工坊",
-    confirmRollback:
-      "回退到 Spec 节点？已生成文件会保留在历史里；已安装的包和已创建的 Agent 不会撤销。",
     readonlyPast: "正在只读回看已走过的节点。",
     staleSnapshot: "生成内容基于旧版 Spec，已过期。",
-    rollback: "回退到 Spec",
     immutableNote: "已装进实例的包撤不回来；已启动的 Agent 不会跟随模板新修订自动变化。",
     kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent 模板" },
     nodes: {

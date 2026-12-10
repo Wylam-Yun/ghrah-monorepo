@@ -293,6 +293,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
       { projectId: PROJECT_ID, roomId: "room-1" },
       expect.any(Number),
       "确认安装",
+      ["builder-1"],
     );
     expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
 
@@ -418,7 +419,7 @@ describe("WorkshopPanel 新建能力", () => {
     expect(start.find("button.ui-button-primary").text()).toBe("New ability");
   });
 
-  it("点「新建能力」：开一个新任务并发一句不带类型的开场，不弹确认框", async () => {
+  it("点「新建能力」：只开任务、划边界，不替用户发任何开场消息", async () => {
     const confirmSpy = vi.spyOn(globalThis, "confirm");
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
@@ -426,12 +427,37 @@ describe("WorkshopPanel 新建能力", () => {
 
     // 不弹「会重置进度」的确认框。
     expect(confirmSpy).not.toHaveBeenCalled();
-    const sent = observerMock.roomSend.mock.calls.map((call) => call[2]);
-    expect(sent).toEqual(["I want to build a new ability. I'll describe what I need next."]);
-    // 进入流水线，停在需求节点。
+    // 一句话都不发：第一句话必须由用户自己打，页面不能替用户开口。
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    // 进入流水线，停在需求节点，聊天框就在那里等用户打字。
     expect(wrapper.find(".workshop-start").exists()).toBe(false);
     expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+    expect(wrapper.find(".chat-stub").exists()).toBe(true);
     confirmSpy.mockRestore();
+  });
+
+  it("再点「新建能力」时，上一条任务被写上结束时间，新任务从结束时刻开始", async () => {
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    const firstId = JSON.parse(
+      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
+    ).currentTaskId;
+    expect(firstId).toBeTruthy();
+
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const first = index.tasks[firstId];
+    const second = index.tasks[index.currentTaskId];
+    expect(index.currentTaskId).not.toBe(firstId);
+    // 上一条任务关闭了，结束时间就是下一条的开始时间。
+    expect(first.endedAt).toBeTruthy();
+    expect(first.endedAt).toBe(second.startedAt);
+    expect(second.endedAt).toBeNull();
+    // 两条都在，没有覆盖。
+    expect(Object.keys(index.tasks)).toHaveLength(2);
   });
 
   it("旧任务没做完也能开新的，旧任务原样留在记录里不被覆盖", async () => {
@@ -457,13 +483,11 @@ describe("WorkshopPanel 新建能力", () => {
     expect(Object.keys(index.tasks)).toHaveLength(2);
   });
 
-  it("直接点某个类型：开场白带上类型，任务类型就是它", async () => {
+  it("直接点某个类型：任务类型就是它，同样不自动发话", async () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "Operation").trigger("click");
     await flushPromises();
-    expect(observerMock.roomSend.mock.calls.map((call) => call[2])).toEqual([
-      "I want to build an Operation.",
-    ]);
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
     const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
     expect(index.tasks[index.currentTaskId].kind).toBe("operation");
   });
@@ -473,7 +497,13 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    // 构造 Agent 回了一版 Operation 的 Spec。
+    // 构造 Agent 回了一版 Operation 的 Spec。节点时间必须晚于任务创建时间——
+    // 边界的时间过滤只认任务开始之后产出的内容。
+    const startedIndex = JSON.parse(
+      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
+    );
+    const startedAt = startedIndex.tasks[startedIndex.currentTaskId].startedAt;
+    const specNodeTime = new Date(Date.parse(startedAt) + 5000).toISOString();
     useActionChainsStore().setChain(CHAIN, [
       textNode(
         "n1",
@@ -489,7 +519,7 @@ describe("WorkshopPanel 新建能力", () => {
           output: ["text"],
           example: { input: { text: "a  b" }, output: { text: "a b" } },
         })}\n\`\`\``,
-        "2026-01-01T00:00:05Z",
+        specNodeTime,
       ),
     ] as never);
     await flushPromises();
@@ -736,6 +766,34 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
     expect(pane.find("pre.workshop-code").exists()).toBe(false);
   });
 
+  it("切回第一个任务时，第二个任务的 Spec 不会覆盖它", async () => {
+    const firstRaw = JSON.stringify({ ...SKILL_SPEC, title: "第一个任务" });
+    const secondRaw = JSON.stringify({ ...SKILL_SPEC, title: "第二个任务" });
+    const first = makeTask("task-first", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      startedAt: "2026-01-01T00:00:00Z",
+    });
+    const second = makeTask("task-second", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      startAfterNodeId: "n1",
+      startedAt: "2026-01-01T00:00:10Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [first, second],
+      currentTaskId: "task-first",
+      chain: [
+        textNode("n1", specText(firstRaw), "2026-01-01T00:00:05Z"),
+        textNode("n2", specText(secondRaw), "2026-01-01T00:00:15Z"),
+      ],
+    });
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-spec-doc-head h4").text()).toBe("第一个任务");
+    expect(wrapper.find(".workshop-main-pane").text()).not.toContain("第二个任务");
+  });
+
   it("点「编辑」是表单而不是 JSON：改正文后发回的是拼好的 Spec，其余字段原样保留", async () => {
     const wrapper = await mountAtSpec();
     await wrapper
@@ -800,7 +858,7 @@ function chatEntry(seq: number, authorType: "human" | "agent", content: string) 
     seq,
     author: authorType === "human" ? "用户" : "ability-builder",
     author_type: authorType,
-    timestamp: 1_700_000_000 + seq,
+    timestamp: Date.parse("2026-01-01T00:00:00Z") / 1000 + seq,
     message_id: null,
     content,
     content_blocks: null,

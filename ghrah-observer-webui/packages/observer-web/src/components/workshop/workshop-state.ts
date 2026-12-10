@@ -14,6 +14,10 @@ export type WorkshopNodeState = "idle" | "done" | "active" | "waiting" | "failed
 export interface WorkshopTaskBoundary {
   startAfterNodeId: string | null;
   startedAt: string;
+  /** 下一个任务开始的边界节点；有它时当前任务只取到它（含）为止。 */
+  endAtNodeId?: string | null;
+  /** 下一个任务的创建时间；Room 投影没有节点身份，必须用时间切出结束边界。 */
+  endedAt?: string;
 }
 
 export interface WorkshopProgress {
@@ -146,9 +150,33 @@ export function nodesAfterBoundary(
 ): ActionNode[] {
   const ordered = sortActionNodes(nodes);
   const marker = boundary?.startAfterNodeId;
-  if (!marker) return ordered;
-  const index = ordered.findIndex((node) => node.id === marker);
-  return index >= 0 ? ordered.slice(index + 1) : [];
+  const startIndex = marker ? ordered.findIndex((node) => node.id === marker) : -1;
+  // start 标记因分页没加载到时不能返回空（Spec 会随翻页闪烁），也不能放开全部历史
+  // （旧任务的 Spec 会串进来）——退回纯时间过滤。时间过滤在两种情况下都是必须的兜底：
+  // 1. 标记节点缺失（分页中）；2. 点击「新建能力」时浏览器里的链是旧的，
+  //    startAfterNodeId 记的是过时的节点，标记之后、点击之前的旧任务尾巴会混进切片。
+  const startExclusive = marker && startIndex >= 0 ? startIndex + 1 : 0;
+  let endExclusive = ordered.length;
+  const endMarker = boundary?.endAtNodeId;
+  if (endMarker) {
+    // endAtNodeId 是下一个任务的 startAfterNodeId，也就是「本任务最后一个旧节点」，
+    // 所以这里含它本身；它之后的节点已经属于下一个任务的输入/执行历史。
+    const endIndex = ordered.findIndex((node) => node.id === endMarker);
+    if (endIndex >= 0) endExclusive = endIndex + 1;
+  }
+  const sliced = ordered.slice(startExclusive, endExclusive);
+  const startedMs = Date.parse(boundary?.startedAt ?? "");
+  const endedMs = Date.parse(boundary?.endedAt ?? "");
+  if (!Number.isFinite(startedMs) && !Number.isFinite(endedMs)) return sliced;
+  // 节点时间戳是「构造 Agent 回完话」的时间，必然晚于触发它的用户消息，更晚于任务创建
+  // 点击——所以 startedAt 过滤不会误杀本任务节点。timestamp 缺失/不可解析归 0：
+  // 起始侧放行（靠拓扑切片约束），结束侧排除（无法证明它属于本任务）。
+  return sliced.filter((node) => {
+    const ms = nodeTimeMs(node.timestamp);
+    if (Number.isFinite(startedMs) && ms > 0 && ms < startedMs) return false;
+    if (Number.isFinite(endedMs) && (ms === 0 || ms > endedMs)) return false;
+    return true;
+  });
 }
 
 function nodesAfterMarker(
@@ -174,6 +202,20 @@ function textOfMessage(message: { content_blocks?: readonly unknown[] }): string
 function roomTimeMs(timestamp: number | undefined): number {
   if (timestamp === undefined || !Number.isFinite(timestamp)) return 0;
   return timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
+}
+
+/** 判断一条 Room 投影消息是否落在任务边界内；缺时间戳的消息在有时界时不予采信。 */
+export function roomMessageWithinBoundary(
+  timestamp: number | undefined,
+  boundary: WorkshopTaskBoundary | null,
+): boolean {
+  if (!boundary) return true;
+  const ms = roomTimeMs(timestamp);
+  const startedMs = Date.parse(boundary.startedAt);
+  if (Number.isFinite(startedMs) && ms > 0 && ms < startedMs) return false;
+  const endedMs = Date.parse(boundary.endedAt ?? "");
+  if (Number.isFinite(endedMs) && (ms === 0 || ms > endedMs)) return false;
+  return true;
 }
 
 /** 节点时间戳是 ISO 字符串；缺失或不可解析时归 0，只影响跨源排序的相对位置。 */
@@ -260,7 +302,7 @@ export type SpecDocument =
       /** 输入输出例子，原样展示（JSON）。 */
       example: { input: string; output: string };
     }
-  | { view: "raw"; kind: "agent_template" };
+  | { view: "raw"; kind: "agent_template"; title: string };
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -312,7 +354,15 @@ export function specDocument(
       ],
     };
   }
-  if (kind === "agent_template") return { view: "raw", kind: "agent_template" };
+  if (kind === "agent_template") {
+    // 模板的标题在 metadata.title（Spec 就是 author_template 的 template 对象本身）。
+    const metadata = spec.metadata;
+    const title =
+      metadata && typeof metadata === "object" && !Array.isArray(metadata)
+        ? text((metadata as Record<string, unknown>).title)
+        : "";
+    return { view: "raw", kind: "agent_template", title };
+  }
   const tags = Array.isArray(spec.tags) ? spec.tags.map(String) : [];
   return {
     view: "document",
@@ -409,11 +459,14 @@ export function extractLatestSpec(
   nodes: readonly ActionNode[],
   messages: readonly WorkshopMessageInput[] = [],
   boundaryStartedAt = "",
+  boundaryEndedAt = "",
 ): SpecParseResult {
   // 节点正文与 Room 文本投影都可能是 Spec 载体：节点承载构造 Agent 的起草，
   // Room 承载用户回发的手改版。两边按统一时间戳（epoch 毫秒）排序后取时间上
   // 最后一份 ghrah-spec 代码块——只认节点会让用户编辑版永远被旧起草盖住。
-  const startedMs = Date.parse(boundaryStartedAt);
+  const boundary = boundaryStartedAt
+    ? { startAfterNodeId: null, startedAt: boundaryStartedAt, endedAt: boundaryEndedAt }
+    : null;
   const timed: { timeMs: number; text: string }[] = [];
   for (const node of nodes) {
     const timeMs = nodeTimeMs(node.timestamp);
@@ -424,14 +477,8 @@ export function extractLatestSpec(
     }
   }
   for (const message of messages) {
-    // 节点历史已由上游按任务边界裁剪；Room 投影覆盖全部历史，在这里按任务开始时间过滤。
-    if (
-      Number.isFinite(startedMs) &&
-      message.timestamp !== undefined &&
-      roomTimeMs(message.timestamp) < startedMs
-    ) {
-      continue;
-    }
+    // 节点历史已由上游按任务边界裁剪；Room 投影覆盖全部历史，在这里按任务开始/结束时间过滤。
+    if (!roomMessageWithinBoundary(message.timestamp, boundary)) continue;
     if (message.content) {
       timed.push({ timeMs: roomTimeMs(message.timestamp), text: message.content });
     }
@@ -582,7 +629,12 @@ export function deriveWorkshopState(input: DeriveWorkshopStateInput): DerivedWor
   const taskNodes = nodesAfterBoundary(orderedNodes, input.boundary);
   const effectiveNodes = nodesAfterMarker(taskNodes, input.progress.invalidateAfterNodeId);
   const events = collectEvents(effectiveNodes);
-  const spec = extractLatestSpec(taskNodes, input.messages ?? [], input.boundary?.startedAt ?? "");
+  const spec = extractLatestSpec(
+    taskNodes,
+    input.messages ?? [],
+    input.boundary?.startedAt ?? "",
+    input.boundary?.endedAt ?? "",
+  );
   const validation = validationSummary(events, kind);
   const artifacts = deriveArtifacts(events);
   const reviewComplete = completeReview(events);

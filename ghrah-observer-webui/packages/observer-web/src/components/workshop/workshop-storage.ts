@@ -12,6 +12,8 @@ export interface WorkshopTaskRecord {
   kind: WorkshopArtifactKind;
   startAfterNodeId: string | null;
   startedAt: string;
+  /** 下一条任务创建时写上的结束时间；还在进行的任务为 null。 */
+  endedAt: string | null;
   currentNode: WorkshopNodeKey;
   furthestNode: WorkshopNodeKey;
   specConfirmed: boolean;
@@ -122,6 +124,7 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
     kind: row.kind,
     startAfterNodeId: typeof row.startAfterNodeId === "string" ? row.startAfterNodeId : null,
     startedAt: typeof row.startedAt === "string" ? row.startedAt : new Date(0).toISOString(),
+    endedAt: typeof row.endedAt === "string" ? row.endedAt : null,
     currentNode: row.currentNode,
     furthestNode: row.furthestNode,
     specConfirmed: row.specConfirmed === true,
@@ -303,6 +306,7 @@ export function createTaskRecord(input: {
     kind: input.kind,
     startAfterNodeId: input.startAfterNodeId,
     startedAt: now,
+    endedAt: null,
     currentNode: "requirements",
     furthestNode: "requirements",
     specConfirmed: false,

@@ -226,7 +226,16 @@ describe("specDocument / applySpecEdits", () => {
     expect(specDocument({ metadata: {}, available_members: [] }, "agent_template")).toEqual({
       view: "raw",
       kind: "agent_template",
+      title: "",
     });
+  });
+
+  it("Agent 模板的标题从 metadata.title 读，记录列表靠它显示名字", () => {
+    const doc = specDocument(
+      { metadata: { title: "论文调研助手" }, available_members: [] },
+      "agent_template",
+    );
+    expect(doc.title).toBe("论文调研助手");
   });
 
   it("编辑后拼回 Spec：只覆盖改过的字段，其余键原样保留", () => {
@@ -337,6 +346,81 @@ describe("deriveWorkshopState", () => {
       kind: "skill",
     });
     expect(before.complete.requirements).toBe(false);
+  });
+
+  it("closes the task window at the next task boundary", () => {
+    const state = deriveWorkshopState({
+      nodes: [
+        node("1", null),
+        node("2", "1", [], specBlock("first-task")),
+        node("3", "2"),
+        node("4", "3", [], specBlock("second-task")),
+      ],
+      boundary: {
+        startAfterNodeId: "1",
+        startedAt: "2026-01-01T00:00:01Z",
+        endAtNodeId: "3",
+        endedAt: "2026-01-01T00:00:03.500Z",
+      },
+      progress,
+      kind: "skill",
+    });
+    expect(state.taskNodes.map((item) => item.id)).toEqual(["2", "3"]);
+    expect(state.spec.status).toBe("valid");
+    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("first-task");
+  });
+
+  it("drops the previous task's tail when startAfterNodeId was recorded from a stale chain", () => {
+    // 真机情形：点击「新建能力」时浏览器里的链还没刷新，startAfterNodeId 记的是旧节点 1；
+    // 旧任务的节点 2 在点击前已完成（00:00:02 < startedAt 00:00:05），不能混进新任务。
+    const state = deriveWorkshopState({
+      nodes: [
+        node("1", null),
+        node("2", "1", [], specBlock("previous-task")),
+        node("6", "2", [], specBlock("current-task")),
+      ],
+      boundary: { startAfterNodeId: "1", startedAt: "2026-01-01T00:00:05Z" },
+      progress,
+      kind: "skill",
+    });
+    expect(state.taskNodes.map((item) => item.id)).toEqual(["6"]);
+    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("current-task");
+  });
+
+  it("falls back to the time filter when the start marker is missing from paged history", () => {
+    // 分页还没翻到 startAfterNodeId（节点 0）时：任务不空也不串——
+    // 开始时间之前的旧节点被时间过滤掉，本任务节点正常保留。
+    const state = deriveWorkshopState({
+      nodes: [
+        node("2", "1", [], specBlock("previous-task")),
+        node("6", "2", [], specBlock("current-task")),
+      ],
+      boundary: { startAfterNodeId: "0", startedAt: "2026-01-01T00:00:05Z" },
+      progress,
+      kind: "skill",
+    });
+    expect(state.taskNodes.map((item) => item.id)).toEqual(["6"]);
+    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("current-task");
+  });
+
+  it("uses endedAt as a fallback when the ending node is missing from paged history", () => {
+    const state = deriveWorkshopState({
+      nodes: [
+        node("1", null),
+        node("2", "1", [], specBlock("first-task")),
+        node("4", "2", [], specBlock("late-or-next-task")),
+      ],
+      boundary: {
+        startAfterNodeId: "1",
+        startedAt: "2026-01-01T00:00:01Z",
+        endAtNodeId: "missing",
+        endedAt: "2026-01-01T00:00:03Z",
+      },
+      progress,
+      kind: "skill",
+    });
+    expect(state.taskNodes.map((item) => item.id)).toEqual(["2"]);
+    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("first-task");
   });
 
   it("uses the last validation result and marks retries failed", () => {
@@ -730,6 +814,22 @@ describe("extractLatestSpec time merge", () => {
     // 本用例只验证边界前的 Room 消息不参与。
     expect(result.status).toBe("valid");
     if (result.status === "valid") expect(result.value.title).toBe("node-version");
+  });
+
+  it("filters Room messages after the end boundary into the next task", () => {
+    const result = extractLatestSpec(
+      [node("2", null, [], specBlock("first-task"))],
+      [
+        {
+          content: specBlock("next-task-user-edit"),
+          timestamp: Date.parse("2026-01-01T00:00:06Z"),
+        },
+      ],
+      "2026-01-01T00:00:01Z",
+      "2026-01-01T00:00:05Z",
+    );
+    expect(result.status).toBe("valid");
+    if (result.status === "valid") expect(result.value.title).toBe("first-task");
   });
 });
 
