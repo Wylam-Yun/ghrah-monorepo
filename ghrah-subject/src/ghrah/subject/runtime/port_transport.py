@@ -577,18 +577,25 @@ class PortClusterHandle:
         if command in {"register_ability", "unregister_ability"}:
             return await self._dispatch_ability(command, agent_id, payload)
         if command == CommandType.AGENT_MOUNT_MEMBER.value:
-            return await self.mount_member(
-                agent_id,
-                str(payload.get("member") or ""),
-                str(payload.get("version") or ""),
-                bind=payload.get("bind", True) is not False,
-            )
+            # 这里只返回数据本身：外层 dispatch() 会统一包成
+            # {"success", "data", "error"} 回执。返回已经包好的回执会被套两层，
+            # 调用方从 data 里就读不到 status 了。
+            return (
+                await self.mount_member(
+                    agent_id,
+                    str(payload.get("member") or ""),
+                    str(payload.get("version") or ""),
+                    bind=payload.get("bind", True) is not False,
+                )
+            )["data"]
         if command == CommandType.AGENT_UNMOUNT_MEMBER.value:
-            return await self.unmount_member(
-                agent_id,
-                str(payload.get("member") or ""),
-                str(payload.get("version") or ""),
-            )
+            return (
+                await self.unmount_member(
+                    agent_id,
+                    str(payload.get("member") or ""),
+                    str(payload.get("version") or ""),
+                )
+            )["data"]
 
         raise ValueError(f"unsupported_command: {command}")
 

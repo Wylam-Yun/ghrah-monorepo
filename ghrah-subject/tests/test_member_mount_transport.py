@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ghrah.protocol.types import CommandType
@@ -223,3 +226,101 @@ def test_subject_unit_addresses_the_agent_by_id() -> None:
     """按 project_id + agent_id 稳定寻址，不按可重名的 name 解析。"""
     assert _TARGET_FIELDS[CommandType.AGENT_MOUNT_MEMBER.value] == ""
     assert _TARGET_FIELDS[CommandType.AGENT_UNMOUNT_MEMBER.value] == ""
+
+
+async def test_port_dispatch_does_not_double_wrap_the_receipt() -> None:
+    """按命令名派发时，回执只能有一层。
+
+    PortClusterHandle.dispatch() 会把 _dispatch_command 的返回值统一包成
+    {"success", "data", "error"}。里面的分支如果返回已经包好的回执，就会被套成
+    data.success / data.data，调用方从 data 里读不到 status。
+    2026-12-10 真机上构造 Agent 调 mount_member 拿到的 status 就是空串。
+    """
+    port = _Port()
+    handle = _port_handle(port)
+
+    mounted = await handle.dispatch(
+        "agent_mount_member",
+        {"agent_id": AGENT_ID, "member": MEMBER, "version": "0.2.0", "bind": False},
+    )
+    unmounted = await handle.dispatch(
+        "agent_unmount_member", {"agent_id": AGENT_ID, "member": MEMBER, "version": "0.2.0"}
+    )
+
+    assert mounted["success"] is True and "error" in mounted
+    assert mounted["data"] == {
+        "agent_id": AGENT_ID,
+        "member": MEMBER,
+        "status": "mounted",
+        "changed": True,
+    }
+    assert "success" not in mounted["data"], "回执被套了两层"
+    assert unmounted["data"]["status"] == "unmounted"
+
+
+async def test_tool_sees_the_status_through_the_real_dispatch_wrapper() -> None:
+    """构造 Agent 的工具经 PortClusterHandle.dispatch 拿到的 status 必须可读。
+
+    工具走的是「宿主命令端口 → ctx.serial → 命令单元 → handle.dispatch(命令名)」。
+    这里把真实的工具模块、真实的 PortClusterHandle.dispatch 包装、真实的
+    Core API 面串起来，中间不替身——之前端到端测试直接喂 CoreUnit 的回执，
+    绕过了 dispatch 包装，所以没发现回执被套了两层。
+    """
+    import importlib.util
+
+    from ghrah.protocol.views.core import AgentMemberView
+
+    repo = next(
+        parent
+        for parent in Path(__file__).resolve().parents
+        if (parent / "ghrah-subject" / "pyproject.toml").exists()
+    )
+    operations = (
+        repo / "ghrah-subject/src/ghrah/subject/shipped_abilities/ability_creator/operations"
+    )
+    sys.path.insert(0, str(operations))
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_op_mount_e2e", operations / "mount_member.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(operations))
+
+    class _Agents:
+        """协议端口的 agents：模拟 Core API 面，返回视图。"""
+
+        async def mount_member(
+            self, *, agent_id: str, member: str, version: str, bind: bool = True
+        ):
+            return AgentMemberView(agent_id=agent_id, member=member, status="mounted")
+
+    class _Port:
+        agents = _Agents()
+
+    handle = _port_handle(_Port())  # type: ignore[arg-type]
+
+    class _HostPort:
+        async def dispatch(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return await handle.dispatch(
+                command,
+                {
+                    "agent_id": payload["agent_id"],
+                    "member": payload["member"],
+                    "version": payload["version"],
+                    "bind": payload["bind"],
+                },
+            )
+
+    call = SimpleNamespace(
+        arguments={"agent_id": AGENT_ID, "member": MEMBER, "version": "0.2.0"},
+        identity=SimpleNamespace(project_id="p1", agent="builder"),
+    )
+    from ghrah.ability.execution.execution_services import HOST_COMMAND_PORT
+
+    result = await module.execute(call, {HOST_COMMAND_PORT: _HostPort()})
+
+    assert result.outcome.value == "success", result.data
+    assert result.data == {"status": "mounted", "member": MEMBER}
