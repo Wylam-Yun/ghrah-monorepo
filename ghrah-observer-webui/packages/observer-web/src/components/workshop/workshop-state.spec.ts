@@ -12,6 +12,7 @@ import {
   extractLatestSpec,
   isTerminalTurnStatus,
   matchedInstallApproval,
+  matchedTemplateApproval,
   nextPackageVersion,
   parseGhrahSpecTexts,
   parseTestCaseBlocks,
@@ -968,5 +969,37 @@ describe("turn attribution by opener text", () => {
         metadata: {},
       }),
     ).toBe("ab");
+  });
+});
+
+describe("matchedTemplateApproval", () => {
+  const base = {
+    promiseId: "p-1",
+    projectId: "proj-1",
+    agentId: "builder-1",
+    abilityName: "local.ability_creator.save_template",
+    toolArgs: {},
+  };
+  const expected = { projectId: "proj-1", builderAgentId: "builder-1", step: "save" as const };
+
+  it("构造 Agent 本人的 save_template 命中 save 步骤", () => {
+    expect(matchedTemplateApproval(base, expected)).toBe("p-1");
+  });
+
+  it("instantiate_agent 只命中 instantiate 步骤", () => {
+    const req = { ...base, abilityName: "local.ability_creator.instantiate_agent" };
+    expect(matchedTemplateApproval(req, { ...expected, step: "instantiate" })).toBe("p-1");
+    expect(matchedTemplateApproval(req, expected)).toBeNull();
+  });
+
+  it("其他 Agent / 其他项目 / 结尾碰巧相同的能力名都不算", () => {
+    expect(matchedTemplateApproval({ ...base, agentId: "other" }, expected)).toBeNull();
+    expect(matchedTemplateApproval({ ...base, projectId: "other" }, expected)).toBeNull();
+    expect(
+      matchedTemplateApproval({ ...base, abilityName: "x.force_save_template" }, expected),
+    ).toBeNull();
+    expect(matchedTemplateApproval({ ...base, abilityName: "save_template" }, expected)).toBe(
+      "p-1",
+    );
   });
 });

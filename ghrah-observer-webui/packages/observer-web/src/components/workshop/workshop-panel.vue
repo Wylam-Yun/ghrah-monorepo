@@ -54,6 +54,7 @@ import {
   deriveWorkshopState,
   isTerminalTurnStatus,
   matchedInstallApproval,
+  matchedTemplateApproval,
   parseGhrahSpecTexts,
   parseTestCaseTexts,
   parseTestCasesFile,
@@ -446,8 +447,9 @@ async function startTask(kind?: WorkshopArtifactKind) {
   const current = task.value;
   // 点了当前任务已选中的类型：什么都不做，不然会无声地丢掉进度。
   if (kind && current && current.kind === kind && !kindPending.value) return;
-  // 上一个任务还停在审阅页、正等安装审批：换任务后不再替用户批它的安装。
+  // 上一个任务还停在审阅页、正等审批：换任务后不再替用户批它的安装/保存/创建。
   awaitedInstallDraftId.value = null;
+  autoApproveTemplateSteps.value = { save: false, instantiate: false };
   const now = new Date().toISOString();
   // 点击只划边界：上一任务到此结束。第一句话必须由用户自己发，
   // 页面不再替用户说「我想做一个 Skill/Operation」，否则任务起点会被这句自动消息弄糊。
@@ -753,6 +755,13 @@ const hitlWaiting = computed(() => {
  */
 const awaitedInstallDraftId = ref<string | null>(null);
 
+/**
+ * Agent Template 链路的一步一次自动批准旗标：用户在审阅页点「保存并创建」时两格都置位，
+ * `save_template` 和 `instantiate_agent` 的审批各被页面代批一次后各自清除。
+ * 只放内存：刷新后用户没有「刚点过确认」这回事，不替他批任何请求。
+ */
+const autoApproveTemplateSteps = ref({ save: false, instantiate: false });
+
 async function confirmReviewAction() {
   if (!task.value) return;
   actionError.value = "";
@@ -762,7 +771,8 @@ async function confirmReviewAction() {
         actionError.value = t("workshop.errors.agentNameRequired");
         return;
       }
-      await sendWorkshopMessage("\u786e\u8ba4\u4fdd\u5b58");
+      autoApproveTemplateSteps.value = { save: true, instantiate: true };
+      await sendWorkshopMessage("确认保存");
     } else {
       const draftId = derived.value.artifacts.draftId;
       // 先记下要等的草稿再发消息：构造 Agent 可能在消息回执返回前就触发审批。
@@ -781,7 +791,9 @@ watch(
   () => {
     const current = builder.value;
     const awaitedDraftId = awaitedInstallDraftId.value;
-    if (!current || !awaitedDraftId) return;
+    const templatePending =
+      autoApproveTemplateSteps.value.save || autoApproveTemplateSteps.value.instantiate;
+    if (!current || (!awaitedDraftId && !templatePending)) return;
     for (const request of hitl.requests) {
       const promiseId = matchedInstallApproval(request, {
         projectId: props.projectId,
@@ -796,6 +808,26 @@ watch(
         actionError.value = error instanceof Error ? error.message : String(error);
       });
       return;
+    }
+    // Agent Template 链路：save_template / instantiate_agent 各代批一次（one-shot）。
+    if (task.value?.kind === "agent_template") {
+      const steps = autoApproveTemplateSteps.value;
+      for (const request of hitl.requests) {
+        for (const step of ["save", "instantiate"] as const) {
+          if (!steps[step]) continue;
+          const promiseId = matchedTemplateApproval(request, {
+            projectId: props.projectId,
+            builderAgentId: current.agentId,
+            step,
+          });
+          if (!promiseId) continue;
+          steps[step] = false;
+          observer.sendHitlResponse(promiseId, true).catch((error: unknown) => {
+            actionError.value = error instanceof Error ? error.message : String(error);
+          });
+          return;
+        }
+      }
     }
   },
 );

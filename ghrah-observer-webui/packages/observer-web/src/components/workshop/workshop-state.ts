@@ -742,6 +742,29 @@ export function matchedInstallApproval(
 }
 
 /**
+ * Agent Template 链路的保存/创建审批是否该由页面替用户批准。
+ *
+ * 与安装同理：用户在审阅页点「保存并创建」就是对这两个步骤的确认，构造 Agent 随后调
+ * `save_template` / `instantiate_agent` 时运行时照常发 HITL，页面替用户批准，
+ * 不必再各点一次审批条。两个步骤各批一次（one-shot），由调用方维护的旗标决定
+ * 哪一步还在等批准；旗标只放内存，刷新后不替用户批任何请求。
+ *
+ * 只认构造 Agent 本人发出的、能力名精确匹配（或点分隔后缀）的请求；
+ * `force_save_template` 这类结尾碰巧相同的不算。
+ */
+export function matchedTemplateApproval(
+  request: WorkshopHitlCandidate,
+  expected: { projectId: string; builderAgentId: string; step: "save" | "instantiate" },
+): string | null {
+  if (request.projectId !== expected.projectId) return null;
+  if (request.agentId !== expected.builderAgentId) return null;
+  const ability = request.abilityName;
+  const suffix = expected.step === "save" ? "save_template" : "instantiate_agent";
+  if (ability !== suffix && !ability.endsWith(`.${suffix}`)) return null;
+  return request.promiseId;
+}
+
+/**
  * 一条测试用例就是一段自然语言。用例本来多为口语描述（「帮我找近一年的论文，列 10 篇」），
  * 硬拆成 must_call / expected_output 这些字段并不增加信息，所以不再分列。
  *
