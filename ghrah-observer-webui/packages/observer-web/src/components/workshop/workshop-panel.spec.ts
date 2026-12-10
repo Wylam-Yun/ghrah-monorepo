@@ -21,6 +21,8 @@ const observerMock = vi.hoisted(() => ({
   joinRoom: vi.fn(),
   loadTranscript: vi.fn(),
   listAgents: vi.fn(),
+  memberMount: vi.fn(),
+  client: { value: null as null | object },
 }));
 vi.mock("@/composables/useObserver", () => ({
   useObserver: () => observerMock,
@@ -1078,5 +1080,168 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     expect(caseBoxes(wrapper)).toHaveLength(2);
     // 第二条是空的。
     expect(caseTexts(wrapper)[1]).toBe("");
+  });
+});
+
+describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () => {
+  const TESTAGENT = {
+    projectId: PROJECT_ID,
+    agentId: "test-1",
+    agentName: "testagent",
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+    observerMock.memberMount.mockReset().mockResolvedValue({ status: "mounted" });
+    observerMock.client.value = {
+      agent: () => ({ members: { mount: observerMock.memberMount } }),
+    };
+  });
+
+  /** 安装回执带 member_records 的链（两个成员）。 */
+  function chainWithMemberRecords() {
+    const nodes = installableChain(true) as Array<Record<string, unknown>>;
+    const last = { ...(nodes.at(-1) as Record<string, unknown>) };
+    last.action_results = [
+      {
+        ability_name: "local.ability_creator.install_package",
+        action_result: {
+          outcome: "success",
+          data: {
+            full_name: "demo.x",
+            version: "0.1.0",
+            already_installed: false,
+            member_records: [
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.hello-check",
+                type: "skill",
+                version: "0.1.0",
+              },
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.helper",
+                type: "operation",
+                version: "0.1.0",
+              },
+            ],
+          },
+          next_action_hint: null,
+        },
+      },
+    ];
+    return [...nodes.slice(0, -1), last];
+  }
+
+  async function mountWithEnv() {
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords(),
+    });
+    // mountPanel 只登记构造 Agent；补上 testagent 让 testTarget 能解析出来。
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("点「把产物挂载到测试 Agent」：页面直接对每个成员调 member.mount，不发聊天消息", async () => {
+    const wrapper = await mountWithEnv();
+    const button = wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!;
+    expect(button).toBeTruthy();
+    await button.trigger("click");
+    await flushPromises();
+
+    expect(observerMock.memberMount).toHaveBeenCalledTimes(2);
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+    // 直挂不向构造 Agent 发任何消息。
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    // 回执写进快照，刷新不丢。
+    const snaps = JSON.parse(
+      Object.keys(localStorage)
+        .filter((k) => k.endsWith(":snapshots"))
+        .map((k) => localStorage.getItem(k))[0] ?? "{}",
+    );
+    expect(snaps["cur-1"].envMounts).toHaveLength(2);
+    expect(snaps["cur-1"].envMounts[0]).toMatchObject({
+      member: "demo.x.hello-check",
+      version: "0.1.0",
+      status: "mounted",
+    });
+    // 全部成员挂载成功后显示就绪。
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+  });
+
+  it("部分成员挂载失败：状态里标出错误，不就绪，但成功成员的回报仍然保留", async () => {
+    observerMock.memberMount
+      .mockResolvedValueOnce({ status: "mounted" })
+      .mockRejectedValueOnce(new Error("agent_busy: target agent is busy"));
+    const wrapper = await mountWithEnv();
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(false);
+    expect(wrapper.text()).toContain("agent_busy");
+    const snaps = JSON.parse(
+      Object.keys(localStorage)
+        .filter((k) => k.endsWith(":snapshots"))
+        .map((k) => localStorage.getItem(k))[0] ?? "{}",
+    );
+    const mounts = snaps["cur-1"].envMounts;
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.hello-check").status).toBe(
+      "mounted",
+    );
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.helper").status).toBe(
+      "error",
+    );
+  });
+
+  it("快照里已有成功回执时进页面就显示就绪，不用重新挂载", async () => {
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        envMounts: [
+          { member: "demo.x.hello-check", version: "0.1.0", status: "already_mounted", error: "", at: "" },
+          { member: "demo.x.helper", version: "0.1.0", status: "mounted", error: "", at: "" },
+        ],
+      },
+    };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords(),
+      snapshots: stored,
+    });
+    await flushPromises();
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+    expect(wrapper.text()).toContain("already_mounted");
   });
 });

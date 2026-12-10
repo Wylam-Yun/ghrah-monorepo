@@ -75,6 +75,7 @@ import {
   saveWorkshopSnapshots,
   saveWorkshopTasks,
   upsertWorkshopTask,
+  type WorkshopEnvMount,
   type WorkshopSnapshotMap,
   type WorkshopSpecSnapshot,
   type WorkshopTaskIndex,
@@ -880,47 +881,123 @@ const showEnvPrepareHint = computed(
   () => task.value !== null && task.value.kind !== "agent_template",
 );
 
-function artifactMemberNames(): string[] {
+/** 本次产物要挂载的成员与版本：安装回执的 member_records 是权威（含版本），
+ * 没有回执时按 authoredFiles 的成员名 + 包装版本兜底。 */
+function artifactMemberRecords(): Array<{ member: string; version: string }> {
   const install = derived.value.artifacts.install;
   const records = Array.isArray(install?.member_records) ? install.member_records : [];
-  const fromReceipt = records
-    .map((record) => (record as { member?: unknown }).member)
-    .filter((member): member is string => typeof member === "string" && member.length > 0);
-  if (fromReceipt.length > 0) return [...new Set(fromReceipt)];
+  const pairs = records
+    .map((record) => {
+      const row = record as { member?: unknown; version?: unknown };
+      return typeof row.member === "string" && typeof row.version === "string"
+        ? { member: row.member, version: row.version }
+        : null;
+    })
+    .filter((pair): pair is { member: string; version: string } => pair !== null);
+  if (pairs.length > 0) {
+    const seen = new Map<string, { member: string; version: string }>();
+    for (const pair of pairs) seen.set(pair.member, pair);
+    return [...seen.values()];
+  }
+  const fallbackVersion =
+    typeof install?.version === "string" ? install.version : (packageInfo.value?.version ?? "");
   return [
     ...new Set(derived.value.artifacts.authoredFiles.map((item) => item.member).filter(Boolean)),
-  ];
-}
-
-function prepareEnvMessage(): string {
-  const kindLabel = task.value?.kind === "operation" ? "Operation" : "Skill";
-  const info = packageInfo.value;
-  const pkg =
-    info?.namespace && info.name
-      ? `${info.namespace}.${info.name}@${info.version ?? "?"}`
-      : "\uFF08\u5305\u4fe1\u606f\u672a\u77e5\uFF09";
-  const members = artifactMemberNames().join("\u3001") || "\uFF08\u672a\u77e5\u6210\u5458\uFF09";
-  const agentName = testTarget.value?.agentName ?? "";
-  if (agentName) {
-    return `\u8bf7\u5e2e\u6211\u51c6\u5907\u6d4b\u8bd5\u73af\u5883\uff1a\u672c\u6b21\u4ea7\u7269\u662f ${kindLabel}\uff0c\u5305 ${pkg}\uff0c\u6210\u5458 ${members}\u3002\u8bf7\u628a\u8fd9\u4e9b\u6210\u5458\u52a0\u8f7d\u8fdb\u6d4b\u8bd5 Agent\u300c${agentName}\u300d\u7684\u6a21\u677f\uff08\u7528 update_template\uff09\uff0c\u518d\u7528 recreate_agent \u91cd\u5efa\u6d4b\u8bd5 Agent\uff0c\u5b8c\u6210\u540e\u544a\u8bc9\u6211\u3002`;
-  }
-  return `\u8bf7\u5e2e\u6211\u51c6\u5907\u6d4b\u8bd5\u73af\u5883\uff1a\u672c\u6b21\u4ea7\u7269\u662f ${kindLabel}\uff0c\u5305 ${pkg}\uff0c\u6210\u5458 ${members}\u3002\u5f53\u524d\u9879\u76ee\u91cc\u8fd8\u6ca1\u6709\u627e\u5230\u6d4b\u8bd5 Agent\uff0c\u8bf7\u5148\u5e2e\u6211\u521b\u5efa\u4e00\u4e2a\u540d\u4e3a testagent \u7684\u6d4b\u8bd5 Agent\uff0c\u628a\u8fd9\u4e9b\u6210\u5458\u52a0\u8f7d\u8fdb\u5b83\u7684\u6a21\u677f\uff08\u7528 update_template\uff09\u5e76\u91cd\u5efa\uff08\u7528 recreate_agent\uff09\uff0c\u5b8c\u6210\u540e\u544a\u8bc9\u6211\u3002`;
+  ].map((member) => ({ member, version: fallbackVersion }));
 }
 
 const prepareEnvBusy = ref(false);
 
+/**
+ * 准备测试环境：页面作为中控直接把本次产物的成员挂载到测试 Agent 上。
+ * 不经构造 Agent 代挂——实体操作是用户自己的命令通道，点击按钮即授权，
+ * 没有模型参与也就没有「它到底挂没挂」的确认问题。挂载是幂等的
+ * （已挂过回 already_mounted），重复点击安全；agent_busy 时提示用户稍后再点。
+ */
 async function prepareTestEnv() {
   if (prepareEnvBusy.value) return;
+  const target = testTarget.value;
+  const members = artifactMemberRecords();
+  if (!target || members.length === 0) {
+    actionError.value = t("workshop.testing.envNoTarget");
+    return;
+  }
+  const client = observer.client.value;
+  if (!client) {
+    actionError.value = t("workshop.errors.noRoom");
+    return;
+  }
   prepareEnvBusy.value = true;
   actionError.value = "";
+  const results: WorkshopEnvMount[] = [];
+  const failures: string[] = [];
   try {
-    await sendWorkshopMessage(prepareEnvMessage());
-  } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    for (const item of members) {
+      try {
+        const receipt = await client
+          .agent(target.projectId, target.agentId)
+          .members.mount(item.member, item.version);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: typeof receipt.status === "string" ? receipt.status : "unknown",
+          error: "",
+          at: new Date().toISOString(),
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: "error",
+          error: message,
+          at: new Date().toISOString(),
+        });
+        failures.push(`${item.member}: ${message}`);
+      }
+    }
+    // 按 member 去重写入快照：同成员的旧记录被本次覆盖，刷新页面后状态还在。
+    const snap = taskSnapshots();
+    if (snap) {
+      const rest = snap.envMounts.filter(
+        (old) => !results.some((item) => item.member === old.member),
+      );
+      snap.envMounts = [...rest, ...results];
+      persistSnapshots();
+    }
+    if (failures.length > 0) {
+      actionError.value = t("workshop.testing.envMountFailed", {
+        detail: failures.join("; "),
+      });
+    }
   } finally {
     prepareEnvBusy.value = false;
   }
 }
+
+/** 本次产物成员在测试 Agent 上的挂载状态（取自快照回执）。 */
+const envMounts = computed(() => {
+  const id = task.value?.taskId;
+  return id ? (snapshots.value[id]?.envMounts ?? []) : [];
+});
+
+/** 成员全名去掉包前缀的短名，列表里给人看。 */
+function shortMemberName(member: string): string {
+  return member.split(".").at(-1) ?? member;
+}
+
+/** 环境是否就绪：每个待挂成员都有成功回执（mounted/already_mounted/mounted_unbound）。 */
+const envReady = computed(() => {
+  const members = artifactMemberRecords();
+  if (members.length === 0) return false;
+  const ok = new Set(["mounted", "already_mounted", "mounted_unbound"]);
+  return members.every((item) => {
+    const receipt = envMounts.value.find(
+      (mount) => mount.member === item.member && mount.version === item.version,
+    );
+    return receipt !== undefined && receipt.error === "" && ok.has(receipt.status);
+  });
+});
 
 function addCase() {
   const added: WorkshopTestCase = {
@@ -1562,7 +1639,23 @@ onMounted(loadLocalState);
                   }}</UiButton>
                 </header>
                 <div v-if="showEnvPrepareHint" class="workshop-env-warning" role="note">
-                  <p>{{ t("workshop.testing.envWarning") }}</p>
+                  <div class="workshop-env-status">
+                    <p v-if="envReady" class="workshop-env-ready">
+                      {{ t("workshop.testing.envReady") }}
+                    </p>
+                    <p v-else>{{ t("workshop.testing.envWarning") }}</p>
+                    <ul v-if="envMounts.length > 0" class="workshop-env-mounts">
+                      <li
+                        v-for="mount in envMounts"
+                        :key="mount.member"
+                        :class="{ 'workshop-env-mount-error': mount.error !== '' }"
+                      >
+                        <code>{{ shortMemberName(mount.member) }}@{{ mount.version }}</code>
+                        <span v-if="mount.error">{{ mount.error }}</span>
+                        <span v-else>{{ mount.status }}</span>
+                      </li>
+                    </ul>
+                  </div>
                   <UiButton
                     size="xs"
                     variant="secondary"
@@ -2299,6 +2392,35 @@ onMounted(loadLocalState);
   border-radius: var(--radius-md);
   color: var(--color-warn);
   flex-wrap: wrap;
+}
+
+.workshop-env-status {
+  display: grid;
+  gap: var(--spacing-1);
+  min-width: 0;
+}
+
+.workshop-env-ready {
+  color: var(--color-success);
+}
+
+.workshop-env-mounts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-1) var(--spacing-3);
+}
+
+.workshop-env-mounts li {
+  display: inline-flex;
+  gap: var(--spacing-1);
+  align-items: baseline;
+}
+
+.workshop-env-mount-error {
+  color: var(--color-danger);
 }
 
 .workshop-env-warning p {

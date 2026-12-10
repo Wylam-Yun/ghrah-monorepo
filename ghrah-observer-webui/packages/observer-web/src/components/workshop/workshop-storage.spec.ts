@@ -212,6 +212,7 @@ describe("workshop snapshot storage", () => {
         installReceipts: [],
         templateVersions: [],
         testRounds: [],
+        envMounts: [],
         delivery: null,
       },
       t2: {
@@ -222,6 +223,7 @@ describe("workshop snapshot storage", () => {
         installReceipts: [{ full_name: "demo.x", version: "0.1.0" }],
         templateVersions: [],
         testRounds: [],
+        envMounts: [],
         delivery: null,
       },
     };

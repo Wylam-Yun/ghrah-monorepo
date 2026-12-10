@@ -507,10 +507,14 @@ export default {
       trace: "被测 Agent 的执行过程",
       noTrace: "跑完或点一条已运行的用例，这里显示它的执行过程。",
       skipWarning: "还没有测试用例，确认不测试直接交付？",
-      envWarning:
-        "被测 Agent 必须先加载新产物，否则测的是旧产物。请在聊天里让构造 Agent 把它加载进测试 Agent。",
-      prepareEnv: "请构造 Agent 准备测试环境",
-      preparingEnv: "正在发送…",
+      envWarning: "被测 Agent 必须先加载新产物，否则测的是旧产物。",
+      prepareEnv: "把产物挂载到测试 Agent",
+      preparingEnv: "正在挂载…",
+      envReady: "测试环境已就绪：全部成员已挂载。",
+      envNotReady: "尚未挂载",
+      envMounted: "已挂载",
+      envMountFailed: "部分成员挂载失败：{detail}",
+      envNoTarget: "没有找到测试 Agent 或产物成员，无法准备环境。",
       fileErrors: {
         "empty-file": "文件是空的。",
         "json-shape": "JSON 须是数组，或带 cases 数组的对象。",

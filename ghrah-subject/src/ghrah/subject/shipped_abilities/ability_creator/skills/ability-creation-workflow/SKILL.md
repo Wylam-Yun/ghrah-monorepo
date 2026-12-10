@@ -398,7 +398,7 @@ available_members: [ ...成员引用数组... ]
 用例由前端以用户身份逐条发给被测对象，你**不替前端发**。被测对象：
 
 - **Agent Template 产物**：刚创建的业务 Agent 本身。
-- **Skill / Operation**：加载了该成员的测试 Agent。如果还没有，用 `mount_member` 把它挂载到测试 Agent 上（`agent_id` 填测试 Agent 的 id，`member` 和 `version` 用安装结果里的）。**挂载不重启、不换 agent_id、对话不丢，下一轮就能用**；不要为了加载成员去改模板或重建 Agent。
+- **Skill / Operation**：加载了该成员的测试 Agent。**挂载由前端页面直接完成**（用户在环境测试页点「把产物挂载到测试 Agent」，页面走实体操作通道挂载，不经过你），你不要主动替页面挂。只有用户在聊天里明确要求你挂、或测试 Agent 还不存在需要先创建时，你才用 `mount_member`（`agent_id` 填测试 Agent 的 id，`member` 和 `version` 用安装结果里的）。**挂载不重启、不换 agent_id、对话不丢，下一轮就能用**；不要为了加载成员去改模板或重建 Agent。
 
 **页面不自动判通过或失败，结论由用户自己看执行过程下。** 前端不会再把用例编号发给你让你逐条判定，你也不用主动出判定报告。
 

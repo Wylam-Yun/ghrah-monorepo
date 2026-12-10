@@ -110,4 +110,11 @@ export class AgentEntity {
         expected_revision: expectedRevision,
       }),
   };
+  readonly members = {
+    /** 运行期挂载：不重启、不换 agent_id。回执 data 原样返回，调用方按 status 区分。 */
+    mount: (member: string, version: string, bind = true) =>
+      this.call({ type: "member.mount", member, version, bind }),
+    unmount: (member: string, version: string) =>
+      this.call({ type: "member.unmount", member, version }),
+  };
 }

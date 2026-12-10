@@ -78,9 +78,11 @@ export const BUILDER_OPERATION_KEYS = [
   "create_draft",
   "install_package",
   "instantiate_agent",
+  "mount_member",
   "read_trace",
   "recreate_agent",
   "save_template",
+  "unmount_member",
   "update_template",
   "validate_artifact",
 ] as const;

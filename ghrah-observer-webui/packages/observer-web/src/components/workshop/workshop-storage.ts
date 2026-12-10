@@ -65,6 +65,15 @@ export interface WorkshopTestRoundSnapshot {
   cases: WorkshopTestCase[];
 }
 
+/** 一次环境准备挂载的结果：member+version 与底层回执 status（mounted/already_mounted 等）。 */
+export interface WorkshopEnvMount {
+  member: string;
+  version: string;
+  status: string;
+  error: string;
+  at: string;
+}
+
 export interface WorkshopTaskSnapshots {
   taskId: string;
   specVersions: WorkshopSpecSnapshot[];
@@ -73,6 +82,8 @@ export interface WorkshopTaskSnapshots {
   installReceipts: Record<string, unknown>[];
   templateVersions: Record<string, unknown>[];
   testRounds: WorkshopTestRoundSnapshot[];
+  /** 环境准备的挂载回执（按 member 去重，最新一条覆盖同成员旧记录）。 */
+  envMounts: WorkshopEnvMount[];
   delivery: Record<string, unknown> | null;
 }
 
@@ -167,6 +178,7 @@ export function blankTaskSnapshots(taskId: string): WorkshopTaskSnapshots {
     installReceipts: [],
     templateVersions: [],
     testRounds: [],
+    envMounts: [],
     delivery: null,
   };
 }
@@ -197,6 +209,7 @@ function parseSnapshots(value: unknown): WorkshopSnapshotMap {
       testRounds: Array.isArray(row.testRounds)
         ? (row.testRounds as WorkshopTestRoundSnapshot[])
         : [],
+      envMounts: Array.isArray(row.envMounts) ? (row.envMounts as WorkshopEnvMount[]) : [],
       delivery:
         row.delivery && typeof row.delivery === "object" && !Array.isArray(row.delivery)
           ? (row.delivery as Record<string, unknown>)

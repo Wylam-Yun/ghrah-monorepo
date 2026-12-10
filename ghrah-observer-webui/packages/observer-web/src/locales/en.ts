@@ -531,9 +531,14 @@ export default {
       noTrace: "Run the cases, or click a case that has run, to see its trace.",
       skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
-        "The agent under test must load the new artifact first, otherwise you are testing the old one. Ask the builder agent in the chat to load it into the test agent.",
-      prepareEnv: "Ask the builder to prepare the test environment",
-      preparingEnv: "Sending…",
+        "The agent under test must load the new artifact first, otherwise you are testing the old one.",
+      prepareEnv: "Mount artifact to test agent",
+      preparingEnv: "Mounting…",
+      envReady: "Test environment is ready: all members are mounted.",
+      envNotReady: "Not mounted yet",
+      envMounted: "mounted",
+      envMountFailed: "Some members failed to mount: {detail}",
+      envNoTarget: "No test agent or artifact members found — cannot prepare the environment.",
       fileErrors: {
         "empty-file": "The file is empty.",
         "json-shape": "JSON must be an array, or an object with a cases array.",
