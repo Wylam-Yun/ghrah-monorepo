@@ -478,7 +478,7 @@ export default {
       importChat: "Import from chat",
       upload: "Upload JSON/CSV",
       formatHint:
-        "JSON: array or { cases: [...] }; CSV headers: input,must_call,forbid_call,expected_output,reply_requirement. Use semicolons for lists in CSV.",
+        "JSON: array or {'{'} cases: [...] {'}'}; CSV headers: input,must_call,forbid_call,expected_output,reply_requirement. Use semicolons for lists in CSV.",
       empty: "No test cases yet.",
       input: "Case input",
       mustCall: "Must call operations",

@@ -455,7 +455,7 @@ export default {
       importChat: "从聊天导入",
       upload: "上传 JSON/CSV",
       formatHint:
-        "JSON 支持数组或 { cases: [...] }；CSV 表头：input,must_call,forbid_call,expected_output,reply_requirement。CSV 列表用分号分隔。",
+        "JSON 支持数组或 {'{'} cases: [...] {'}'}；CSV 表头：input,must_call,forbid_call,expected_output,reply_requirement。CSV 列表用分号分隔。",
       empty: "还没有测试用例。",
       input: "用例输入",
       mustCall: "必须调用的 Operation",
