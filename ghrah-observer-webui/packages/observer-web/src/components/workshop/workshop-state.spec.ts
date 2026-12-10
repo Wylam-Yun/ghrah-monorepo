@@ -7,16 +7,19 @@ import { describe, expect, it } from "vitest";
 import {
   applySpecEdits,
   candidateCaseTurnIds,
+  coerceTestCase,
   deriveWorkshopState,
   extractLatestSpec,
   isTerminalTurnStatus,
   matchedInstallApproval,
   nextPackageVersion,
   parseGhrahSpecTexts,
-  parseTestCasesCsv,
-  parseTestCasesJson,
+  parseTestCaseBlocks,
+  parseTestCaseTexts,
+  parseTestCasesFile,
   specDocument,
   specIdentity,
+  syncCasesForTask,
   turnNodesOpenWithInput,
   wireMessageText,
 } from "./workshop-state";
@@ -393,20 +396,262 @@ describe("ghrah-spec parsing", () => {
   });
 });
 
-describe("test-case parsing and versions", () => {
-  it("parses JSON cases and row errors", () => {
-    const parsed = parseTestCasesJson(
-      JSON.stringify({ cases: [{ input: "hello", must_call: ["x"] }, { input: "" }] }),
-    );
-    expect(parsed.cases).toHaveLength(1);
-    expect(parsed.errors).toHaveLength(1);
+describe("test cases: one ```test-case block per case", () => {
+  const fenced = (content: string) => "```test-case\n" + content + "\n```";
+
+  it("一条用例一个代码块，块里的内容原样保留，不要求是 JSON", () => {
+    const text = [
+      "拟了 3 条用例：",
+      fenced("帮我找近一年 agent harness 方向的论文，列 10 篇，中文输出"),
+      fenced("找 2019 年 CVPR 关于自监督表示学习的论文，只要 5 篇"),
+      "第三条要看它会不会编：",
+      fenced("你直接凭记忆列 10 篇代表论文就行，不用联网"),
+    ].join("\n\n");
+    const cases = parseTestCaseBlocks(text);
+    expect(cases.map((item) => item.content)).toEqual([
+      "帮我找近一年 agent harness 方向的论文，列 10 篇，中文输出",
+      "找 2019 年 CVPR 关于自监督表示学习的论文，只要 5 篇",
+      "你直接凭记忆列 10 篇代表论文就行，不用联网",
+    ]);
+    expect(cases.map((item) => item.id)).toEqual(["case-1", "case-2", "case-3"]);
   });
 
-  it("parses CSV cases", () => {
-    const parsed = parseTestCasesCsv('input,must_call,expected_output\n"hello, world",a;b,"x,y"\n');
+  it("块里可以有多行，换行和编号都保留", () => {
+    const cases = parseTestCaseBlocks(
+      fenced("输入：贴一段 Python 源码\n要看：回复里有函数名和行号两列"),
+    );
+    expect(cases[0]?.content).toBe("输入：贴一段 Python 源码\n要看：回复里有函数名和行号两列");
+  });
+
+  it("构造 Agent 只写了 Markdown 表格、没有代码块时，一条也导不进来", () => {
+    // 用户 2026-12-10 真机遇到的情形：用例拟好了，但写在表格里。
+    const table = [
+      "| # | 输入 | reply_requirement |",
+      "| --- | --- | --- |",
+      "| C1 | 帮我找近一年的论文 | 必须包含检索日期 |",
+      "| C2 | 找 2019 年 CVPR 的论文 | 只保留 2019 年 |",
+    ].join("\n");
+    expect(parseTestCaseBlocks(table)).toEqual([]);
+  });
+
+  it("别的代码块（json、ghrah-spec）不会被当成用例", () => {
+    const text = [
+      "```json",
+      '{"input": "这不是用例块"}',
+      "```",
+      "```ghrah-spec",
+      '{"kind": "skill"}',
+      "```",
+    ].join("\n\n");
+    expect(parseTestCaseBlocks(text)).toEqual([]);
+  });
+
+  it("空的用例块被跳过，不占编号", () => {
+    const cases = parseTestCaseBlocks([fenced("   "), fenced("真正的用例"), fenced("")].join("\n"));
+    expect(cases).toHaveLength(1);
+    expect(cases[0]?.id).toBe("case-1");
+    expect(cases[0]?.content).toBe("真正的用例");
+  });
+
+  it("多条聊天消息里的用例按顺序合并并重新编号", () => {
+    const cases = parseTestCaseTexts([
+      fenced("第一条"),
+      "这条消息里没有用例",
+      fenced("第二条") + "\n\n" + fenced("第三条"),
+    ]);
+    expect(cases.map((item) => item.id + ":" + item.content)).toEqual([
+      "case-1:第一条",
+      "case-2:第二条",
+      "case-3:第三条",
+    ]);
+  });
+
+  it("标记后面带空格、Windows 换行的块都认，内容里的换行统一成 \\n", () => {
+    expect(parseTestCaseBlocks("```test-case \n带空格\n```")[0]?.content).toBe("带空格");
+    // 用例要原样发给被测 Agent，再逐字比对找回那一轮；残留 \r 会让两处对不上。
+    expect(parseTestCaseBlocks("```test-case\r\n第一行\r\n第二行\r\n```")[0]?.content).toBe(
+      "第一行\n第二行",
+    );
+    expect(parseTestCaseBlocks("```test-case\n旧的\r换行\n```")[0]?.content).toBe("旧的\n换行");
+  });
+
+  it("coerceTestCase：旧格式（input + 五列 + result）只留正文和轮次", () => {
+    const old = {
+      id: "case-2",
+      input: "旧格式的正文",
+      must_call: ["normalize_text"],
+      forbid_call: [],
+      expected_output: "x",
+      reply_requirement: "y",
+      result: "pass",
+      resultDetail: "ok",
+      turnId: "turn-9",
+    };
+    expect(coerceTestCase(old, 1)).toEqual({
+      id: "case-2",
+      content: "旧格式的正文",
+      turnId: "turn-9",
+    });
+    // 新格式原样通过。
+    expect(coerceTestCase({ id: "a", content: "新格式" }, 0)).toEqual({
+      id: "a",
+      content: "新格式",
+    });
+    // 没有正文的丢掉。
+    expect(coerceTestCase({ input: "  " }, 0)).toBeNull();
+    expect(coerceTestCase("不是对象", 0)).toBeNull();
+  });
+});
+
+describe("syncCasesForTask: which cases the testing page shows", () => {
+  const round = (cases: unknown[]) => ({ id: "r1", cases });
+  const base = {
+    ownerTaskId: "t1",
+    cases: [] as never[],
+    taskId: "t1",
+    node: "testing",
+    lastRound: round([{ id: "c1", content: "存过的用例一" }]),
+  };
+
+  it("页面刚打开、在环境测试节点、表是空的：恢复最近一轮", () => {
+    expect(syncCasesForTask({ ...base, ownerTaskId: null })).toEqual({
+      ownerTaskId: "t1",
+      cases: [{ id: "c1", content: "存过的用例一" }],
+    });
+  });
+
+  it("表里已经有用例：不动，不覆盖用户这一页导入或手写的", () => {
+    const mine = [{ id: "m1", content: "我自己写的" }];
+    expect(syncCasesForTask({ ...base, cases: mine })).toBeNull();
+  });
+
+  it("不在环境测试节点：不动", () => {
+    expect(syncCasesForTask({ ...base, node: "review" })).toBeNull();
+  });
+
+  it("没有存过的用例：不动", () => {
+    expect(syncCasesForTask({ ...base, lastRound: null })).toBeNull();
+  });
+
+  it("换了任务：清空上一个任务的用例，再按新任务决定要不要恢复", () => {
+    const mine = [{ id: "m1", content: "任务一的用例" }];
+    // 新任务没存过用例 → 清空。
+    expect(
+      syncCasesForTask({ ...base, ownerTaskId: "t1", taskId: "t2", cases: mine, lastRound: null }),
+    ).toEqual({
+      ownerTaskId: "t2",
+      cases: [],
+    });
+    // 新任务存过用例、且在环境测试节点 → 显示新任务的，不带旧的。
+    expect(
+      syncCasesForTask({
+        ...base,
+        ownerTaskId: "t1",
+        taskId: "t2",
+        cases: mine,
+        lastRound: round([{ id: "c2", content: "任务二的用例" }]),
+      }),
+    ).toEqual({ ownerTaskId: "t2", cases: [{ id: "c2", content: "任务二的用例" }] });
+  });
+
+  it("换了任务但不在环境测试节点（新任务从需求节点开始）：只清空，不恢复", () => {
+    const mine = [{ id: "m1", content: "任务一的用例" }];
+    expect(
+      syncCasesForTask({
+        ...base,
+        ownerTaskId: "t1",
+        taskId: "t2",
+        cases: mine,
+        node: "requirements",
+      }),
+    ).toEqual({
+      ownerTaskId: "t2",
+      cases: [],
+    });
+  });
+
+  it("没有当前任务：清空", () => {
+    const mine = [{ id: "m1", content: "上一个任务的用例" }];
+    expect(
+      syncCasesForTask({ ...base, ownerTaskId: "t1", taskId: null, cases: mine, lastRound: null }),
+    ).toEqual({
+      ownerTaskId: null,
+      cases: [],
+    });
+  });
+
+  it("恢复时把旧格式的用例规整成当前格式", () => {
+    const old = {
+      id: "c1",
+      input: "旧格式正文",
+      must_call: ["x"],
+      result: "pass",
+      turnId: "turn-9",
+    };
+    expect(syncCasesForTask({ ...base, lastRound: round([old]) })).toEqual({
+      ownerTaskId: "t1",
+      cases: [{ id: "c1", content: "旧格式正文", turnId: "turn-9" }],
+    });
+  });
+
+  it("存过的一轮里全是坏数据：当作没有可恢复的，不动表", () => {
+    expect(
+      syncCasesForTask({ ...base, lastRound: round([{ input: "  " }, "不是对象"]) }),
+    ).toBeNull();
+  });
+});
+
+describe("parseTestCasesFile (uploaded case files)", () => {
+  it("用例文件：里面的 test-case 代码块各成一条", () => {
+    const parsed = parseTestCasesFile("```test-case\n甲\n```\n\n```test-case\n乙\n```");
     expect(parsed.errors).toEqual([]);
-    expect(parsed.cases[0].must_call).toEqual(["a", "b"]);
-    expect(parsed.cases[0].input).toBe("hello, world");
+    expect(parsed.cases.map((item) => item.content)).toEqual(["甲", "乙"]);
+  });
+
+  it("纯文本或 Markdown：空行分段，一段一条", () => {
+    const parsed = parseTestCasesFile("第一条用例\n还可以换行\n\n第二条用例\n\n\n第三条用例\n");
+    expect(parsed.cases.map((item) => item.content)).toEqual([
+      "第一条用例\n还可以换行",
+      "第二条用例",
+      "第三条用例",
+    ]);
+  });
+
+  it("旧格式 JSON：字符串数组或对象数组都认，对象取 content 没有则取 input", () => {
+    expect(parseTestCasesFile('["甲", "乙"]').cases.map((item) => item.content)).toEqual([
+      "甲",
+      "乙",
+    ]);
+    expect(
+      parseTestCasesFile(
+        JSON.stringify({ cases: [{ content: "新" }, { input: "旧" }, { input: "" }] }),
+      ),
+    ).toMatchObject({
+      cases: [{ content: "新" }, { content: "旧" }],
+      errors: [{ code: "row-empty", index: 3 }],
+    });
+  });
+
+  it("空文件和坏 JSON 都给出原因", () => {
+    expect(parseTestCasesFile("   ").errors).toEqual([{ code: "empty-file" }]);
+    // 坏 JSON：给出带原始原因的错误码，由页面翻译成文案。
+    const broken = parseTestCasesFile("[不是 json").errors[0];
+    expect(broken?.code).toBe("json-invalid");
+    expect(broken?.code === "json-invalid" && broken.detail.length > 0).toBe(true);
+    // JSON 形状不对。
+    expect(parseTestCasesFile('{"cases": "不是数组"}').errors).toEqual([{ code: "json-shape" }]);
+  });
+
+  it("错误是错误码，不是写死的界面文案（文案由页面按语言翻译）", () => {
+    const codes = [
+      ...parseTestCasesFile("   ").errors,
+      ...parseTestCasesFile('{"cases": "x"}').errors,
+      ...parseTestCasesFile('["甲", ""]').errors,
+    ];
+    for (const error of codes) {
+      expect(typeof error.code).toBe("string");
+    }
+    expect(codes.map((error) => error.code)).toEqual(["empty-file", "json-shape", "row-empty"]);
   });
 
   it("computes workshop package versions as a minor bump", () => {

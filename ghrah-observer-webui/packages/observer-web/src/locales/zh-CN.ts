@@ -437,8 +437,6 @@ export default {
       fileEdited: "我手工修改了草稿文件 {path}。后续请基于这个新版本。",
       revalidate:
         "请重新读取当前草稿，调用 build_package 和 validate_artifact，并把检查项原样贴出来。",
-      judgeCase:
-        "测试用例 {id} 已执行。被测 Agent：{agent}（{agentId}），轮次：{turn}。请用 read_trace 读取轨迹并判定回复要求。",
     },
     errors: {
       noRoom: "工坊 Room 尚未就绪。",
@@ -447,7 +445,8 @@ export default {
       joinFailed: "把构造 Agent 加入 Room 失败。",
       projectVersion: "项目版本号不可用。",
       agentNameRequired: "先填写新 Agent 的名字。",
-      noCasesInChat: "聊天里没有找到 JSON 用例代码块。",
+      noCasesInChat:
+        "聊天里没有找到用例。每条用例是一个 test-case 代码块；请让构造 Agent 按这个格式重新输出用例。",
       noEndpoint:
         "实例里还没有配置任何 LLM 模型端点，无法创建构造 Agent。请先去「模型与 MCP」添加一个模型端点，再重试。",
     },
@@ -498,30 +497,44 @@ export default {
       install: "安装",
     },
     testing: {
-      cases: "测试用例表",
+      cases: "测试用例",
       addCase: "新增用例",
       importChat: "从聊天导入",
-      upload: "上传 JSON/CSV",
+      importedAll: "聊天里的用例都已经在表里了。",
+      upload: "上传用例文件",
       formatHint:
-        "JSON 支持数组或 {'{'} cases: [...] {'}'}；CSV 表头：input,must_call,forbid_call,expected_output,reply_requirement。CSV 列表用分号分隔。",
-      empty: "还没有测试用例。",
-      input: "用例输入",
-      mustCall: "必须调用的 Operation",
-      forbidCall: "禁止调用的 Operation",
-      expectedOutput: "预期输出",
-      replyRequirement: "答复要求",
-      run: "确认用例，开始测试",
+        "让构造 Agent 起草用例，然后点「从聊天导入」。每条用例是一个 test-case 代码块，里面是一段话，不用写成 JSON。也可以自己新增，或上传 .md / .txt / .json 文件。",
+      empty: "还没有测试用例。可以点「从聊天导入」，或自己新增。",
+      caseLabel: "用例 {n}",
+      input: "这条用例要发给被测 Agent 的话",
+      ran: "已运行",
+      run: "开始测试",
       running: "正在执行…",
+      noJudgeHint:
+        "会把每条用例依次发给被测 Agent。页面不判通过或失败，请点用例看它的执行过程，自己判断。",
       noTarget: "找不到被测 Agent。",
-      trace: "被测对象执行轨迹",
-      noTrace: "执行或选择一条用例后查看轨迹。",
-      skipWarning: "Warning：还没有测试用例，确认不测试直接交付？",
+      trace: "被测 Agent 的执行过程",
+      noTrace: "跑完或点一条已运行的用例，这里显示它的执行过程。",
+      skipWarning: "还没有测试用例，确认不测试直接交付？",
       envWarning:
-        "被测 Agent 必须先加载新产物。运行前请在聊天里与构造 Agent 确认测试 Agent 已加载新产物（构造 Agent 会用 update_template/recreate_agent 完成），否则用例测的是旧产物。",
+        "被测 Agent 必须先加载新产物，否则测的是旧产物。请在聊天里让构造 Agent 把它加载进测试 Agent。",
       prepareEnv: "请构造 Agent 准备测试环境",
       preparingEnv: "正在发送…",
+      fileErrors: {
+        "empty-file": "文件是空的。",
+        "json-shape": "JSON 须是数组，或带 cases 数组的对象。",
+        "no-paragraphs": "没有读到任何用例。",
+        rowEmpty: "第 {n} 条没有内容",
+        jsonInvalid: "JSON 解析失败：{detail}",
+      },
+      notRun: {
+        baseline: "读取被测 Agent 的轮次失败：{detail}",
+        sendFailed: "发送失败：{detail}",
+        noReceipt: "没有回执",
+        notFound: "120 秒内没找到以这条用例开头的轮次",
+        notFoundInconclusive: "发送结果不明（客户端超时），120 秒内也没找到以这条用例开头的轮次",
+      },
     },
-    results: { pass: "通过", fail: "失败", unknown: "无法判定", pending: "未运行" },
     delivery: {
       title: "交付总结",
       package: "包",

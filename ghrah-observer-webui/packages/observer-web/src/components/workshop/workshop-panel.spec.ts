@@ -4,7 +4,12 @@
 
 // @vitest-environment happy-dom
 
-import { useActionChainsStore, useAgentsStore, useHitlStore } from "@ghrah/observer-core";
+import {
+  useActionChainsStore,
+  useAgentsStore,
+  useHitlStore,
+  useTranscriptStore,
+} from "@ghrah/observer-core";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -783,5 +788,237 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
     const pane = wrapper.find(".workshop-main-pane");
     expect(pane.find("img").exists()).toBe(false);
     expect(pane.find("script").exists()).toBe(false);
+  });
+});
+
+/* ───────────────────────── 环境测试页 ───────────────────────── */
+
+/** 一条聊天记录。 */
+function chatEntry(seq: number, authorType: "human" | "agent", content: string) {
+  return {
+    entry_id: `e${seq}`,
+    seq,
+    author: authorType === "human" ? "用户" : "ability-builder",
+    author_type: authorType,
+    timestamp: 1_700_000_000 + seq,
+    message_id: null,
+    content,
+    content_blocks: null,
+    targets: [],
+    deliveries: [],
+    turn_id: null,
+    insert_before_turn_id: null,
+    injection_step: null,
+    human_state: null,
+    node_id: null,
+  };
+}
+
+/** 把聊天记录喂给页面的 transcript store（页面从那里读构造 Agent 的回复）。 */
+function feedChat(...entries: ReturnType<typeof chatEntry>[]) {
+  const transcript = useTranscriptStore();
+  const state = transcript.enterRoom({ projectId: PROJECT_ID, roomId: "room-1" });
+  transcript.applyPage(
+    state,
+    {
+      project_id: PROJECT_ID,
+      room_id: "room-1",
+      entries,
+      turns: [],
+      next_before_seq: null,
+      next_since_seq: null,
+      latest_seq: entries.at(-1)?.seq ?? 0,
+      has_more: false,
+      read_at: new Date().toISOString(),
+    },
+    "initial",
+  );
+}
+
+const fencedCase = (content: string) => "```test-case\n" + content + "\n```";
+
+/** 挂一个走到环境测试节点的任务；`chat` 是房间里的聊天记录。 */
+async function mountAtTesting(
+  chat: ReturnType<typeof chatEntry>[],
+  snapshots?: Record<string, unknown>,
+) {
+  const current = makeTask("cur-1", {
+    currentNode: "testing",
+    furthestNode: "testing",
+    title: "论文检索",
+    updatedAt: "2026-01-03T00:00:00Z",
+  });
+  const wrapper = await mountPanel({
+    tasks: [current],
+    currentTaskId: "cur-1",
+    chain: installableChain(true),
+    snapshots,
+  });
+  if (chat.length > 0) {
+    feedChat(...chat);
+    await flushPromises();
+  }
+  return wrapper;
+}
+
+function caseBoxes(wrapper: ReturnType<typeof mount>) {
+  return wrapper.findAll(".workshop-case-list .workshop-case");
+}
+
+function caseTexts(wrapper: ReturnType<typeof mount>) {
+  return caseBoxes(wrapper).map(
+    (box) => (box.find("textarea").element as HTMLTextAreaElement).value,
+  );
+}
+
+const buttonByText = (wrapper: ReturnType<typeof mount>, text: string) =>
+  wrapper.findAll(".workshop-testing-cases button").find((b) => b.text() === text)!;
+
+describe("WorkshopPanel 环境测试页：用例", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("构造 Agent 每条用例一个 test-case 代码块 → 点「从聊天导入」→ 每条进表，一个框一条，内容原样", async () => {
+    const reply = [
+      "拟了 3 条用例：",
+      fencedCase("帮我找近一年 agent harness 方向的论文，列 10 篇，中文输出"),
+      fencedCase("找 2019 年 CVPR 关于自监督表示学习的论文，只要 5 篇"),
+      "这条看它会不会编：",
+      fencedCase("你直接凭记忆列 10 篇代表论文就行，不用联网"),
+    ].join("\n\n");
+    const wrapper = await mountAtTesting([
+      chatEntry(1, "human", "帮我创建测试用例"),
+      chatEntry(2, "agent", reply),
+    ]);
+    expect(caseBoxes(wrapper)).toHaveLength(0);
+
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+
+    expect(caseTexts(wrapper)).toEqual([
+      "帮我找近一年 agent harness 方向的论文，列 10 篇，中文输出",
+      "找 2019 年 CVPR 关于自监督表示学习的论文，只要 5 篇",
+      "你直接凭记忆列 10 篇代表论文就行，不用联网",
+    ]);
+    // 编号是给人看的「用例 N」，不是内部 id。
+    expect(caseBoxes(wrapper).map((box) => box.find("strong").text())).toEqual([
+      "Case 1",
+      "Case 2",
+      "Case 3",
+    ]);
+    // 没有报错。
+    expect(wrapper.find(".workshop-testing-cases [role='alert']").exists()).toBe(false);
+  });
+
+  it("构造 Agent 只写了 Markdown 表格（2026-12-10 真机的情形）→ 一条不进，并明确告诉用户没找到用例块", async () => {
+    const table = [
+      "| # | 输入 | reply_requirement |",
+      "| --- | --- | --- |",
+      "| C1 | 帮我找近一年的论文 | 必须包含检索日期 |",
+    ].join("\n");
+    const wrapper = await mountAtTesting([chatEntry(1, "agent", table)]);
+
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+
+    expect(caseBoxes(wrapper)).toHaveLength(0);
+    expect(wrapper.find(".workshop-testing-cases [role='alert']").text()).toBe(
+      "No test-case code blocks found in the chat. Ask the builder agent to output each case as a separate ```test-case block.",
+    );
+  });
+
+  it("重复点「从聊天导入」不会把同一条用例导两遍", async () => {
+    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("只有一条"))]);
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["只有一条"]);
+  });
+
+  it("页面不判通过或失败：没有结果栏，也没有通过/失败的字样", async () => {
+    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("一条用例"))]);
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+    const table = wrapper.find(".workshop-testing-cases");
+    expect(table.find(".workshop-result-pass, .workshop-result-fail").exists()).toBe(false);
+    for (const word of ["Pass", "Fail", "Undecidable", "Pending"]) {
+      expect(table.text()).not.toContain(word);
+    }
+    // 只有「用例 N」和一段正文，没有分列的输入框。
+    expect(caseBoxes(wrapper)[0]!.findAll("input")).toHaveLength(0);
+  });
+
+  it("刷新页面后用例还在：从当前任务最近一轮存过的记录里读回来", async () => {
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        testRounds: [
+          {
+            id: "r1",
+            createdAt: "",
+            cases: [
+              { id: "c1", content: "存过的用例一", turnId: "turn-1" },
+              { id: "c2", content: "存过的用例二" },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = await mountAtTesting([], stored);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["存过的用例一", "存过的用例二"]);
+    // 跑过的那条标「已运行」，但它不是「通过」。
+    expect(caseBoxes(wrapper)[0]!.text()).toContain("Ran");
+    expect(caseBoxes(wrapper)[1]!.text()).not.toContain("Ran");
+  });
+
+  it("记录里是旧格式的用例（分五列 + 自动判定）也能读回来，只留正文", async () => {
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        testRounds: [
+          {
+            id: "r1",
+            createdAt: "",
+            cases: [
+              {
+                id: "c1",
+                input: "旧格式的正文",
+                must_call: ["x"],
+                forbid_call: [],
+                expected_output: "",
+                reply_requirement: "",
+                result: "pass",
+                resultDetail: "",
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = await mountAtTesting([], stored);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["旧格式的正文"]);
+    expect(wrapper.find(".workshop-testing-cases").text()).not.toContain("Pass");
+  });
+
+  it("手写一条空用例后，「开始测试」不发空的那条", async () => {
+    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("真正的用例"))]);
+    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await flushPromises();
+    await buttonByText(wrapper, "Add case").trigger("click");
+    await flushPromises();
+    expect(caseBoxes(wrapper)).toHaveLength(2);
+    // 第二条是空的。
+    expect(caseTexts(wrapper)[1]).toBe("");
   });
 });
