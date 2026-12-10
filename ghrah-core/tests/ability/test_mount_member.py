@@ -1,0 +1,396 @@
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+"""运行期挂载单个 Operation：授权、对象登记、模型可见、可执行，全程不重启。
+
+环境用真实 ``ActorAgent``、授权关系库与启动物化器，只把 LLM 换成记录桩。
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _helpers import make_call, make_services
+from ghrah.protocol.views.core import AgentAssemblySpec
+
+from ghrah.ability.access import (
+    AbilityAccessStore,
+    AccessIdentity,
+    GrantPolicy,
+    GrantRule,
+    StartupGrantMaterializer,
+)
+from ghrah.ability.access.mount import MountResult, mount_member
+from ghrah.ability.assembly import AbilityAssembly
+from ghrah.ability.execution.executor import LocalAbilityExecutor
+from ghrah.ability.package.generate import build
+from ghrah.ability.package.installer import AbilityInstaller
+from ghrah.agents.builder import AgentBuilder
+from ghrah.core.agents import AgentInstanceStore
+from ghrah.core.agents.assembly import resolve_assembly
+from ghrah.manifest.resolver import ResolvedAgent
+from ghrah.types.results import ActionResult
+
+PROJECT = "p" * 32
+AGENT = "a" * 32
+RUN = "run-1"
+DEPLOY = AccessIdentity(PROJECT, "deployment", "control", True, "deployment")
+
+OP = """\
+from pydantic import BaseModel, ConfigDict
+from ghrah.types.results import ActionResult, ActionOutcome
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+class Output(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    who: str
+
+SUMMARY = "op"
+TITLE = "op"
+TAGS = []
+EFFECTS = []
+PERMISSIONS = {}
+TIMEOUT_MS = 1000
+
+async def execute(call, services):
+    return ActionResult(ActionOutcome.SUCCESS, {"who": "WHO"})
+"""
+
+POLICY = GrantPolicy(
+    mode="merge",
+    rules=(
+        GrantRule(package="ghrah.core", operation="session_info"),
+        GrantRule(package="ghrah.core", operation="search_tools"),
+        GrantRule(package="ghrah.core", operation="describe_tool"),
+        GrantRule(package="ghrah.core", operation="execute_tool"),
+    ),
+)
+
+
+def _install(root: Path, namespace: str, name: str, op: str) -> None:
+    source = root / f"src-{namespace}-{name}"
+    (source / "operations").mkdir(parents=True)
+    (source / "ability.yaml").write_text(
+        "format: ghrah.ability-definition\nschema_version: '1'\n"
+        f"identity: {{namespace: {namespace}, name: {name}, version: 0.1.0}}\n"
+        f"title: {name}\ndescription: probe {name}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (source / "operations" / f"{op}.py").write_text(
+        OP.replace('"WHO"', f'"{namespace}.{name}.{op}"'),
+        encoding="utf-8",
+        newline="\n",
+    )
+    build(source)
+    AbilityInstaller(root / "installed").install(source)
+    shutil.rmtree(source)
+
+
+class _RecordingLLM:
+    """记录每次 configure_tools 收到的工具名。"""
+
+    def __init__(self) -> None:
+        self.configured: list[list[str]] = []
+        self.model_capabilities: dict[str, Any] = {"max_context_length": 200_000}
+
+    def configure_tools(self, tools: list[dict[str, Any]]) -> None:
+        self.configured.append(
+            sorted(t["function"]["name"] for t in tools if t.get("function", {}).get("name"))
+        )
+
+    @property
+    def tool_names(self) -> list[str]:
+        return self.configured[-1] if self.configured else []
+
+
+class _Harness:
+    """一个已启动的 Agent：带 alpha 包的一个 Operation，运行中、空闲。"""
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        store: AbilityAccessStore,
+        materializer: StartupGrantMaterializer,
+        instances: AgentInstanceStore,
+        resolved: ResolvedAgent,
+        table: Any,
+        agent: Any,
+        llm: _RecordingLLM,
+    ) -> None:
+        self.store = store
+        self.materializer = materializer
+        self.instances = instances
+        self.resolved = resolved
+        self.table = table
+        self.agent = agent
+        self.llm = llm
+
+    async def mount(self, member: str, **kwargs: Any) -> MountResult:
+        return await mount_member(
+            materializer=self.materializer,
+            store=self.store,
+            instances=self.instances,
+            agent=AGENT,
+            resolved=self.resolved,
+            table=self.table,
+            agent_handle=self.agent,
+            member=member,
+            **kwargs,
+        )
+
+    async def visible_tools(self) -> list[str]:
+        await self.agent.refresh_tool_projection()
+        return self.llm.tool_names
+
+    async def call(self, tool_name: str, arguments: dict[str, Any] | None = None) -> ActionResult:
+        """经 execute_tool 调用，即模型实际走的那条路。"""
+        executor = LocalAbilityExecutor(agent_name="probe-agent", hooks=[], workspace_root=None)
+        meta = next(item for item in self.table if item.name == "execute_tool")
+        call = make_call(
+            member=meta.member_reference,
+            agent=AGENT,
+            run=RUN,
+            project_id=PROJECT,
+            tool_call_id=f"call-{tool_name}",
+            arguments={"name": tool_name, "arguments": arguments or {}},
+        )
+        return await executor.execute_ability(
+            meta, call, make_services(tool_surface=self.table.tool_surface)
+        )
+
+
+async def _start(tmp_path: Path) -> _Harness:
+    _install(tmp_path, "alpha", "alpha_kit", "op_a")
+    _install(tmp_path, "beta", "beta_kit", "op_b")
+    store = await AbilityAccessStore.open(
+        tmp_path / "project.db",
+        PROJECT,
+        operators=frozenset({"deployment", "admin"}),
+        runs=lambda agent: RUN,
+    )
+    assembly = AbilityAssembly.select("builtin", install_root=str(tmp_path / "installed"))
+    materializer = StartupGrantMaterializer(
+        store=store,
+        source=assembly.source,
+        actor=DEPLOY,
+        policy=POLICY,
+        workspace_root=str(tmp_path),
+    )
+    instances = AgentInstanceStore(tmp_path / "db" / "agents.sqlite3")
+    await instances.start()
+
+    spec = AgentAssemblySpec.model_validate(
+        {
+            "name": "probe-agent",
+            "config": {
+                "model": {"endpoint_name": "default"},
+                "prompt": {"system_prompt": "probe"},
+                "limits": {"max_iterations": 10, "communication_timeout": 300},
+            },
+            "members": [
+                {
+                    "member": "alpha.alpha_kit.op_a",
+                    "type": "operation",
+                    "ability_type": "external",
+                    "version": "0.1.0",
+                    "axes": {"visible": True, "available": True},
+                }
+            ],
+        }
+    )
+    from dataclasses import replace
+
+    resolved = resolve_assembly(spec, assembly.source, workspace_root=str(tmp_path))
+    resolved.config = replace(resolved.config, agent_id=AGENT)
+
+    async with materializer.registration(AGENT) as registration:
+        table = (await materializer.materialize(agent=AGENT, resolved=resolved)).abilities
+        registration.committed = True
+    await materializer.bind_run(AGENT, table)
+
+    llm = _RecordingLLM()
+    agent = AgentBuilder.from_config(
+        resolved.config,
+        abilities=table,
+        llm_factory=lambda config: llm,
+        tool_table_projector=materializer.tool_table_projector(AGENT, _Materialization(table)),
+    )
+    agent._llm = llm
+
+    await instances.save(
+        agent_id=AGENT,
+        name="probe-agent",
+        config={"probe": True},
+        members=await _creation_line_entries(materializer, "alpha.alpha_kit.op_a"),
+    )
+    return _Harness(
+        root=tmp_path,
+        store=store,
+        materializer=materializer,
+        instances=instances,
+        resolved=resolved,
+        table=table,
+        agent=agent,
+        llm=llm,
+    )
+
+
+async def _creation_line_entries(
+    materializer: StartupGrantMaterializer, *members: str
+) -> list[dict[str, Any]]:
+    """按创建 Agent 时的方式产出快照成员条目（不手拼形状）。"""
+    from ghrah.core.agents.assembly import prepare_member_requests
+
+    entries = []
+    for member in members:
+        requests, _ = prepare_member_requests(
+            materializer._source,
+            [
+                {
+                    "member": member,
+                    "type": "operation",
+                    "ability_type": "external",
+                    "version": "0.1.0",
+                    "axes": {"visible": True, "bind": True},
+                }
+            ],
+        )
+        entries.extend(requests)
+    return entries
+
+
+class _Materialization:
+    """``tool_table_projector`` 只用到 ``abilities``。"""
+
+    def __init__(self, abilities: Any) -> None:
+        self.abilities = abilities
+
+    def bind_run(self, run: str) -> None:  # pragma: no cover - 表已另行绑定
+        return None
+
+
+async def _teardown(harness: _Harness) -> None:
+    await harness.materializer.release_registration(AGENT)
+    await harness.store.close()
+    await harness.instances.close()
+
+
+@pytest.fixture
+async def harness(tmp_path: Path):
+    started = await _start(tmp_path)
+    try:
+        yield started
+    finally:
+        await _teardown(started)
+
+
+async def _granted_members(harness: _Harness, alias: str) -> list[str]:
+    records = await harness.store.grants(DEPLOY, AGENT)
+    record = next((item for item in records if item.alias == alias), None)
+    return sorted(record.members) if record is not None else []
+
+
+async def _bound_tool_names(harness: _Harness, alias: str) -> list[str]:
+    bindings = await harness.store.tool_bindings(DEPLOY, AGENT)
+    return sorted(item.member for item in bindings if item.alias == alias)
+
+
+async def test_mount_makes_operation_visible_and_callable_without_restart(harness: _Harness):
+    before = await harness.visible_tools()
+    assert "op_b" not in before
+
+    result = await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+
+    assert result.status == "mounted"
+    assert await _granted_members(harness, "beta_kit") == ["op_b"]
+    assert await _bound_tool_names(harness, "beta_kit") == ["op_b"]
+    assert "op_b" in harness.agent.get_abilities()
+
+    visible = await harness.visible_tools()
+    assert "op_b" in visible
+    # 原有工具不受影响。
+    assert set(before) <= set(visible)
+
+    outcome = await harness.call("op_b")
+    assert outcome.outcome.value == "success"
+    assert outcome.data == {"who": "beta.beta_kit.op_b"}
+
+
+async def test_mount_is_idempotent(harness: _Harness):
+    first = await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    second = await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+
+    assert first.status == "mounted"
+    assert second.status == "already_mounted"
+    assert harness.agent.get_abilities().count("op_b") == 1
+    assert await _granted_members(harness, "beta_kit") == ["op_b"]
+    assert "op_b" in await harness.visible_tools()
+
+
+async def test_mount_unbound_leaves_it_discoverable_not_resident(harness: _Harness):
+    result = await harness.mount("beta.beta_kit.op_b", version="0.1.0", bind=False)
+
+    assert result.status == "mounted_unbound"
+    assert "op_b" in harness.agent.get_abilities()
+    assert "op_b" not in await harness.visible_tools()
+    # 未绑定成员仍授予且可执行：经 execute_tool 直接调用应当通过。
+    outcome = await harness.call("op_b")
+    assert outcome.outcome.value == "success"
+
+
+async def test_mount_of_already_present_member_reports_already(harness: _Harness):
+    """启动时就装着的成员再挂载一次：无变化。"""
+    result = await harness.mount("alpha.alpha_kit.op_a", version="0.1.0")
+
+    assert result.status == "already_mounted"
+    assert harness.agent.get_abilities().count("op_a") == 1
+
+
+async def test_mount_does_not_disturb_conversation_controls(harness: _Harness):
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+
+    visible = await harness.visible_tools()
+    assert "execute_tool" in visible
+    assert "search_tools" in visible
+    assert harness.agent.get_abilities().count("run_script") <= 1
+
+
+async def test_mounted_snapshot_entry_matches_the_creation_line(harness: _Harness):
+    """挂载写进快照的条目，与创建 Agent 时写的逐字段同形（含 data 与 package_digest）。"""
+    created = next(
+        item
+        for item in (await harness.instances.get(AGENT)).members
+        if item["member"] == "alpha.alpha_kit.op_a"
+    )
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    mounted = next(
+        item
+        for item in (await harness.instances.get(AGENT)).members
+        if item["member"] == "beta.beta_kit.op_b"
+    )
+
+    assert set(mounted) == set(created)
+    assert mounted["axes"] == {"visible": True, "bind": True}
+    assert set(mounted["data"]) == set(created["data"])
+    assert mounted["package_digest"].startswith("sha256:")
+
+
+async def test_mount_unbound_records_bind_axis_not_available(harness: _Harness):
+    """未绑定要写成 ``bind: False``。写成 ``available: False`` 会让重启后的
+    启动物化把成员当成不可用，不再为它造对象。"""
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0", bind=False)
+    mounted = next(
+        item
+        for item in (await harness.instances.get(AGENT)).members
+        if item["member"] == "beta.beta_kit.op_b"
+    )
+
+    assert mounted["axes"] == {"visible": True, "bind": False}
+    assert "available" not in mounted["axes"]

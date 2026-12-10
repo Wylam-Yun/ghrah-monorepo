@@ -637,6 +637,91 @@ class StartupGrantMaterializer:
             abilities, bindings, await self._store.agent_revision(self._actor, agent), (), ()
         )
 
+    async def _stored_facts_for(
+        self, agent: str, *, only: tuple[str, str] | None = None
+    ) -> tuple[list[GrantInstance], dict[str, GrantFacts], tuple[StartupToolBinding, ...]]:
+        """从关系库现有的授权与工具选择还原物化输入，不写任何东西。
+
+        Args:
+            agent: 稳定 Agent ID。
+            only: 只取这一个 ``(包别名, Operation 键)``；``None`` 取全部。
+
+        Returns:
+            实例事实、按别名的授予事实、工具绑定。目标不存在时三者皆空。
+        """
+        instances: list[GrantInstance] = []
+        desired: dict[str, GrantFacts] = {}
+        versions = {
+            version.digest: version for version in await self._store.list_versions(self._actor)
+        }
+        for record in await self._store.grants(self._actor, agent):
+            if only is not None and record.alias != only[0]:
+                continue
+            instance = await self._store.instance(record.instance_id)
+            definition = instance["definition"]
+            members = list(record.members)
+            if only is not None:
+                members = [only[1]] if only[1] in record.members else []
+            instances.append(
+                GrantInstance(
+                    alias=record.alias,
+                    package=versions[instance["digest"]].definition().identity.full_name,
+                    instance_id=record.instance_id,
+                    version_digest=instance["digest"],
+                    definition=definition,
+                    allowed_roots=record.roots,
+                )
+            )
+            facts = stored_facts(members, list(record.content), record.axes)
+            if not facts.empty:
+                desired[record.alias] = facts
+        member_types = self._member_types(instances)
+        bindings = tuple(
+            StartupToolBinding(
+                tool.alias,
+                tool.member,
+                tool.name,
+                member_types.get(tool.alias, {}).get(tool.member, "operation"),
+            )
+            for tool in await self._store.tool_bindings(self._actor, agent)
+            if only is None or (tool.alias, tool.member) == only
+        )
+        return instances, desired, bindings
+
+    async def instantiate_member(
+        self, *, agent: str, resolved: ResolvedAgent, alias: str, member: str, run: str = ""
+    ) -> list[Any]:
+        """只为关系库里已有的一个获授成员造执行对象，不写授权、不建工具面。
+
+        运行期挂载用：授权与工具选择先由调用方写进关系库，这里按与启动装配
+        同一条 :meth:`_instantiate` 路径把这一个成员物化，权限范围、审批与
+        接纳包装与启动装配完全一致。成员未获授、未选为工具或不可用时返回空表。
+
+        Args:
+            agent: 稳定 Agent ID。
+            resolved: 当前运行的 Agent（取循环控制成员与显示名）。
+            alias: 获授记录的包别名。
+            member: Operation 键。
+            run: 受信运行代次；由调用方在对象登记后绑定，这里保持空串。
+
+        Returns:
+            只含该成员投影工具的授权工具表；不应物化时为空表。
+        """
+        instances, desired, bindings = await self._stored_facts_for(agent, only=(alias, member))
+        if not bindings:
+            return AuthorizedToolTable()
+        control, _ = self._split(self._source.definitions(), resolved.abilities)
+        return self._instantiate(
+            agent,
+            control,
+            instances,
+            desired,
+            bindings,
+            {},
+            run=run,
+            agent_name=resolved.config.name,
+        )
+
     async def snapshot_member_versions(self, agent: str) -> dict[tuple[str, str], tuple[str, str]]:
         """从版本独立实例的已有授予找出能唯一证明的旧快照成员版本。"""
         try:
