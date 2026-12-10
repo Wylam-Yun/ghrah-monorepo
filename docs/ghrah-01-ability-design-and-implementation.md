@@ -14,6 +14,7 @@
 | --- | --- | --- |
 | 1.0 | 2026-10-28 | 首版。以旧 `ghrah.scheme` 布局为基线描述定义面、目录池、扫盘、工具面与执行面 |
 | 2.0 | 2026-11-23 | 全文重写。基线升到 `a742fcf`：定义面 v2、授权投影 + 绑定轴、启动提交到 SQLite（运行期只读库）、工具面 static/progressive、技能目录每轮注入、执行三段、装配收敛为单一路径；旧布局与 v1 查询链在 §14 逐条判定 |
+| 2.1 | 2026-12-10 | 新增 §12.5 运行期挂载与卸载成员：把启动装配的各步对一个成员在运行期重放，不另写装配；挂载要同时到位的六样事实、状态与时机、三层入口 |
 
 ## 1 文档说明
 
@@ -540,6 +541,52 @@ members[*].data.permissions（包声明）+ 模板成员 permissions（申请）
 `conversation`、`end_task` 属于成员体系但**不进授权账本**：`_split` 把它们分流到 `control` 列表，`_instantiate` 直接实例化；工具面把它们放进 `controls`（`member_reference is None` 且不是 `run_script`）单独通道，撤销与授权投影都裁剪不到它们。规范见 `ghrah-11` §7。
 
 `tool_table_projector(agent, materialization)` 返回无参异步投影器：每轮从库重算可见工具名，只保留本次实际物化过且仍可用的成员；`AccessError` 时返回空元组（宁可少给，不给过期）。绑定变更由 `set_member_bound` 写实例快照（`MemberBindingState.save` → `AgentInstanceStore.set_member_bindings`），工具成员与技能成员走同一入口；`ability_tools` 由启动核定与管理面 `enable_tool`/`disable_tool` 维护，元工具不直接写它。持久化失败只告警，不回滚内存视图。
+
+### 12.5 运行期挂载与卸载成员
+
+启动装配只在 spawn 那一刻造执行对象，之后每轮投影只做「筛掉」：撤销下一轮生效，但一个只写了授权、没有执行对象的成员进不了工具面（`test_restored_member_without_execution_object_stays_out_of_projection`）。挂载就是把 §12.2 的各步对**一个成员**在运行期重放，不另写一套装配。
+
+**挂载要同时到位的六样事实**，缺一样模型都看不到或调不通：
+
+| 步骤 | 做什么 | 复用的路径 |
+| --- | --- | --- |
+| 1 | 包版本登记进关系库 | `register_package_instance`（`invalidate_grants=False`，不撤其它 Agent 的授予） |
+| 2 | 写授权（`operations/<k>`，或 Skill 的 `skill/<k>` 及其资源） | `write_grant`；`write_grant` 是**整条替换**，所以先读出该别名现有事实再并入 |
+| 3 | 写工具选择 | `write_bind_tool`（仅 Operation；Skill 是内容，不选为工具） |
+| 4 | 为这一个成员造执行对象并登记进 Agent 与工具面的表 | `instantiate_member` → 同一条 `_instantiate` |
+| 5 | 设绑定、绑定受信 run | `set_member_bound`；`bind_run(run)` |
+| 6 | 写进实例快照 | `prepare_member_requests`（创建线产出快照条目的同一个函数） |
+
+实现在 `ability/access/mount.py` 的 `mount_member`：1–3 在函数里顺序调用；4–6 收在 `_attach` 里，任一步失败先撤掉自己已做的部分，再由调用方回滚 2–3，关系库与内存回到挂载前。
+
+**为什么不另写装配**：步骤 4 的 `instantiate_member`（`ability/access/startup.py`）内部调的就是启动装配的 `_instantiate`，所以挂载出来的 `ProjectedAbility` 的权限范围、审批包装、接纳规则与启动装配完全一致；它不重造循环控制成员（已在运行中的 Agent 上），也不新建工具面。步骤 6 用创建线的 `prepare_member_requests`，保证挂载写进快照的条目与创建时写的逐字段同形（含 `data` 与 `package_digest`）。轴写标准键 `bind`，不写 `available`——后者是读旧快照的兼容别名，写成 `false` 会让下次启动把成员当成不可用（§13.1 P-1）。
+
+**步骤 5 与 6 的顺序不能反**：`set_member_bound` 会把绑定状态持久化回实例快照，而它只对快照里已有的成员生效。先写快照再设绑定。
+
+**运行中的表从哪来**：`CoreUnit._live_table(agent_handle)` 取 `Agent._tool_surface.table`——工具面每轮 `refresh()` 遍历的就是这个对象本身，往里加对象下一轮即对模型可见，不需要额外通知 Agent。Agent 侧的 `register_ability` 会当场重配 LLM 的工具列表（`tests/agents/test_agent_loop.py::TestRuntimeAbilityRefresh`）。
+
+**卸载**是反向且更短：按 `instance_id` 与成员键定位并注销对象（不用工具名，工具名可被改名）→ `write_revoke(members=[地址])` **部分撤销**（只移除该成员的地址，同别名下其它成员保留；关系库一并清掉它的工具选择行）→ `remove_member` 从快照移除。绑定集合不用手动清，`refresh()` 每轮会把当前不可见的成员剪掉。
+
+**状态与时机**（`AgentMemberStatus`，`protocol/views/core.py`）：
+
+| 状态 | 含义 |
+| --- | --- |
+| `mounted` / `mounted_unbound` | 已挂载并绑定 / 已挂载但未绑定（可见，模型用 `search_tools` 才发现） |
+| `already_mounted` | 成员本就在（挂载）或本就不在（卸载），无变化 |
+| `offline` | Agent 未运行：只做 1、2、3、6，下次启动由启动核定按快照授予并物化 |
+| `unmounted` | 已卸载 |
+
+Agent 正在一轮迭代里（`Agent.busy`）时挂载与卸载都拒绝，回 `agent_busy`，调用方稍后重试；与删除 Agent 的忙碌守卫同一口径，不排队。挂载默认 `bind=true`，与创建 Agent 的默认一致。
+
+**入口**（三层，和 `model.configure` 同一分层）：
+
+- Core 命令 `AGENT_MOUNT_MEMBER` / `AGENT_UNMOUNT_MEMBER`（`core/unit.py`）。不复用已停用的 `REGISTER_ABILITY` / `UNREGISTER_ABILITY`——那是绕过关系库的直接注册，这两个走授权装配边界。
+- Subject：实体操作 `member.mount` / `member.unmount`（`project/entities.py` 的 `_member_change`），REST 为 `PUT` / `DELETE /api/v1/projects/{project_id}/agents/{agent_id}/members`。Subject 不持有成员事实，不改项目记录。
+- 构造 Agent 的包内工具 `mount_member` / `unmount_member`，经宿主命令端口发上面的 Core 命令。
+
+**与 `update_agent_assembly` 的区别**：后者整份覆盖 `spec`（含提示词与上下文）并重启在线实例；挂载/卸载只动一个成员，不重启。
+
+**不在范围内**：MCP 成员（需要起后端连接，未验证）；包升级（先卸载旧版本再挂载新版本）。
 
 ## 13 不变式与已知偏差
 

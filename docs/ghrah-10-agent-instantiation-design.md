@@ -950,8 +950,8 @@ classDiagram
 
 1. **孤儿快照**（未实施自动回收）：创建在「写记录」阶段失败（如项目版本被并发修改）时，Core 侧已存在实例与快照，但没有记录指向它。当前不自动回收，需要按 `agent_id` 显式执行删除命令清理。诊断方式：Core 快照里存在、项目记录里不存在的实例。
 2. **无批量操作**（未实施）：创建/启动/停止/删除都是单实例；模板升级后批量重建实例未提供。
-3. **配置不可改**（已实现约束）：除模型段外，提示词、上下文、能力成员都没有「改配置」的入口；要变更只能照新模板重建实例（旧的删除）。这是当前有意的收敛，不是遗漏。
-4. **`update_agent_assembly` 无对外入口**（未实施）：命令已实现（覆盖快照 + 重启），但没有 REST 或 UI 暴露；且该路径落库的是 `spec.members` 的引用态条目（`ghrah-core/src/ghrah/core/unit.py:1265-1273`），未做创建线的 `resolve_member_entities` 补齐——形状是 `AgentAssemblyMember`（`axes.available`、带 `permissions`/`whole_container`、没有 `namespace`/`name`/`data`），与创建线的 `Member.to_wire()` 不一致。接入前必须先补这一步，否则快照成员没有 `data`，且两种形状并存。
+3. **配置大部分不可改**（已实现约束）：提示词、上下文没有「改配置」的入口，要变更只能照新模板重建实例（旧的删除）。这是当前有意的收敛，不是遗漏。**能力成员是例外**：模型段可以 `update_agent_model`；成员可以运行期挂载与卸载（`AGENT_MOUNT_MEMBER` / `AGENT_UNMOUNT_MEMBER`，见 `ghrah-01` §12.5），不重启、不换 `agent_id`、对话历史不丢。只写授权、不挂载的成员不会进入工具面，仍须重新物化（`test_restored_member_without_execution_object_stays_out_of_projection`）。
+4. **`update_agent_assembly` 无对外入口**（未实施）：命令已实现（覆盖快照 + 重启），但没有 REST 或 UI 暴露，Subject 的 `abilities.configure` 也仍然拒绝。原记「该路径落库的是引用态条目、与创建线形状不一致」已不成立：创建线与该命令现在都经 `assembly_snapshot_members` 产出快照条目，2026-12-10 实测两条路径写出的成员逐字段同形（都带 `namespace` / `name` / `data` / `package_digest`）。接入前剩下要定的是语义：它会整份覆盖 `spec`（含提示词与上下文），并重启在线实例，与只动单个成员的挂载/卸载不是同一类操作。
 5. **快照成员不带 L2 权限申请**（已实现但语义受限）：`Member.to_wire()` 没有 `permissions`，创建时按模板申请的路径/写权限只在创建那一次装配生效；重启恢复按包声明上限重建（`ghrah-core/src/ghrah/core/agents/assembly.py:288-306` 对创建线写的快照读到的 `permissions` 恒为 `None`；`update_agent_assembly` 例外，见限制 4）。需要持久化成员级收紧时，得先给快照加字段。
 6. **创建超时是固定值**（45 秒）：慢磁盘或大包场景可能误判超时；超时后 Core 侧可能仍在装配，需人工确认再重试（`ghrah-subject/src/ghrah/subject/agents/creation.py:48-50`）。
 7. **同名约束只在项目内**：不同项目的同名实例互不影响；跨项目按 `agent_id` 区分。
