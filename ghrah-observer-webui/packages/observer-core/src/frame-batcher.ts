@@ -23,11 +23,26 @@ export interface FrameBatcher {
   readonly size: number;
 }
 
+/**
+ * 默认调度的兜底间隔。
+ *
+ * 只靠 rAF 调度有个坑：页面不可见（切到别的标签页、窗口被遮挡）或浏览器节流时 rAF 会停，
+ * 队列里的事件就一直积压，界面停在旧状态而连接显示正常（2026-12-10 真机：工坊点了「安装」
+ * 后切走再回来，页面卡在审阅页，聊天和审批照常，唯独链视图不动）。所以 rAF 之外再挂一个
+ * 定时器，谁先到谁冲刷；后台时最多延迟这么久，不会无限积压。
+ */
+export const FRAME_BATCHER_FALLBACK_MS = 250;
+
 function defaultSchedule(flush: () => void): void {
   const g = globalThis as {
     requestAnimationFrame?: unknown;
     queueMicrotask?: unknown;
+    setTimeout?: unknown;
   };
+  // runQueue 幂等（队列空则直接返回），两个触发源先后到达也只会真正执行一次。
+  if (typeof g.setTimeout === "function") {
+    (g.setTimeout as (cb: () => void, ms?: number) => unknown)(flush, FRAME_BATCHER_FALLBACK_MS);
+  }
   if (typeof g.requestAnimationFrame === "function") {
     (g.requestAnimationFrame as (cb: () => void) => void)(flush);
   } else if (typeof g.queueMicrotask === "function") {
