@@ -60,6 +60,8 @@ _PROJECT_AGENT_COMMANDS = _TURN_COMMANDS | frozenset(
         "get_agent_info",
         "agent_compact_context",
         "agent_reset",
+        CommandType.AGENT_MOUNT_MEMBER.value,
+        CommandType.AGENT_UNMOUNT_MEMBER.value,
         "session_create",
         "session_activate",
         "session_list",
@@ -92,6 +94,9 @@ _TARGET_FIELDS = {
     # agent_reset 以 project_id + agent_id 稳定寻址（AgentResetPayload 无 name
     # 字段）；目标字段置空串 = 仅按 agent_id 解析，不校验可重名 name。
     "agent_reset": "",
+    # 挂载/卸载成员同样以 project_id + agent_id 稳定寻址，不按可重名 name 解析。
+    CommandType.AGENT_MOUNT_MEMBER.value: "",
+    CommandType.AGENT_UNMOUNT_MEMBER.value: "",
     CommandType.TURN_ABORT.value: "agent_name",
     CommandType.TURN_ROLLBACK.value: "agent_name",
     "session_create": "agent_name",
@@ -108,6 +113,7 @@ _TARGET_FIELDS = {
 
 # 会挂载/复活 cluster 或向运行时投递消息的命令：Project 非 ACTIVE 时拒绝，
 # 防止 stopped/paused Project 被一条消息惰性复活（spawn 的 ACTIVE 校验同源）。
+# 挂载/卸载成员会改授权并改动运行中的 Agent，副作用比投递消息更大，同样拒绝。
 _RUNTIME_REVIVING_COMMANDS = frozenset(
     {
         "spawn_agent",
@@ -115,6 +121,8 @@ _RUNTIME_REVIVING_COMMANDS = frozenset(
         "broadcast_message",
         "delegate",
         "agent_compact_context",
+        CommandType.AGENT_MOUNT_MEMBER.value,
+        CommandType.AGENT_UNMOUNT_MEMBER.value,
         "agent_reset",
         "session_create",
         "session_activate",

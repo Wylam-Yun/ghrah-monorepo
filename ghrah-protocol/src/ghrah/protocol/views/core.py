@@ -711,6 +711,34 @@ class AgentStartView(BaseModel):
     incarnation_id: str | None = None
 
 
+AgentMemberStatus = Literal[
+    "mounted",
+    "mounted_unbound",
+    "already_mounted",
+    "offline",
+    "unmounted",
+]
+"""成员挂载/卸载的结果状态。
+
+- ``mounted``：已挂载并绑定，下一轮起常驻模型上下文；
+- ``mounted_unbound``：已挂载但未绑定，模型用 ``search_tools`` 才能发现；
+- ``already_mounted``：成员本就在（挂载）或本就不在（卸载），无变化；
+- ``offline``：Agent 未运行，只落库，下次启动生效；
+- ``unmounted``：已卸载，下一轮起模型不再看到它。
+"""
+
+
+class AgentMemberView(BaseModel):
+    """``agents.mount_member`` / ``agents.unmount_member`` 的回执。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str
+    member: str
+    status: AgentMemberStatus
+    changed: bool = True
+
+
 class AgentConfigModelView(BaseModel):
     """``AgentConfigView`` 的模型段（生效值）。"""
 

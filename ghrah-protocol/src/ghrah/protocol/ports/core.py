@@ -42,6 +42,7 @@ from ghrah.protocol.views.common import Page
 from ghrah.protocol.views.core import (
     AgentAssemblySpec,
     AgentConfigView,
+    AgentMemberView,
     AgentRuntimeView,
     AgentSpawnSpec,
     AgentSpecView,
@@ -446,6 +447,27 @@ class AgentOperations(Protocol):
         在线实例重启生效；离线时只落库，下次启动生效。对应旧的
         ``model.configure`` 操作。
         """
+        ...
+
+    async def mount_member(
+        self,
+        *,
+        agent_id: AgentId,
+        member: str,
+        version: str,
+        bind: bool = True,
+    ) -> AgentMemberView:
+        """运行期给 Agent 挂载一个成员（Operation 或 Skill），不重启。
+
+        在线且空闲：授权、执行对象与实例快照一起变更，下一轮生效；Agent
+        正在处理消息则失败。离线：只落库，下次启动生效。
+        """
+        ...
+
+    async def unmount_member(
+        self, *, agent_id: AgentId, member: str, version: str
+    ) -> AgentMemberView:
+        """运行期给 Agent 卸载一个成员，不重启。下一轮起模型不再看到它。"""
         ...
 
     async def delete_assembly(self, *, agent_id: AgentId) -> None:

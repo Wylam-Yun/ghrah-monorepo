@@ -59,6 +59,7 @@ from ghrah.protocol.views.common import (
 from ghrah.protocol.views.core import (
     AgentAssemblySpec,
     AgentConfigView,
+    AgentMemberView,
     AgentRuntimeView,
     AgentSpawnSpec,
     AgentSpecView,
@@ -876,6 +877,36 @@ class _Agents:
             model_overrides=model_overrides,
         )
         return AgentStartView.model_validate(raw)
+
+    async def mount_member(
+        self,
+        *,
+        agent_id: AgentId,
+        member: str,
+        version: str,
+        bind: bool = True,
+    ) -> AgentMemberView:
+        """运行期挂载一个成员，不重启。"""
+        raw = await self._facade._call(
+            "agents.mount_member",
+            agent_id=agent_id,
+            member=member,
+            version=version,
+            bind=bind,
+        )
+        return AgentMemberView.model_validate(raw)
+
+    async def unmount_member(
+        self, *, agent_id: AgentId, member: str, version: str
+    ) -> AgentMemberView:
+        """运行期卸载一个成员，不重启。"""
+        raw = await self._facade._call(
+            "agents.unmount_member",
+            agent_id=agent_id,
+            member=member,
+            version=version,
+        )
+        return AgentMemberView.model_validate(raw)
 
     async def config(self, *, agent_id: AgentId) -> AgentConfigView:
         """读取 Agent 的配置事实（不含项目身份）。"""

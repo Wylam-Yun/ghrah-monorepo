@@ -77,7 +77,7 @@ _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS: dict[str, frozenset[str]] = {
 # 命名空间是 local 而不是 ghrah：ghrah 命名空间只属于内置包，准入层不给该命名空间下的
 # 外部 Python 包登记后端，放在那里调用时会被拒。
 ABILITY_CREATOR_PACKAGE = "local.ability_creator"
-ABILITY_CREATOR_VERSION = "0.3.0"
+ABILITY_CREATOR_VERSION = "0.4.0"
 
 
 def _versioned_instance_id(package: str, version: str) -> str:
@@ -279,6 +279,35 @@ class CoreUnitHandle:
                 "endpoint_name": endpoint_name,
                 "model_overrides": model_overrides,
             },
+        )
+
+    async def mount_member(
+        self,
+        agent_id: str,
+        member: str,
+        version: str,
+        bind: bool = True,
+    ) -> dict[str, Any]:
+        """运行期给 Agent 挂载一个成员，不重启；回执里带 status。"""
+        if not self._alive:
+            return {"success": False, "error": f"cluster '{self._cluster_id}' is shut down"}
+        return await self._dispatch(
+            "agent_mount_member",
+            {
+                "agent_id": agent_id,
+                "member": member,
+                "version": version,
+                "bind": bind,
+            },
+        )
+
+    async def unmount_member(self, agent_id: str, member: str, version: str) -> dict[str, Any]:
+        """运行期给 Agent 卸载一个成员，不重启；回执里带 status。"""
+        if not self._alive:
+            return {"success": False, "error": f"cluster '{self._cluster_id}' is shut down"}
+        return await self._dispatch(
+            "agent_unmount_member",
+            {"agent_id": agent_id, "member": member, "version": version},
         )
 
     async def delete_assembly(self, agent_id: str) -> dict[str, Any]:

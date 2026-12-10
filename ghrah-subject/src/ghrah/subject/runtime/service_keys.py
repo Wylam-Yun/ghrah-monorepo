@@ -241,6 +241,18 @@ class ClusterHandle(Protocol):
     ) -> dict[str, Any]:
         """只改实例快照里的模型段。"""
 
+    async def mount_member(
+        self,
+        agent_id: str,
+        member: str,
+        version: str,
+        bind: bool = True,
+    ) -> dict[str, Any]:
+        """运行期给 Agent 挂载一个成员，不重启。"""
+
+    async def unmount_member(self, agent_id: str, member: str, version: str) -> dict[str, Any]:
+        """运行期给 Agent 卸载一个成员，不重启。"""
+
     async def send_message(self, payload: Any) -> dict[str, Any]:
         """向本 cluster 内指定 agent 发消息。"""
 

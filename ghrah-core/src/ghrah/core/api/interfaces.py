@@ -55,6 +55,7 @@ from ghrah.protocol.views.common import (
 from ghrah.protocol.views.core import (
     AgentAssemblySpec,
     AgentConfigView,
+    AgentMemberView,
     AgentRuntimeView,
     AgentSpawnSpec,
     AgentSpecView,
@@ -363,6 +364,27 @@ class AgentModelUpdateRequest(BaseModel):
     agent_id: str = Field(min_length=1)
     endpoint_name: str = Field(min_length=1)
     model_overrides: dict[str, Any] | None = None
+
+
+class AgentMemberMountRequest(BaseModel):
+    """``agents.mount_member`` 的请求信封：运行期挂载一个成员，不重启。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1)
+    member: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    bind: bool = True
+
+
+class AgentMemberUnmountRequest(BaseModel):
+    """``agents.unmount_member`` 的请求信封：运行期卸载一个成员，不重启。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1)
+    member: str = Field(min_length=1)
+    version: str = Field(min_length=1)
 
 
 class AgentGetRequest(BaseModel):
@@ -872,6 +894,8 @@ CORE_INTERFACES = InterfaceRegistry(
         Interface("agents.update_assembly", AgentAssemblyUpdateRequest, AgentStartView),
         Interface("agents.delete_assembly", AgentAssemblyTargetRequest, AckView),
         Interface("agents.update_model", AgentModelUpdateRequest, AgentStartView),
+        Interface("agents.mount_member", AgentMemberMountRequest, AgentMemberView),
+        Interface("agents.unmount_member", AgentMemberUnmountRequest, AgentMemberView),
         Interface("agents.list", AgentListRequest, Page[str]),
         Interface("agents.delete", AgentDeleteRequest, AckView),
         Interface("agents.runtime", AgentRuntimeRequest, AgentRuntimeView),

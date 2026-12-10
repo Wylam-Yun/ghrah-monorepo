@@ -17,6 +17,7 @@ from ghrah.protocol.problem import Problem, ProblemCode
 from ghrah.protocol.views.common import AckView, AgentIdView, Page
 from ghrah.protocol.views.core import (
     AgentConfigView,
+    AgentMemberView,
     AgentRuntimeView,
     AgentSpawnSpec,
     AgentStartView,
@@ -38,6 +39,8 @@ from ghrah.core.api.interfaces import (
     AgentDeleteRequest,
     AgentGetRequest,
     AgentListRequest,
+    AgentMemberMountRequest,
+    AgentMemberUnmountRequest,
     AgentModelUpdateRequest,
     AgentRuntimeRequest,
 )
@@ -56,6 +59,34 @@ def _fail(capability: str, result: dict[str, Any]) -> CoreApiError:
     )
     return CoreApiError(
         Problem.make(code, capability=capability, detail=error),
+    )
+
+
+def _member_fail(capability: str, result: dict[str, Any]) -> CoreApiError:
+    """把成员挂载/卸载的失败映射成稳定错误，原因码留在 ``detail`` 里。
+
+    Agent 正忙映射成 ``BUSY``（调用方据此重试）；找不到映射成 ``NOT_FOUND``；
+    其余是前置条件不满足。
+    """
+    reason = str(result.get("error") or "rejected")
+    code = (
+        ProblemCode.BUSY
+        if reason == "agent_busy"
+        else ProblemCode.NOT_FOUND
+        if reason.endswith("not_found")
+        else ProblemCode.FAILED_PRECONDITION
+    )
+    return CoreApiError(Problem.make(code, capability=capability, detail=reason))
+
+
+def _member_view(agent_id: str, member: str, result: dict[str, Any]) -> AgentMemberView:
+    """把单元回执折成成员视图；缺字段时按「无变化」处理，不编造状态。"""
+    data = result.get("data") or {}
+    return AgentMemberView(
+        agent_id=agent_id,
+        member=member,
+        status=str(data.get("status") or "already_mounted"),
+        changed=data.get("status") != "already_mounted",
     )
 
 
@@ -218,6 +249,35 @@ def make_agent_handlers(registry: RuntimeRegistry) -> dict[str, Handler]:
             raise _fail("agents.update_model", result)
         return AgentStartView.model_validate(result.get("data") or {})
 
+    async def mount_member(request: AgentMemberMountRequest) -> AgentMemberView:
+        """运行期挂载一个成员：授权、执行对象与实例快照一起变更，不重启。"""
+        result = await registry.handle_command(
+            command="agent_mount_member",
+            payload={
+                "agent_id": request.agent_id,
+                "member": request.member,
+                "version": request.version,
+                "bind": request.bind,
+            },
+        )
+        if not result.get("success"):
+            raise _member_fail("agents.mount_member", result)
+        return _member_view(request.agent_id, request.member, result)
+
+    async def unmount_member(request: AgentMemberUnmountRequest) -> AgentMemberView:
+        """运行期卸载一个成员：下一轮起模型不再看到它。"""
+        result = await registry.handle_command(
+            command="agent_unmount_member",
+            payload={
+                "agent_id": request.agent_id,
+                "member": request.member,
+                "version": request.version,
+            },
+        )
+        if not result.get("success"):
+            raise _member_fail("agents.unmount_member", result)
+        return _member_view(request.agent_id, request.member, result)
+
     async def config(request: AgentConfigRequest) -> AgentConfigView:
         """按 ``agent_id`` 读 Core 持有的配置事实。"""
         result = await registry.handle_command(
@@ -377,6 +437,8 @@ def make_agent_handlers(registry: RuntimeRegistry) -> dict[str, Handler]:
         "agents.update_assembly": update_assembly,
         "agents.delete_assembly": delete_assembly,
         "agents.update_model": update_model,
+        "agents.mount_member": mount_member,
+        "agents.unmount_member": unmount_member,
         "agents.config": config,
         "agents.create_from_template": create_from_template,
         "agents.get": get_agent,

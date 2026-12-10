@@ -344,6 +344,30 @@ class PortClusterHandle:
         )
         return {"success": True, "data": None}
 
+    async def mount_member(
+        self,
+        agent_id: str,
+        member: str,
+        version: str,
+        bind: bool = True,
+    ) -> dict[str, Any]:
+        """运行期挂载一个成员：转 ``agents.mount_member``，把 status 带回去。"""
+        if not self.is_connected:
+            return {"success": False, "error": f"cluster '{self._cluster_id}' is shut down"}
+        view = await self._port.agents.mount_member(
+            agent_id=agent_id, member=member, version=version, bind=bind
+        )
+        return {"success": True, "data": view.model_dump(mode="json")}
+
+    async def unmount_member(self, agent_id: str, member: str, version: str) -> dict[str, Any]:
+        """运行期卸载一个成员：转 ``agents.unmount_member``，把 status 带回去。"""
+        if not self.is_connected:
+            return {"success": False, "error": f"cluster '{self._cluster_id}' is shut down"}
+        view = await self._port.agents.unmount_member(
+            agent_id=agent_id, member=member, version=version
+        )
+        return {"success": True, "data": view.model_dump(mode="json")}
+
     async def delete_assembly(self, agent_id: str) -> dict[str, Any]:
         """停止（若在线）并删除实例快照：转 ``agents.delete_assembly``。"""
         if not self.is_connected:
@@ -552,6 +576,19 @@ class PortClusterHandle:
 
         if command in {"register_ability", "unregister_ability"}:
             return await self._dispatch_ability(command, agent_id, payload)
+        if command == CommandType.AGENT_MOUNT_MEMBER.value:
+            return await self.mount_member(
+                agent_id,
+                str(payload.get("member") or ""),
+                str(payload.get("version") or ""),
+                bind=payload.get("bind", True) is not False,
+            )
+        if command == CommandType.AGENT_UNMOUNT_MEMBER.value:
+            return await self.unmount_member(
+                agent_id,
+                str(payload.get("member") or ""),
+                str(payload.get("version") or ""),
+            )
 
         raise ValueError(f"unsupported_command: {command}")
 
