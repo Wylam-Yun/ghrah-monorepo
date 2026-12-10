@@ -394,3 +394,91 @@ async def test_mount_unbound_records_bind_axis_not_available(harness: _Harness):
 
     assert mounted["axes"] == {"visible": True, "bind": False}
     assert "available" not in mounted["axes"]
+
+
+async def _restart_from_snapshot(harness: _Harness) -> _Harness:
+    """按实例快照重启 Agent，步骤与 CoreUnit._restore_from_snapshot 相同。
+
+    释放上一代的注册 → 从快照重新解析成员 → 重新物化 → 重建 Agent。
+    """
+    from ghrah.core.agents.assembly import member_axes_from_spec, prepare_member_requests
+    from ghrah.manifest.resolver import ResolvedAgent
+
+    await harness.materializer.release_registration(AGENT)
+    record = await harness.instances.get(AGENT)
+    assert record is not None
+    members, abilities = prepare_member_requests(
+        harness.materializer._source, record.members, restoring=True
+    )
+    resolved = ResolvedAgent(
+        config=harness.resolved.config,
+        abilities=abilities,
+        surface=harness.resolved.surface,
+        member_axes=member_axes_from_spec(members),
+        member_requests=members,
+    )
+    async with harness.materializer.registration(AGENT) as registration:
+        table = (await harness.materializer.materialize(agent=AGENT, resolved=resolved)).abilities
+        registration.committed = True
+    await harness.materializer.bind_run(AGENT, table)
+
+    llm = _RecordingLLM()
+    agent = AgentBuilder.from_config(
+        resolved.config,
+        abilities=table,
+        llm_factory=lambda config: llm,
+        tool_table_projector=harness.materializer.tool_table_projector(
+            AGENT, _Materialization(table)
+        ),
+    )
+    agent._llm = llm
+    harness.table = table
+    harness.agent = agent
+    harness.llm = llm
+    harness.resolved = resolved
+    return harness
+
+
+async def test_mounted_member_survives_restart(harness: _Harness):
+    """挂载后重启：成员仍在快照里、仍被授予、仍有执行对象、仍可调用。"""
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0")
+    restarted = await _restart_from_snapshot(harness)
+
+    snapshot = await restarted.instances.get(AGENT)
+    assert snapshot is not None
+    assert [item["member"] for item in snapshot.members] == [
+        "alpha.alpha_kit.op_a",
+        "beta.beta_kit.op_b",
+    ]
+    # 启动核定按「快照成员 + 策略」重算后，新成员的授权没有被撤掉。
+    assert await _granted_members(restarted, "beta_kit") == ["op_b"]
+    assert "op_b" in restarted.agent.get_abilities()
+    assert "op_b" in await restarted.visible_tools()
+
+    outcome = await restarted.call("op_b")
+    assert outcome.outcome.value == "success"
+    assert outcome.data == {"who": "beta.beta_kit.op_b"}
+
+
+async def test_mounted_unbound_member_survives_restart_as_unbound(harness: _Harness):
+    """未绑定挂载的成员重启后仍是可见未绑定，不会变成常驻，也不会被当成不可用。"""
+    await harness.mount("beta.beta_kit.op_b", version="0.1.0", bind=False)
+    restarted = await _restart_from_snapshot(harness)
+
+    snapshot_member = next(
+        item
+        for item in (await restarted.instances.get(AGENT)).members
+        if item["member"] == "beta.beta_kit.op_b"
+    )
+    assert snapshot_member["axes"] == {"visible": True, "bind": False}
+    assert "op_b" in restarted.agent.get_abilities()
+    assert "op_b" not in await restarted.visible_tools()
+    assert (await restarted.call("op_b")).outcome.value == "success"
+
+
+async def test_restart_keeps_only_what_is_in_the_snapshot(harness: _Harness):
+    """启动核定只认快照成员：没挂载过的包不会因为别处有记录而出现。"""
+    restarted = await _restart_from_snapshot(harness)
+
+    assert await _granted_members(restarted, "beta_kit") == []
+    assert "op_b" not in restarted.agent.get_abilities()
