@@ -127,6 +127,27 @@ class EntityModelConfigureOperation(EntityModel):
     expected_revision: int = Field(ge=1)
 
 
+class EntityMemberMountOperation(EntityModel):
+    """运行期给 Agent 挂载一个成员（Operation 或 Skill），不重启、不换 Agent ID。
+
+    成员全名与版本定位包里的一个成员。``bind`` 为真时工具常驻模型上下文，
+    为假时可见但未绑定（模型用 ``search_tools`` 才能发现）。
+    """
+
+    type: Literal["member.mount"]
+    member: Identifier
+    version: Identifier
+    bind: bool = True
+
+
+class EntityMemberUnmountOperation(EntityModel):
+    """运行期给 Agent 卸载一个成员，不重启。下一轮起模型不再看到它。"""
+
+    type: Literal["member.unmount"]
+    member: Identifier
+    version: Identifier
+
+
 AgentEntityOperation = Annotated[
     EntityReadOperation
     | EntityLifecycleOperation
@@ -137,7 +158,9 @@ AgentEntityOperation = Annotated[
     | EntityMessageOperation
     | EntityDeliveryOperation
     | EntityAbilityConfigureOperation
-    | EntityModelConfigureOperation,
+    | EntityModelConfigureOperation
+    | EntityMemberMountOperation
+    | EntityMemberUnmountOperation,
     Field(discriminator="type"),
 ]
 

@@ -83,6 +83,15 @@ export const AgentEntityOperationSchema = z.discriminatedUnion("type", [
       expected_revision: z.number().int().min(1),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal("member.mount"),
+      member: identifier,
+      version: identifier,
+      bind: z.boolean().optional().default(true),
+    })
+    .strict(),
+  z.object({ type: z.literal("member.unmount"), member: identifier, version: identifier }).strict(),
 ]);
 export const AgentEntityPayloadSchema = AgentIdentitySchema.extend({
   operation: AgentEntityOperationSchema,
