@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -251,6 +251,85 @@ class AgentInstanceStore:
             name=record.name,
             config=record.config,
             members=members,
+            surface=record.surface,
+            mcp_refs=record.mcp_refs,
+            incarnation_id=record.incarnation_id,
+        )
+
+    async def add_member(
+        self, agent_id: str, member: Mapping[str, Any]
+    ) -> AgentInstanceRecord | None:
+        """把一个成员追加进实例快照，其余字段原样保留。
+
+        成员以 ``(全名, 版本)`` 认身份：同一个包的新版本是另一条引用，不会被
+        当成「已存在」；完全相同的成员重复追加时快照不变（幂等）。
+
+        Args:
+            agent_id: 实例标识。
+            member: 定义态成员条目（``Member.to_wire()`` 形状，含 ``data``）。
+
+        Returns:
+            更新后的记录；实例不存在时返回 ``None``。
+        """
+        record = await self.get(agent_id)
+        if record is None:
+            return None
+        entry = dict(member)
+        if any(
+            item.get("member") == entry.get("member")
+            and item.get("version") == entry.get("version")
+            for item in record.members
+        ):
+            return record
+        return await self.save(
+            agent_id=agent_id,
+            name=record.name,
+            config=record.config,
+            members=[*record.members, entry],
+            surface=record.surface,
+            mcp_refs=record.mcp_refs,
+            incarnation_id=record.incarnation_id,
+        )
+
+    async def remove_member(
+        self, agent_id: str, member: str, *, version: str | None = None
+    ) -> AgentInstanceRecord | None:
+        """从实例快照移除一个成员，其余字段原样保留。
+
+        不给 ``version`` 时按全名匹配；同一全名有多个版本并存则拒绝，不猜
+        要移除哪一个。要移除的成员不在快照里时快照不变（幂等）。
+
+        Args:
+            agent_id: 实例标识。
+            member: 成员全名（``<namespace>.<name>.<key>``）。
+            version: 成员所属包的版本；多版本并存时必须给出。
+
+        Returns:
+            更新后的记录；实例不存在时返回 ``None``。
+
+        Raises:
+            ValueError: 未给版本而该全名有多个版本并存。
+        """
+        record = await self.get(agent_id)
+        if record is None:
+            return None
+        matching = [item for item in record.members if item.get("member") == member]
+        if version is None and len({item.get("version") for item in matching}) > 1:
+            raise ValueError(f"成员 {member} 在实例快照里有多个版本并存，移除时必须指明 version")
+        kept = [
+            item
+            for item in record.members
+            if not (
+                item.get("member") == member and (version is None or item.get("version") == version)
+            )
+        ]
+        if len(kept) == len(record.members):
+            return record
+        return await self.save(
+            agent_id=agent_id,
+            name=record.name,
+            config=record.config,
+            members=kept,
             surface=record.surface,
             mcp_refs=record.mcp_refs,
             incarnation_id=record.incarnation_id,
