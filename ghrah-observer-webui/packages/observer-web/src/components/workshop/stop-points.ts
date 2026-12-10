@@ -13,7 +13,7 @@ export const WORKSHOP_STOP_POINTS = [
     id: "requirements-missing",
     marker: "①",
     phrases: [
-      "请回答上面的问题，我再起草 Spec。",
+      "\u8bf7\u56de\u7b54\u4e0a\u9762\u7684\u95ee\u9898\uff0c\u6211\u518d\u8d77\u8349 Spec\u3002",
     ],
   },
   {
