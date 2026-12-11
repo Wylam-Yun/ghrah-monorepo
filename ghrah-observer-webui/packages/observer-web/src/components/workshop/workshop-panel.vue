@@ -326,10 +326,22 @@ const currentTaskBoundary = computed(() => {
   };
 });
 
+/**
+ * 新任务已声明专属 session、但 session 还没 reconcile 出来时，派生输入必须为空。
+ * 否则在这个短暂窗口里会退化成「无 session 旧任务」语义，把上一任务/更早全链的
+ * Spec、产物和用例快照进当前任务，等 sessionId 就位后污染也撤不掉。
+ */
+const derivationNodes = computed(() =>
+  taskSessionPending(task.value) ? [] : orderedBuilderNodes.value,
+);
+const derivationMessages = computed(() =>
+  taskSessionPending(task.value) ? [] : roomMessages.value,
+);
+
 const derived = computed(() =>
   deriveWorkshopState({
-    nodes: orderedBuilderNodes.value,
-    messages: roomMessages.value,
+    nodes: derivationNodes.value,
+    messages: derivationMessages.value,
     boundary: currentTaskBoundary.value,
     sessionId: task.value?.sessionId ?? null,
     progress: progressForDerive(),
@@ -1457,6 +1469,8 @@ async function syncCasesFromBuilderTurns() {
   const target = builder.value;
   const taskId = task.value?.taskId ?? null;
   if (!target || !taskId) return;
+  // 新任务 session 还没就位时不能按全量构造链扫：那会把上一任务的用例抢进当前任务。
+  if (taskSessionPending(task.value)) return;
   caseSyncInFlight = true;
   try {
     const sessionId = task.value?.sessionId ?? null;
@@ -1492,9 +1506,15 @@ async function syncCasesFromBuilderTurns() {
 }
 
 watch(
-  () => [viewNode.value, builder.value?.agentId ?? "", task.value?.taskId ?? ""] as const,
-  ([node, agentId, taskId]) => {
-    const key = `${taskId}:${agentId}`;
+  () =>
+    [
+      viewNode.value,
+      builder.value?.agentId ?? "",
+      task.value?.taskId ?? "",
+      task.value?.sessionId ?? "",
+    ] as const,
+  ([node, agentId, taskId, sessionId]) => {
+    const key = `${taskId}:${agentId}:${sessionId}`;
     if (key !== caseSyncTargetKey) {
       caseSyncTargetKey = key;
       caseTurnCache.clear();

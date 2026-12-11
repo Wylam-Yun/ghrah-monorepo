@@ -484,6 +484,29 @@ describe("WorkshopPanel 新建能力", () => {
     expect(index.tasks[index.currentTaskId].sessionId).toBeNull();
   });
 
+  it("session 还没 reconcile 出来时，全链里的旧 Spec 不会抢进新任务", async () => {
+    // create 一直 pending，任务保持在「已声明 sessionName、还没 sessionId」的窗口。
+    observerMock.createSession.mockReset().mockReturnValue(new Promise(() => {}));
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    // 这个节点属于上一任务/更早历史；新任务 session 没就位时绝不能把它派生成当前 Spec。
+    useActionChainsStore().setChain(CHAIN, [
+      textNode("old-spec-node", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z"),
+    ] as never);
+    await flushPromises();
+
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const current = index.tasks[index.currentTaskId];
+    expect(current.sessionName).toMatch(/^task-[0-9a-f]{8}$/);
+    expect(current.sessionId).toBeNull();
+    expect(current.title).toBe("");
+    const snapshots = loadWorkshopSnapshots(localStorage, PROJECT_ID);
+    expect(snapshots[current.taskId]?.specVersions ?? []).toHaveLength(0);
+    expect(wrapper.text()).not.toContain("安装点击验证");
+  });
+
   it("构造 Agent busy 时 activate 不阻塞建任务，而是排队到当前轮结束后重试", async () => {
     vi.useFakeTimers();
     try {
@@ -633,6 +656,11 @@ describe("WorkshopPanel 新建能力", () => {
   });
 
   it("类型待定的任务：Spec 出来后按 Spec 回填类型，并记下标题", async () => {
+    // 新任务先拿到自己的 session；只有这个 session 里的 Spec 才会参与派生。
+    observerMock.createSession.mockReset().mockResolvedValue({
+      success: true,
+      data: { session_id: "s1" },
+    });
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
@@ -1156,6 +1184,19 @@ describe("WorkshopPanel 环境测试页：用例", () => {
       50,
       "sess-current-task",
     );
+  });
+
+  it("新任务 session 还没就位时，用例同步不能退扫全量构造链", async () => {
+    await mockBuilderTurnTexts([fencedCase("上一任务的用例")]);
+    const { listAgentTurns } = await import("./workshop-api");
+    const wrapper = await mountAtTesting([], undefined, {
+      sessionName: "task-pending",
+      sessionId: null,
+    });
+    await flushPromises();
+
+    expect(vi.mocked(listAgentTurns)).not.toHaveBeenCalled();
+    expect(caseTexts(wrapper)).toEqual([]);
   });
 
   it("构造 Agent 只写了 Markdown 表格（2026-12-10 真机的情形）→ 没有 test-case 块就一条不进，也不报错", async () => {
