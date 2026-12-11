@@ -1227,8 +1227,8 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
       "cur-1": {
         ...blankTaskSnapshots("cur-1"),
         envMounts: [
-          { member: "demo.x.hello-check", version: "0.1.0", status: "already_mounted", error: "", at: "" },
-          { member: "demo.x.helper", version: "0.1.0", status: "mounted", error: "", at: "" },
+          { member: "demo.x.hello-check", version: "0.1.0", status: "already_mounted", error: "", at: "", agentId: "test-1" },
+          { member: "demo.x.helper", version: "0.1.0", status: "mounted", error: "", at: "", agentId: "test-1" },
         ],
       },
     };
@@ -1243,6 +1243,10 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
       chain: chainWithMemberRecords(),
       snapshots: stored,
     });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
     await flushPromises();
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
     expect(wrapper.text()).toContain("already_mounted");

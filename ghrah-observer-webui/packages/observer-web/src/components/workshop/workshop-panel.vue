@@ -1068,6 +1068,7 @@ async function prepareTestEnv() {
           status: typeof receipt.status === "string" ? receipt.status : "unknown",
           error: "",
           at: new Date().toISOString(),
+          agentId: target.agentId,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1077,6 +1078,7 @@ async function prepareTestEnv() {
           status: "error",
           error: message,
           at: new Date().toISOString(),
+          agentId: target.agentId,
         });
         failures.push(`${item.member}: ${message}`);
       }
@@ -1116,9 +1118,16 @@ const envReady = computed(() => {
   const members = artifactMemberRecords();
   if (members.length === 0) return false;
   const ok = new Set(["mounted", "already_mounted", "mounted_unbound"]);
+  const targetAgentId = testTarget.value?.agentId;
   return members.every((item) => {
     const receipt = envMounts.value.find(
-      (mount) => mount.member === item.member && mount.version === item.version,
+      (mount) =>
+        mount.member === item.member &&
+        mount.version === item.version &&
+        // 回执只对挂载时那个 Agent 有效：换目标后旧回执不算数（无 agentId 的
+        // 旧快照一律视为过期，宁可让用户重挂也不虚报就绪）。
+        targetAgentId !== undefined &&
+        mount.agentId === targetAgentId,
     );
     return receipt !== undefined && receipt.error === "" && ok.has(receipt.status);
   });

@@ -75,6 +75,9 @@ export interface WorkshopEnvMount {
   status: string;
   error: string;
   at: string;
+  /** 挂载发生在哪个 Agent 上：每任务专属测试 Agent 之后，回执只对同一个
+   * Agent 有效——换了目标（新建/重建）旧回执不能算数。 */
+  agentId?: string;
 }
 
 export interface WorkshopTaskSnapshots {
