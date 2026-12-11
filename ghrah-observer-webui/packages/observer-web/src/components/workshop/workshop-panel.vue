@@ -30,12 +30,14 @@ import { useObserver } from "@/composables/useObserver";
 import { useMarkdown } from "@/composables/useMarkdown";
 import {
   agentBundleExportPath,
+  agentTemplatesApi,
   BUILDER_AGENT_NAME,
   BuilderEndpointMissingError,
   createProjectAgent,
   downloadWorkshopExport,
   ensureBuilderTemplate,
   listAgentTurns,
+  listProjectAgents,
   packageExportPath,
   readAgentTurnDetail,
   readDraftFile,
@@ -899,6 +901,13 @@ const testTarget = computed<AgentTarget | null>(() => {
       return { projectId: props.projectId, agentId: id, agentName: name };
     }
   }
+  // 每任务专属测试 Agent 优先（用户 2026-12-11 决定：每任务新建 test-<能力名>，
+  // 避免固定 testagent 上多个相似能力互相混淆）；本任务还没创建时回退到固定
+  // testagent——那通常是创建流程还没跑完的短暂窗口。
+  const perTask = task.value?.testAgent;
+  if (perTask?.agentId && perTask?.agentName) {
+    return { projectId: props.projectId, agentId: perTask.agentId, agentName: perTask.agentName };
+  }
   const target = agents
     .agentsForProject(props.projectId)
     .find((agent) => agent.agentName === "testagent" || agent.agentName === "test-agent");
@@ -906,6 +915,90 @@ const testTarget = computed<AgentTarget | null>(() => {
     ? { projectId: target.projectId, agentId: target.agentId, agentName: target.agentName }
     : null;
 });
+
+/**
+ * 每任务测试 Agent：进入环境测试节点时页面自动创建 `test-<能力名>`。
+ * 模板用实例上的 `local.testagent`（它和固定 testagent 同一个模板，干净、无预挂成员），
+ * 创建后直接 start，随后「准备环境」把本次产物成员挂上去。
+ * 创建通道与挂载通道同为页面自己的实体命令通道：点击/进入即授权，无模型参与。
+ */
+const testAgentCreating = ref(false);
+
+function testAgentBaseName(): string {
+  const member = artifactMemberRecords()[0]?.member ?? "";
+  const key = (member.split(".").pop() ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (key) return `test-${key}`.slice(0, 48);
+  return `test-${(task.value?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
+}
+
+async function ensureTestAgent() {
+  const record = task.value;
+  if (!record || record.kind === "agent_template" || record.testAgent) return;
+  if (testAgentCreating.value) return;
+  const client = observer.client.value;
+  if (!client) return;
+  testAgentCreating.value = true;
+  try {
+    const list = await agentTemplatesApi().list({ namespace: "local", name: "testagent" });
+    const tpl = list.templates.find((item) => item.is_latest) ?? list.templates[0];
+    if (!tpl) {
+      testingError.value = t("workshop.testing.noTestTemplate");
+      return;
+    }
+    const base = testAgentBaseName();
+    const existing = new Set(
+      agents.agentsForProject(props.projectId).map((agent) => agent.agentName),
+    );
+    const name = existing.has(base) ? `${base}-${record.taskId.slice(0, 4)}` : base;
+    const created = await client.createAgentEntity({
+      project_id: props.projectId,
+      name,
+      start: true,
+      template_id: tpl.template_id,
+      revision: tpl.revision,
+    });
+    if (!created?.success) {
+      testingError.value = t("workshop.testing.createAgentFailed", {
+        detail: created?.error ?? t("workshop.testing.notRun.noReceipt"),
+      });
+      return;
+    }
+    // 创建回执不直接给 agent_id：按名字从项目 agents 里认领（创建后即刻可查）。
+    let found: { agentId: string; agentName: string } | null = null;
+    for (let attempt = 0; attempt < 10 && !found; attempt += 1) {
+      const list = await listProjectAgents(props.projectId).catch(() => null);
+      const hit = list?.agents.find((agent) => agent.specification.name === name);
+      const id = hit?.specification.agent_id;
+      if (typeof id === "string" && id) found = { agentId: id, agentName: name };
+      if (!found) await sleep(500);
+    }
+    if (!found) {
+      testingError.value = t("workshop.testing.createAgentFailed", {
+        detail: t("workshop.testing.createAgentNotVisible"),
+      });
+      return;
+    }
+    persistTask({ ...record, testAgent: found });
+  } catch (error) {
+    testingError.value = t("workshop.testing.createAgentFailed", {
+      detail: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    testAgentCreating.value = false;
+  }
+}
+
+// 进入环境测试节点时自动创建本任务的测试 Agent（幂等：已创建直接返回）。
+watch(
+  () => viewNode.value,
+  (node) => {
+    if (node === "testing") void ensureTestAgent();
+  },
+  { immediate: true },
+);
 
 /** 非模板产物（Skill/Operation）测的是"加载了该成员的测试 Agent"，
  * 不是产物本身——进入测试节点必须提示用户先让构造 Agent 准备环境。 */
@@ -1826,7 +1919,10 @@ onMounted(loadLocalState);
                     {{ testingBusy ? t("workshop.testing.running") : t("workshop.testing.run") }}
                   </UiButton>
                   <p class="workshop-muted">{{ t("workshop.testing.noJudgeHint") }}</p>
-                  <p v-if="!testTarget" class="workshop-warning">
+                  <p v-if="testAgentCreating" class="workshop-muted">
+                    {{ t("workshop.testing.creatingAgent") }}
+                  </p>
+                  <p v-if="!testTarget && !testAgentCreating" class="workshop-warning">
                     {{ t("workshop.testing.noTarget") }}
                   </p>
                 </footer>

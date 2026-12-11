@@ -24,6 +24,9 @@ export interface WorkshopTaskRecord {
   invalidateAfterNodeId: string | null;
   /** 记录列表里显示的名字：Spec 的标题；还没起草 Spec 时为空。 */
   title: string;
+  /** 本任务专属的测试 Agent：进入环境测试节点时页面自动创建（每任务一个，
+   * 用户 2026-12-11 决定），创建前为 null/undefined（旧记录没有此字段）。 */
+  testAgent?: { agentId: string; agentName: string } | null;
   updatedAt: string;
 }
 
@@ -147,6 +150,17 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
       typeof row.invalidateAfterNodeId === "string" ? row.invalidateAfterNodeId : null,
     // v2 之前没有这个字段；旧记录没有名字是正常的，不编造。
     title: typeof row.title === "string" ? row.title : "",
+    testAgent:
+      row.testAgent &&
+      typeof row.testAgent === "object" &&
+      !Array.isArray(row.testAgent) &&
+      typeof (row.testAgent as Record<string, unknown>).agentId === "string" &&
+      typeof (row.testAgent as Record<string, unknown>).agentName === "string"
+        ? {
+            agentId: (row.testAgent as Record<string, unknown>).agentId as string,
+            agentName: (row.testAgent as Record<string, unknown>).agentName as string,
+          }
+        : null,
     updatedAt: typeof row.updatedAt === "string" ? row.updatedAt : new Date(0).toISOString(),
   };
 }

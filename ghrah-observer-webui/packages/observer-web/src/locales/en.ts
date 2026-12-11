@@ -531,6 +531,11 @@ export default {
       noTrace: "The test agent has no turns yet — run the cases or send it a message.",
       traceLive: "latest turn · live",
       traceBackToLive: "Back to live",
+      creatingAgent: "Creating a dedicated test agent for this task…",
+      createAgentFailed: "Could not create the test agent: {detail}",
+      createAgentNotVisible: "created but not visible yet",
+      noTestTemplate: "Template local.testagent not found on this instance.",
+      testAgentLabel: "Test agent",
       skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
         "The agent under test must load the new artifact first, otherwise you are testing the old one.",

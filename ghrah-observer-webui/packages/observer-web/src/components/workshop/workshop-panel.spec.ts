@@ -39,6 +39,8 @@ vi.mock("./workshop-api", () => ({
   writeDraftFile: vi.fn(),
   listAgentTurns: vi.fn(),
   readAgentTurnDetail: vi.fn(),
+  agentTemplatesApi: vi.fn(),
+  listProjectAgents: vi.fn(),
 }));
 
 import WorkshopPanel from "./workshop-panel.vue";
@@ -46,6 +48,7 @@ import {
   blankTaskSnapshots,
   createTaskRecord,
   saveWorkshopSnapshots,
+  loadWorkshopTasks,
   saveWorkshopTasks,
   workshopTaskIndexStorageKey,
   type WorkshopTaskRecord,
@@ -1341,4 +1344,118 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     await flushPromises();
     expect(detail.mock.calls.length).toBeGreaterThan(before);
   });
+});
+
+describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    observerMock.client.value = null;
+  });
+
+  function chainWithRecords() {
+    const nodes = installableChain(true) as Array<Record<string, unknown>>;
+    const last = { ...(nodes.at(-1) as Record<string, unknown>) };
+    last.action_results = [
+      {
+        ability_name: "local.ability_creator.install_package",
+        action_result: {
+          success: true,
+          data: {
+            member_records: [
+              { member: "wylam.paper_collector.collect-papers", version: "0.1.0" },
+            ],
+          },
+        },
+      },
+    ];
+    nodes[nodes.length - 1] = last;
+    return nodes as never;
+  }
+
+  async function mountTestingReady() {
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+    ]);
+    return wrapper;
+  }
+
+  it("进入测试节点自动创建 test-<能力名> 并记入任务", async () => {
+    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    vi.mocked(agentTemplatesApi).mockReturnValue({
+      list: vi.fn().mockResolvedValue({
+        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+      }),
+    } as never);
+    const createAgentEntity = vi
+      .fn()
+      .mockResolvedValue({ success: true, data: {} });
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.resolve({
+        agents: [
+          {
+            specification: {
+              agent_id: "new-agent-1",
+              name: createAgentEntity.mock.calls[0]?.[0]?.name ?? "test-collect-papers",
+            },
+          },
+        ],
+      } as never),
+    );
+    observerMock.client.value = { createAgentEntity };
+
+    await mountTestingReady();
+    await flushPromises();
+
+    expect(createAgentEntity).toHaveBeenCalledTimes(1);
+    const call = createAgentEntity.mock.calls[0][0] as Record<string, unknown>;
+    expect(call.project_id).toBe(PROJECT_ID);
+    expect(call.start).toBe(true);
+    expect(call.template_id).toBe("tpl-1");
+    expect(call.revision).toBe(3);
+    expect(String(call.name)).toMatch(/^test-/);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.testAgent?.agentId).toBe("new-agent-1");
+    expect(index.tasks["cur-1"]?.testAgent?.agentName).toBe(String(call.name));
+  });
+
+  it("已有 testAgent 的任务不重复创建", async () => {
+    const createAgentEntity = vi.fn();
+    observerMock.client.value = { createAgentEntity };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    current.testAgent = { agentId: "old-1", agentName: "test-existing" };
+    await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    await flushPromises();
+    expect(createAgentEntity).not.toHaveBeenCalled();
+  });
+
 });
