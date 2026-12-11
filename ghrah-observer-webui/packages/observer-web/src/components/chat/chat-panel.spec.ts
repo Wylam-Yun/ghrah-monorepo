@@ -327,6 +327,21 @@ describe("ChatPanel", () => {
     expect(pending?.pending).toBe(true);
   });
 
+  it("beforeSend failure keeps the message out of the room and marks it retryable", async () => {
+    setup();
+    applyTranscript("r1", [logEntry("r1", 1, "architect", "agent", "history")]);
+    const beforeSend = vi.fn().mockRejectedValue(new Error("session not ready"));
+    const wrapper = mount(ChatPanel, {
+      props: { projectId: "p1", roomId: "r1", beforeSend },
+    });
+    await wrapper.vm.$nextTick();
+    await wrapper.find("textarea").setValue("wait for session");
+    await wrapper.find("form").trigger("submit");
+    await vi.waitFor(() => expect(beforeSend).toHaveBeenCalled());
+    expect(roomSendMock).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("session not ready");
+  });
+
   it("replays an unacknowledged injection request with the same ID and payload", async () => {
     const { chat } = setup();
     roomSendMock.mockRejectedValueOnce(new Error("connection lost")).mockResolvedValueOnce({

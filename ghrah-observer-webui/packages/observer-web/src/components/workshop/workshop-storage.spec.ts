@@ -189,6 +189,19 @@ describe("workshop task storage", () => {
     expect(loadWorkshopTasks(storage, "project-a").tasks.t1).toBeDefined();
   });
 
+  it("任务绑定的 sessionId 会随索引持久化；旧记录没有时读出 null", () => {
+    const withSession = {
+      ...newTask("t1"),
+      sessionId: "sess-1",
+    };
+    upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), withSession);
+    const loaded = loadWorkshopTasks(storage, PROJECT);
+    expect(loaded.tasks.t1?.sessionId).toBe("sess-1");
+    expect(loaded.tasks.t1 && { ...loaded.tasks.t1, sessionId: null }).toMatchObject({
+      sessionId: null,
+    });
+  });
+
   it("renameTask：起草 Spec 后记下标题；空标题不抹掉已有的名字", () => {
     const named = renameTask(newTask("t1"), "  安装点击验证  ");
     expect(named.title).toBe("安装点击验证");
@@ -212,6 +225,7 @@ describe("workshop snapshot storage", () => {
         installReceipts: [],
         templateVersions: [],
         testRounds: [],
+        caseBook: null,
         envMounts: [],
         delivery: null,
       },
@@ -223,6 +237,7 @@ describe("workshop snapshot storage", () => {
         installReceipts: [{ full_name: "demo.x", version: "0.1.0" }],
         templateVersions: [],
         testRounds: [],
+        caseBook: null,
         envMounts: [],
         delivery: null,
       },

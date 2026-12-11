@@ -448,18 +448,21 @@ export default {
     messages: {
       revisedSpec: "按这份 Spec 重新起草",
       fileEdited: "我手工修改了草稿文件 {path}。后续请基于这个新版本。",
+      confirmSave: "确认保存",
       revalidate:
         "请重新读取当前草稿，调用 build_package 和 validate_artifact，并把检查项原样贴出来。",
     },
     errors: {
       noRoom: "Workshop room is not ready.",
+      sessionActivateFailed:
+        "Could not activate this task’s builder session, so the message was not sent.",
+      sessionPending:
+        "Preparing the dedicated construction session for this task; try again in a moment.",
       sendFailed: "Failed to send the message.",
       roomFailed: "Failed to create the workshop room.",
       joinFailed: "Failed to add the builder agent to the room.",
       projectVersion: "Project version is unavailable.",
       agentNameRequired: "Enter the new agent name first.",
-      noCasesInChat:
-        "No test-case code blocks found in the chat. Ask the builder agent to output each case as a separate ```test-case block.",
       noEndpoint:
         "No LLM endpoint is configured in this instance, so the builder agent cannot be created. Add one under Models & MCP first, then retry.",
     },
@@ -513,12 +516,11 @@ export default {
     testing: {
       cases: "Test cases",
       addCase: "Add case",
-      importChat: "Import from chat",
-      importedAll: "Every case from the chat is already in the table.",
       upload: "Upload case file",
       formatHint:
-        "Ask the builder agent to draft cases, then click “Import from chat”. Each case is one test-case code block containing a plain sentence; it does not have to be JSON. You can also add cases yourself or upload an .md / .txt / .json file.",
-      empty: "No test cases yet. Click “Import from chat” or add one.",
+        "Ask the builder agent to draft cases. Each case is one test-case code block containing a plain sentence; once it appears in the builder agent’s chain, it is added here automatically. You can edit or delete rows, add cases yourself, or upload an .md / .txt / .json file.",
+      empty:
+        "No test cases yet. Cases drafted by the builder agent appear here automatically; you can also add one.",
       caseLabel: "Case {n}",
       input: "What this case says to the agent under test",
       ran: "Ran",

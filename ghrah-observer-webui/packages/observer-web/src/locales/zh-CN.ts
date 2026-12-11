@@ -426,18 +426,19 @@ export default {
     messages: {
       revisedSpec: "按这份 Spec 重新起草",
       fileEdited: "我手工修改了草稿文件 {path}。后续请基于这个新版本。",
+      confirmSave: "确认保存",
       revalidate:
         "请重新读取当前草稿，调用 build_package 和 validate_artifact，并把检查项原样贴出来。",
     },
     errors: {
       noRoom: "工坊 Room 尚未就绪。",
+      sessionActivateFailed: "没能切到本任务专属的构造会话，消息未发送。",
+      sessionPending: "正在准备本任务专属的构造会话，请稍后再试。",
       sendFailed: "消息发送失败。",
       roomFailed: "创建工坊 Room 失败。",
       joinFailed: "把构造 Agent 加入 Room 失败。",
       projectVersion: "项目版本号不可用。",
       agentNameRequired: "先填写新 Agent 的名字。",
-      noCasesInChat:
-        "聊天里没有找到用例。每条用例是一个 test-case 代码块；请让构造 Agent 按这个格式重新输出用例。",
       noEndpoint:
         "实例里还没有配置任何 LLM 模型端点，无法创建构造 Agent。请先去「模型与 MCP」添加一个模型端点，再重试。",
     },
@@ -490,12 +491,10 @@ export default {
     testing: {
       cases: "测试用例",
       addCase: "新增用例",
-      importChat: "从聊天导入",
-      importedAll: "聊天里的用例都已经在表里了。",
       upload: "上传用例文件",
       formatHint:
-        "让构造 Agent 起草用例，然后点「从聊天导入」。每条用例是一个 test-case 代码块，里面是一段话，不用写成 JSON。也可以自己新增，或上传 .md / .txt / .json 文件。",
-      empty: "还没有测试用例。可以点「从聊天导入」，或自己新增。",
+        "让构造 Agent 起草用例。每条用例是一个 test-case 代码块，里面是一段话；它出现在构造 Agent 的链上后会自动进表。可以直接改、删，也可以自己新增或上传 .md / .txt / .json 文件。",
+      empty: "还没有测试用例。构造 Agent 起草后会自动进表，也可以自己新增。",
       caseLabel: "用例 {n}",
       input: "这条用例要发给被测 Agent 的话",
       ran: "已运行",

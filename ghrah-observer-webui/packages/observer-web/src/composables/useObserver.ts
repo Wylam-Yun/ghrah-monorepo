@@ -550,9 +550,13 @@ export function useObserver() {
     return withClient((c) => c.listSessions(target));
   }
 
-  async function createSession(target: AgentTarget, options: { originSessionId?: string } = {}) {
+  async function createSession(
+    target: AgentTarget,
+    options: { name?: string; originSessionId?: string } = {},
+  ) {
     return withClient((c) =>
       c.createSession(target, {
+        name: options.name,
         originSessionId: options.originSessionId,
       }),
     );

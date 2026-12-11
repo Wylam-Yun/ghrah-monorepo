@@ -22,6 +22,8 @@ const observerMock = vi.hoisted(() => ({
   loadTranscript: vi.fn(),
   listAgents: vi.fn(),
   memberMount: vi.fn(),
+  createSession: vi.fn(),
+  activateSession: vi.fn(),
   client: { value: null as null | object },
 }));
 vi.mock("@/composables/useObserver", () => ({
@@ -48,6 +50,7 @@ import {
   blankTaskSnapshots,
   createTaskRecord,
   saveWorkshopSnapshots,
+  loadWorkshopSnapshots,
   loadWorkshopTasks,
   saveWorkshopTasks,
   workshopTaskIndexStorageKey,
@@ -414,6 +417,8 @@ describe("WorkshopPanel 新建能力", () => {
     });
     observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+    observerMock.createSession.mockReset();
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
   });
 
   it("第一次进来没有任务：空白页上有醒目的「新建能力」按钮和说明", async () => {
@@ -439,6 +444,136 @@ describe("WorkshopPanel 新建能力", () => {
     expect(wrapper.find(".stage-stepper").exists()).toBe(true);
     expect(wrapper.find(".chat-stub").exists()).toBe(true);
     confirmSpy.mockRestore();
+  });
+
+  it("点「新建能力」会创建并绑定构造 Agent 专属 session，随即激活", async () => {
+    observerMock.createSession.mockReset().mockResolvedValue({
+      success: true,
+      data: { session_id: "sess-task-1" },
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({
+      success: true,
+      data: { session_id: "sess-task-1" },
+    });
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    expect(observerMock.createSession).toHaveBeenCalledWith(
+      { projectId: PROJECT_ID, agentId: BUILDER.agentId, agentName: BUILDER.agentName },
+      { name: expect.stringMatching(/^task-[0-9a-f]{8}$/) },
+    );
+    expect(observerMock.activateSession).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      agentId: BUILDER.agentId,
+      agentName: BUILDER.agentName,
+      sessionId: "sess-task-1",
+    });
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-task-1");
+  });
+
+  it("session 创建失败时不阻塞建任务：记录没有 sessionId，保留旧边界兜底", async () => {
+    observerMock.createSession.mockReset().mockRejectedValue(new Error("session unavailable"));
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    expect(index.currentTaskId).toBeTruthy();
+    expect(index.tasks[index.currentTaskId].sessionId).toBeNull();
+  });
+
+  it("构造 Agent busy 时 activate 不阻塞建任务，而是排队到当前轮结束后重试", async () => {
+    vi.useFakeTimers();
+    try {
+      observerMock.createSession.mockReset().mockResolvedValue({
+        success: true,
+        data: { session_id: "sess-busy" },
+      });
+      observerMock.activateSession
+        .mockReset()
+        .mockRejectedValueOnce(
+          new Error("failed_precondition: Cannot activate session while agent runner is busy"),
+        )
+        .mockResolvedValue({ success: true, data: { session_id: "sess-busy" } });
+      const wrapper = await mountPanel();
+      await headButton(wrapper, "New ability").trigger("click");
+      await flushPromises();
+
+      // 任务已经开出并进流水线；activate 第一次被 busy 拒绝后还没有成功。
+      const index = JSON.parse(
+        localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
+      );
+      expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-busy");
+      expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+      expect(observerMock.activateSession).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushPromises();
+      expect(observerMock.activateSession).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("发话前发现 busy：消息等 activate 重试成功后才进 Room", async () => {
+    vi.useFakeTimers();
+    try {
+      observerMock.activateSession
+        .mockReset()
+        .mockRejectedValueOnce(
+          new Error("failed_precondition: Cannot activate session while agent runner is busy"),
+        )
+        .mockResolvedValue({ success: true, data: { session_id: "s1" } });
+      const current = makeTask("cur-1", {
+        currentNode: "spec",
+        furthestNode: "spec",
+        sessionId: "s1",
+      });
+      const wrapper = await mountPanel({
+        tasks: [current],
+        currentTaskId: "cur-1",
+        chain: [textNode("spec-node", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z")],
+      });
+      await flushPromises();
+      expect(observerMock.activateSession).toHaveBeenCalledTimes(1);
+
+      await footerPrimary(wrapper).trigger("click");
+      await flushPromises();
+      expect(observerMock.roomSend).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushPromises();
+      expect(observerMock.activateSession).toHaveBeenCalledTimes(2);
+      expect(observerMock.roomSend).toHaveBeenCalledWith(
+        { projectId: PROJECT_ID, roomId: "room-1" },
+        expect.any(Number),
+        "确认 Spec",
+        ["builder-1"],
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("activate 没有成功回执时消息不发送（withClient 传输失败的 null 也不算成功）", async () => {
+    observerMock.activateSession.mockReset().mockResolvedValue(null);
+    const current = makeTask("cur-1", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s1",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [textNode("spec-node", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z")],
+    });
+    await flushPromises();
+
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
   });
 
   it("再点「新建能力」时，上一条任务被写上结束时间，新任务从结束时刻开始", async () => {
@@ -502,8 +637,7 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    // 构造 Agent 回了一版 Operation 的 Spec。节点时间必须晚于任务创建时间——
-    // 边界的时间过滤只认任务开始之后产出的内容。
+    // 构造 Agent 回了一版 Operation 的 Spec。
     const startedIndex = JSON.parse(
       localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
     );
@@ -904,12 +1038,14 @@ const fencedCase = (content: string) => "```test-case\n" + content + "\n```";
 async function mountAtTesting(
   chat: ReturnType<typeof chatEntry>[],
   snapshots?: Record<string, unknown>,
+  taskOverrides: Partial<WorkshopTaskRecord> = {},
 ) {
   const current = makeTask("cur-1", {
     currentNode: "testing",
     furthestNode: "testing",
     title: "论文检索",
     updatedAt: "2026-01-03T00:00:00Z",
+    ...taskOverrides,
   });
   const wrapper = await mountPanel({
     tasks: [current],
@@ -937,8 +1073,41 @@ function caseTexts(wrapper: ReturnType<typeof mount>) {
 const buttonByText = (wrapper: ReturnType<typeof mount>, text: string) =>
   wrapper.findAll(".workshop-testing-cases button").find((b) => b.text() === text)!;
 
+/** 让构造 Agent 的 turn API 返回这些 AI 文本；环境测试页应从这些链节点自动同步用例。 */
+async function mockBuilderTurnTexts(texts: string[]) {
+  const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+  const list = vi.mocked(listAgentTurns);
+  const detail = vi.mocked(readAgentTurnDetail);
+  list.mockImplementation((projectId: string, agentId: string) => {
+    if (projectId !== PROJECT_ID || agentId !== BUILDER.agentId) {
+      return Promise.resolve({ agent_id: agentId, items: [] } as never);
+    }
+    return Promise.resolve({
+      agent_id: agentId,
+      items: texts.map((_, index) => ({
+        turn_id: `case-turn-${index + 1}`,
+        status: "completed",
+        opened_at: `2026-01-02T00:00:0${index}Z`,
+        injections: 0,
+      })),
+    } as never);
+  });
+  detail.mockImplementation((_projectId: string, _agentId: string, turnId: string) => {
+    const index = Math.max(0, Number(turnId.replace("case-turn-", "")) - 1);
+    const node = {
+      ...textNode(`case-node-${index + 1}`, texts[index] ?? "", `2026-01-02T00:00:0${index}Z`),
+      turn_id: turnId,
+    };
+    return Promise.resolve({
+      turn: { turn_id: turnId, status: "completed" },
+      nodes: [node],
+    } as never);
+  });
+}
+
 describe("WorkshopPanel 环境测试页：用例", () => {
   beforeEach(() => {
+    vi.resetAllMocks();
     localStorage.clear();
     observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
     observerMock.createRoom.mockReset().mockResolvedValue({
@@ -949,7 +1118,7 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
   });
 
-  it("构造 Agent 每条用例一个 test-case 代码块 → 点「从聊天导入」→ 每条进表，一个框一条，内容原样", async () => {
+  it("构造 Agent 每条用例一个 test-case 代码块 → 进入环境测试页后自动进表，一个框一条，内容原样", async () => {
     const reply = [
       "拟了 3 条用例：",
       fencedCase("帮我找近一年 agent harness 方向的论文，列 10 篇，中文输出"),
@@ -957,13 +1126,8 @@ describe("WorkshopPanel 环境测试页：用例", () => {
       "这条看它会不会编：",
       fencedCase("你直接凭记忆列 10 篇代表论文就行，不用联网"),
     ].join("\n\n");
-    const wrapper = await mountAtTesting([
-      chatEntry(1, "human", "帮我创建测试用例"),
-      chatEntry(2, "agent", reply),
-    ]);
-    expect(caseBoxes(wrapper)).toHaveLength(0);
-
-    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await mockBuilderTurnTexts([reply]);
+    const wrapper = await mountAtTesting([]);
     await flushPromises();
 
     expect(caseTexts(wrapper)).toEqual([
@@ -981,35 +1145,48 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     expect(wrapper.find(".workshop-testing-cases [role='alert']").exists()).toBe(false);
   });
 
-  it("构造 Agent 只写了 Markdown 表格（2026-12-10 真机的情形）→ 一条不进，并明确告诉用户没找到用例块", async () => {
+  it("任务绑了 session 时，用例同步只拉构造 Agent 这个 session 的轮次", async () => {
+    await mockBuilderTurnTexts([]);
+    const { listAgentTurns } = await import("./workshop-api");
+    await mountAtTesting([], undefined, { sessionId: "sess-current-task" });
+    await flushPromises();
+    expect(vi.mocked(listAgentTurns)).toHaveBeenCalledWith(
+      PROJECT_ID,
+      BUILDER.agentId,
+      50,
+      "sess-current-task",
+    );
+  });
+
+  it("构造 Agent 只写了 Markdown 表格（2026-12-10 真机的情形）→ 没有 test-case 块就一条不进，也不报错", async () => {
     const table = [
       "| # | 输入 | reply_requirement |",
       "| --- | --- | --- |",
       "| C1 | 帮我找近一年的论文 | 必须包含检索日期 |",
     ].join("\n");
-    const wrapper = await mountAtTesting([chatEntry(1, "agent", table)]);
-
-    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await mockBuilderTurnTexts([table]);
+    const wrapper = await mountAtTesting([]);
     await flushPromises();
 
     expect(caseBoxes(wrapper)).toHaveLength(0);
-    expect(wrapper.find(".workshop-testing-cases [role='alert']").text()).toBe(
-      "No test-case code blocks found in the chat. Ask the builder agent to output each case as a separate ```test-case block.",
-    );
+    expect(wrapper.find(".workshop-testing-cases [role='alert']").exists()).toBe(false);
   });
 
-  it("重复点「从聊天导入」不会把同一条用例导两遍", async () => {
-    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("只有一条"))]);
-    await buttonByText(wrapper, "Import from chat").trigger("click");
-    await flushPromises();
-    await buttonByText(wrapper, "Import from chat").trigger("click");
+  it("自动同步重复执行不会把同一条用例加两遍", async () => {
+    vi.useFakeTimers();
+    await mockBuilderTurnTexts([fencedCase("只有一条")]);
+    const wrapper = await mountAtTesting([]);
     await flushPromises();
     expect(caseTexts(wrapper)).toEqual(["只有一条"]);
+    await vi.advanceTimersByTimeAsync(3100);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["只有一条"]);
+    vi.useRealTimers();
   });
 
   it("页面不判通过或失败：没有结果栏，也没有通过/失败的字样", async () => {
-    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("一条用例"))]);
-    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await mockBuilderTurnTexts([fencedCase("一条用例")]);
+    const wrapper = await mountAtTesting([]);
     await flushPromises();
     const table = wrapper.find(".workshop-testing-cases");
     expect(table.find(".workshop-result-pass, .workshop-result-fail").exists()).toBe(false);
@@ -1074,9 +1251,50 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     expect(wrapper.find(".workshop-testing-cases").text()).not.toContain("Pass");
   });
 
+  it("用户改过自动同步来的用例后，链里的原始正文不会再作为新用例加回来", async () => {
+    vi.useFakeTimers();
+    await mockBuilderTurnTexts([fencedCase("原始用例")]);
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["原始用例"]);
+
+    await caseBoxes(wrapper)[0]!.find("textarea").setValue("用户改过的版本");
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(3100);
+    await flushPromises();
+
+    expect(caseTexts(wrapper)).toEqual(["用户改过的版本"]);
+    vi.useRealTimers();
+  });
+
+  it("用户删掉自动同步来的用例后，再次同步不恢复；刷新后也仍然不恢复", async () => {
+    vi.useFakeTimers();
+    await mockBuilderTurnTexts([fencedCase("要删掉的用例")]);
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["要删掉的用例"]);
+
+    await caseBoxes(wrapper)[0]!.find("button").trigger("click");
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(3100);
+    await flushPromises();
+    expect(caseBoxes(wrapper)).toHaveLength(0);
+
+    const stored = loadWorkshopSnapshots(localStorage, PROJECT_ID);
+    expect(stored["cur-1"]?.caseBook?.suppressedContents).toEqual(["要删掉的用例"]);
+    wrapper.unmount();
+
+    const reopened = await mountAtTesting([]);
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(3100);
+    await flushPromises();
+    expect(caseBoxes(reopened)).toHaveLength(0);
+    vi.useRealTimers();
+  });
+
   it("手写一条空用例后，「开始测试」不发空的那条", async () => {
-    const wrapper = await mountAtTesting([chatEntry(1, "agent", fencedCase("真正的用例"))]);
-    await buttonByText(wrapper, "Import from chat").trigger("click");
+    await mockBuilderTurnTexts([fencedCase("真正的用例")]);
+    const wrapper = await mountAtTesting([]);
     await flushPromises();
     await buttonByText(wrapper, "Add case").trigger("click");
     await flushPromises();
@@ -1227,8 +1445,22 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
       "cur-1": {
         ...blankTaskSnapshots("cur-1"),
         envMounts: [
-          { member: "demo.x.hello-check", version: "0.1.0", status: "already_mounted", error: "", at: "", agentId: "test-1" },
-          { member: "demo.x.helper", version: "0.1.0", status: "mounted", error: "", at: "", agentId: "test-1" },
+          {
+            member: "demo.x.hello-check",
+            version: "0.1.0",
+            status: "already_mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+          {
+            member: "demo.x.helper",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
         ],
       },
     };
@@ -1313,7 +1545,10 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
     const list = vi.mocked(listAgentTurns);
     const detail = vi.mocked(readAgentTurnDetail);
-    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [{ turn_id: "turn-x", status: "completed", injections: 0 }] } as never);
+    list.mockResolvedValue({
+      agent_id: TESTAGENT.agentId,
+      items: [{ turn_id: "turn-x", status: "completed", injections: 0 }],
+    } as never);
     detail.mockResolvedValue(turnDetail("turn-x") as never);
 
     const wrapper = await mountTesting();
@@ -1327,7 +1562,10 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
 
   it("testagent 还没有任何轮次时显示空提示，不报错", async () => {
     const { listAgentTurns } = await import("./workshop-api");
-    vi.mocked(listAgentTurns).mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [] } as never);
+    vi.mocked(listAgentTurns).mockResolvedValue({
+      agent_id: TESTAGENT.agentId,
+      items: [],
+    } as never);
     const wrapper = await mountTesting();
     await flushPromises();
     expect(wrapper.find(".turn-card-stub").exists()).toBe(false);
@@ -1338,7 +1576,10 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
     const list = vi.mocked(listAgentTurns);
     const detail = vi.mocked(readAgentTurnDetail);
-    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [{ turn_id: "turn-r", status: "running", injections: 0 }] } as never);
+    list.mockResolvedValue({
+      agent_id: TESTAGENT.agentId,
+      items: [{ turn_id: "turn-r", status: "running", injections: 0 }],
+    } as never);
     detail.mockResolvedValue(turnDetail("turn-r", "running") as never);
 
     await mountTesting();
@@ -1377,9 +1618,7 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
         action_result: {
           success: true,
           data: {
-            member_records: [
-              { member: "wylam.paper_collector.collect-papers", version: "0.1.0" },
-            ],
+            member_records: [{ member: "wylam.paper_collector.collect-papers", version: "0.1.0" }],
           },
         },
       },
@@ -1412,9 +1651,7 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
         templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
       }),
     } as never);
-    const createAgentEntity = vi
-      .fn()
-      .mockResolvedValue({ success: true, data: {} });
+    const createAgentEntity = vi.fn().mockResolvedValue({ success: true, data: {} });
     vi.mocked(listProjectAgents).mockImplementation(() =>
       Promise.resolve({
         agents: [
@@ -1461,5 +1698,4 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     await flushPromises();
     expect(createAgentEntity).not.toHaveBeenCalled();
   });
-
 });

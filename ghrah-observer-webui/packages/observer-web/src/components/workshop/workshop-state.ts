@@ -13,11 +13,8 @@ export type WorkshopNodeState = "idle" | "done" | "active" | "waiting" | "failed
 
 export interface WorkshopTaskBoundary {
   startAfterNodeId: string | null;
-  startedAt: string;
   /** 下一个任务开始的边界节点；有它时当前任务只取到它（含）为止。 */
   endAtNodeId?: string | null;
-  /** 下一个任务的创建时间；Room 投影没有节点身份，必须用时间切出结束边界。 */
-  endedAt?: string;
 }
 
 export interface WorkshopProgress {
@@ -34,13 +31,19 @@ export interface WorkshopMessageInput {
   author?: string;
   authorType?: string;
   timestamp?: number;
-  nodeId?: string;
+  nodeId?: string | null;
+  /** Room 投影里这条输入触发的轮次；还没被消费时为 null/缺省。 */
+  turnId?: string | null;
+  /** 该轮次所属的构造 Agent session（由 Room 的 turn 卡片反查）。 */
+  sessionId?: string | null;
 }
 
 export interface DeriveWorkshopStateInput {
   nodes: readonly ActionNode[];
   messages?: readonly WorkshopMessageInput[];
   boundary: WorkshopTaskBoundary | null;
+  /** 任务绑定的构造 Agent session。有它时链节点按 session 结构过滤，不再用时间边界切节点。 */
+  sessionId?: string | null;
   progress: WorkshopProgress;
   kind?: WorkshopArtifactKind;
 }
@@ -151,10 +154,8 @@ export function nodesAfterBoundary(
   const ordered = sortActionNodes(nodes);
   const marker = boundary?.startAfterNodeId;
   const startIndex = marker ? ordered.findIndex((node) => node.id === marker) : -1;
-  // start 标记因分页没加载到时不能返回空（Spec 会随翻页闪烁），也不能放开全部历史
-  // （旧任务的 Spec 会串进来）——退回纯时间过滤。时间过滤在两种情况下都是必须的兜底：
-  // 1. 标记节点缺失（分页中）；2. 点击「新建能力」时浏览器里的链是旧的，
-  //    startAfterNodeId 记的是过时的节点，标记之后、点击之前的旧任务尾巴会混进切片。
+  // start 标记因分页没加载到时无法结构定位；这里没有第二套时间推断可退。
+  // session 才是新任务的隔离事实，节点边界只是无 session 旧记录的尽力裁剪。
   const startExclusive = marker && startIndex >= 0 ? startIndex + 1 : 0;
   let endExclusive = ordered.length;
   const endMarker = boundary?.endAtNodeId;
@@ -164,19 +165,7 @@ export function nodesAfterBoundary(
     const endIndex = ordered.findIndex((node) => node.id === endMarker);
     if (endIndex >= 0) endExclusive = endIndex + 1;
   }
-  const sliced = ordered.slice(startExclusive, endExclusive);
-  const startedMs = Date.parse(boundary?.startedAt ?? "");
-  const endedMs = Date.parse(boundary?.endedAt ?? "");
-  if (!Number.isFinite(startedMs) && !Number.isFinite(endedMs)) return sliced;
-  // 节点时间戳是「构造 Agent 回完话」的时间，必然晚于触发它的用户消息，更晚于任务创建
-  // 点击——所以 startedAt 过滤不会误杀本任务节点。timestamp 缺失/不可解析归 0：
-  // 起始侧放行（靠拓扑切片约束），结束侧排除（无法证明它属于本任务）。
-  return sliced.filter((node) => {
-    const ms = nodeTimeMs(node.timestamp);
-    if (Number.isFinite(startedMs) && ms > 0 && ms < startedMs) return false;
-    if (Number.isFinite(endedMs) && (ms === 0 || ms > endedMs)) return false;
-    return true;
-  });
+  return ordered.slice(startExclusive, endExclusive);
 }
 
 function nodesAfterMarker(
@@ -202,20 +191,6 @@ function textOfMessage(message: { content_blocks?: readonly unknown[] }): string
 function roomTimeMs(timestamp: number | undefined): number {
   if (timestamp === undefined || !Number.isFinite(timestamp)) return 0;
   return timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
-}
-
-/** 判断一条 Room 投影消息是否落在任务边界内；缺时间戳的消息在有时界时不予采信。 */
-export function roomMessageWithinBoundary(
-  timestamp: number | undefined,
-  boundary: WorkshopTaskBoundary | null,
-): boolean {
-  if (!boundary) return true;
-  const ms = roomTimeMs(timestamp);
-  const startedMs = Date.parse(boundary.startedAt);
-  if (Number.isFinite(startedMs) && ms > 0 && ms < startedMs) return false;
-  const endedMs = Date.parse(boundary.endedAt ?? "");
-  if (Number.isFinite(endedMs) && (ms === 0 || ms > endedMs)) return false;
-  return true;
 }
 
 /** 节点时间戳是 ISO 字符串；缺失或不可解析时归 0，只影响跨源排序的相对位置。 */
@@ -458,15 +433,13 @@ export function parseGhrahSpecTexts(texts: readonly string[]): SpecParseResult {
 export function extractLatestSpec(
   nodes: readonly ActionNode[],
   messages: readonly WorkshopMessageInput[] = [],
-  boundaryStartedAt = "",
-  boundaryEndedAt = "",
+  sessionId = "",
 ): SpecParseResult {
   // 节点正文与 Room 文本投影都可能是 Spec 载体：节点承载构造 Agent 的起草，
   // Room 承载用户回发的手改版。两边按统一时间戳（epoch 毫秒）排序后取时间上
   // 最后一份 ghrah-spec 代码块——只认节点会让用户编辑版永远被旧起草盖住。
-  const boundary = boundaryStartedAt
-    ? { startAfterNodeId: null, startedAt: boundaryStartedAt, endedAt: boundaryEndedAt }
-    : null;
+  // session 任务不按时间猜归属：能反查到 session 的必须有同一个 session；
+  // 还没被消费的输入没有 turn/session，它是当前激活 session 的待处理输入，先放行。
   const timed: { timeMs: number; text: string }[] = [];
   for (const node of nodes) {
     const timeMs = nodeTimeMs(node.timestamp);
@@ -477,8 +450,12 @@ export function extractLatestSpec(
     }
   }
   for (const message of messages) {
-    // 节点历史已由上游按任务边界裁剪；Room 投影覆盖全部历史，在这里按任务开始/结束时间过滤。
-    if (!roomMessageWithinBoundary(message.timestamp, boundary)) continue;
+    // 节点历史已由上游裁剪；Room 投影覆盖全部历史。session 任务按 turn→session 归属过滤。
+    // 没有 sessionId 的旧记录不做时间推断，这是 session 隔离落地前留下的降级形态。
+    if (sessionId) {
+      if (message.sessionId && message.sessionId !== sessionId) continue;
+      if (!message.sessionId && message.turnId) continue;
+    }
     if (message.content) {
       timed.push({ timeMs: roomTimeMs(message.timestamp), text: message.content });
     }
@@ -626,15 +603,12 @@ function completeReview(events: readonly WorkshopToolEvent[]): boolean {
 export function deriveWorkshopState(input: DeriveWorkshopStateInput): DerivedWorkshopState {
   const kind = input.kind ?? "skill";
   const orderedNodes = sortActionNodes(input.nodes);
-  const taskNodes = nodesAfterBoundary(orderedNodes, input.boundary);
+  const taskNodes = input.sessionId
+    ? orderedNodes.filter((node) => node.session_id === input.sessionId)
+    : nodesAfterBoundary(orderedNodes, input.boundary);
   const effectiveNodes = nodesAfterMarker(taskNodes, input.progress.invalidateAfterNodeId);
   const events = collectEvents(effectiveNodes);
-  const spec = extractLatestSpec(
-    taskNodes,
-    input.messages ?? [],
-    input.boundary?.startedAt ?? "",
-    input.boundary?.endedAt ?? "",
-  );
+  const spec = extractLatestSpec(taskNodes, input.messages ?? [], input.sessionId ?? "");
   const validation = validationSummary(events, kind);
   const artifacts = deriveArtifacts(events);
   const reviewComplete = completeReview(events);
@@ -776,6 +750,10 @@ export interface WorkshopTestCase {
   id: string;
   content: string;
   turnId?: string;
+  /** agent = 构造 Agent 链节点自动同步；manual/upload = 用户手写或文件导入。 */
+  origin?: "agent" | "manual" | "upload";
+  /** 自动同步进来时的原始正文。用户后来改了正文也保留它，防止原正文再次被当成新用例。 */
+  sourceContent?: string;
 }
 
 /** 用例代码块的语言标记。构造 Agent 每条用例单独一个这样的代码块。 */
@@ -804,6 +782,64 @@ export function parseTestCaseTexts(texts: readonly string[]): WorkshopTestCase[]
   const cases: WorkshopTestCase[] = [];
   for (const text of texts) cases.push(...parseTestCaseBlocks(text));
   return cases.map((item, index) => ({ ...item, id: `case-${index + 1}` }));
+}
+
+/** 用例归属/去重用的正文键：块解析已经 trim，这里再统一一次，避免手写时空白差异造成重复。 */
+export function testCaseContentKey(content: string): string {
+  return content.trim();
+}
+
+/** 从一串链节点里取构造 Agent 自己发出的文本（只认 ai；用户/工具转发的话不是用例来源）。 */
+export function aiTextsFromActionNodes(nodes: readonly ActionNode[]): string[] {
+  const texts: string[] = [];
+  for (const node of sortActionNodes(nodes)) {
+    for (const message of node.messages_delta ?? []) {
+      if (message.role !== "ai") continue;
+      const text = wireMessageText(message);
+      if (text.trim()) texts.push(text);
+    }
+  }
+  return texts;
+}
+
+/** 稳定 id：同一份自动用例内容无论第几次同步都是同一个 id，不依赖扫描时的序号。 */
+export function syncedTestCaseId(content: string): string {
+  let hash = 5381;
+  for (const char of content) hash = ((hash << 5) + hash + char.codePointAt(0)!) >>> 0;
+  return `agent-case-${hash.toString(16)}`;
+}
+
+/**
+ * 把构造 Agent 链节点里同步到的用例并入当前表。
+ *
+ * 保留人工修改/删除的关键在两层键：
+ * - 已占用键优先取 `sourceContent`（自动用例的原始正文），用户把正文改了之后，
+ *   原始正文仍算已处理，不会作为「新用例」再插入一遍；
+ * - `suppressedContents` 记录用户删掉过的正文，之后同一正文再出现在链里也不恢复。
+ */
+export function mergeSyncedTestCases(input: {
+  current: readonly WorkshopTestCase[];
+  synced: readonly WorkshopTestCase[];
+  suppressedContents: readonly string[];
+}): { cases: WorkshopTestCase[]; added: WorkshopTestCase[] } {
+  const suppressed = new Set(input.suppressedContents.map(testCaseContentKey));
+  const occupied = new Set(
+    input.current.map((item) => testCaseContentKey(item.sourceContent ?? item.content)),
+  );
+  const added: WorkshopTestCase[] = [];
+  for (const item of input.synced) {
+    const key = testCaseContentKey(item.sourceContent ?? item.content);
+    if (!key || suppressed.has(key) || occupied.has(key)) continue;
+    occupied.add(key);
+    added.push({
+      ...item,
+      id: syncedTestCaseId(key),
+      content: key,
+      origin: "agent",
+      sourceContent: key,
+    });
+  }
+  return { cases: [...input.current, ...added], added };
 }
 
 /**

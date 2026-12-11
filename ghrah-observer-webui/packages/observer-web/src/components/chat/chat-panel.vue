@@ -48,6 +48,8 @@ import UiSelect from "@/components/ui/select.vue";
 const props = defineProps<{
   projectId: string;
   roomId: string;
+  /** 发送前的外部闸门（如 Workshop 先切到任务 session）；抛错时这条待发消息标错，不落 Room。 */
+  beforeSend?: () => void | Promise<void>;
 }>();
 
 const emit = defineEmits<{
@@ -247,6 +249,19 @@ async function handleSend(targets: string[], content: string, blocks: ChatBlock[
     roomSend: { requestId: generateRequestId(), deliveryPolicy: deliveryPolicy.value, blocks },
   });
   deliveryPolicy.value = "queue";
+  if (props.beforeSend) {
+    try {
+      await props.beforeSend();
+    } catch (error) {
+      chat.markPendingErrorBySeq(
+        target,
+        pending.clientSeq,
+        error instanceof Error ? error.message : String(error),
+        true,
+      );
+      return;
+    }
+  }
   void sendPending(pending);
   sticky.value = true;
   await nextTick(() => scrollToBottom());

@@ -5,6 +5,7 @@
 import type { ActionNode } from "@ghrah/protocol";
 import { describe, expect, it } from "vitest";
 import {
+  aiTextsFromActionNodes,
   applySpecEdits,
   candidateCaseTurnIds,
   coerceTestCase,
@@ -18,6 +19,7 @@ import {
   parseTestCaseBlocks,
   parseTestCaseTexts,
   parseTestCasesFile,
+  mergeSyncedTestCases,
   specDocument,
   specIdentity,
   syncCasesForTask,
@@ -334,7 +336,7 @@ describe("deriveWorkshopState", () => {
   it("honors the task boundary for out-of-order history", () => {
     const state = deriveWorkshopState({
       nodes: [node("2", "1", [], spec), node("1", null)],
-      boundary: { startAfterNodeId: "1", startedAt: "2026-01-01T00:00:00Z" },
+      boundary: { startAfterNodeId: "1" },
       progress,
       kind: "skill",
     });
@@ -342,7 +344,7 @@ describe("deriveWorkshopState", () => {
     expect(state.complete.requirements).toBe(true);
     const before = deriveWorkshopState({
       nodes: [node("2", "1", [], spec), node("1", null)],
-      boundary: { startAfterNodeId: "2", startedAt: "2026-01-01T00:00:00Z" },
+      boundary: { startAfterNodeId: "2" },
       progress,
       kind: "skill",
     });
@@ -359,9 +361,7 @@ describe("deriveWorkshopState", () => {
       ],
       boundary: {
         startAfterNodeId: "1",
-        startedAt: "2026-01-01T00:00:01Z",
         endAtNodeId: "3",
-        endedAt: "2026-01-01T00:00:03.500Z",
       },
       progress,
       kind: "skill",
@@ -371,57 +371,20 @@ describe("deriveWorkshopState", () => {
     if (state.spec.status === "valid") expect(state.spec.value.title).toBe("first-task");
   });
 
-  it("drops the previous task's tail when startAfterNodeId was recorded from a stale chain", () => {
-    // 真机情形：点击「新建能力」时浏览器里的链还没刷新，startAfterNodeId 记的是旧节点 1；
-    // 旧任务的节点 2 在点击前已完成（00:00:02 < startedAt 00:00:05），不能混进新任务。
+  it("with a task session, chain nodes are filtered by session instead of the legacy boundary", () => {
+    const previous = { ...node("1", null, [], specBlock("previous-task")), session_id: "s-old" };
+    const current = { ...node("2", "1", [], specBlock("current-task")), session_id: "s-current" };
     const state = deriveWorkshopState({
-      nodes: [
-        node("1", null),
-        node("2", "1", [], specBlock("previous-task")),
-        node("6", "2", [], specBlock("current-task")),
-      ],
-      boundary: { startAfterNodeId: "1", startedAt: "2026-01-01T00:00:05Z" },
-      progress,
-      kind: "skill",
-    });
-    expect(state.taskNodes.map((item) => item.id)).toEqual(["6"]);
-    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("current-task");
-  });
-
-  it("falls back to the time filter when the start marker is missing from paged history", () => {
-    // 分页还没翻到 startAfterNodeId（节点 0）时：任务不空也不串——
-    // 开始时间之前的旧节点被时间过滤掉，本任务节点正常保留。
-    const state = deriveWorkshopState({
-      nodes: [
-        node("2", "1", [], specBlock("previous-task")),
-        node("6", "2", [], specBlock("current-task")),
-      ],
-      boundary: { startAfterNodeId: "0", startedAt: "2026-01-01T00:00:05Z" },
-      progress,
-      kind: "skill",
-    });
-    expect(state.taskNodes.map((item) => item.id)).toEqual(["6"]);
-    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("current-task");
-  });
-
-  it("uses endedAt as a fallback when the ending node is missing from paged history", () => {
-    const state = deriveWorkshopState({
-      nodes: [
-        node("1", null),
-        node("2", "1", [], specBlock("first-task")),
-        node("4", "2", [], specBlock("late-or-next-task")),
-      ],
-      boundary: {
-        startAfterNodeId: "1",
-        startedAt: "2026-01-01T00:00:01Z",
-        endAtNodeId: "missing",
-        endedAt: "2026-01-01T00:00:03Z",
-      },
+      nodes: [previous, current],
+      // 故意给一个会裁掉全部内容的旧节点边界：有 sessionId 时它不能再参与隔离判断。
+      boundary: { startAfterNodeId: "2" },
+      sessionId: "s-current",
       progress,
       kind: "skill",
     });
     expect(state.taskNodes.map((item) => item.id)).toEqual(["2"]);
-    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("first-task");
+    expect(state.spec.status).toBe("valid");
+    if (state.spec.status === "valid") expect(state.spec.value.title).toBe("current-task");
   });
 
   it("uses the last validation result and marks retries failed", () => {
@@ -585,6 +548,66 @@ describe("test cases: one ```test-case block per case", () => {
     // 没有正文的丢掉。
     expect(coerceTestCase({ input: "  " }, 0)).toBeNull();
     expect(coerceTestCase("不是对象", 0)).toBeNull();
+  });
+});
+
+describe("builder chain case sync helpers", () => {
+  it("只从链节点里的 ai 文本取用例，用户/工具消息不算", () => {
+    const ai = node("1", null, [], "```test-case\nAI 起草的用例\n```");
+    const userLike = {
+      ...node("2", "1", [], ""),
+      messages_delta: [
+        {
+          role: "user",
+          content_blocks: [{ type: "text", text: "```test-case\n用户随口贴的块\n```" }],
+          source: "user",
+          metadata: {},
+        },
+      ],
+    } as ActionNode;
+    expect(aiTextsFromActionNodes([userLike, ai])).toEqual(["```test-case\nAI 起草的用例\n```"]);
+  });
+
+  it("mergeSyncedTestCases：新正文追加为 agent 用例，同正文不重复", () => {
+    const first = mergeSyncedTestCases({
+      current: [{ id: "m1", content: "手写", origin: "manual" }],
+      synced: [
+        { id: "", content: "链上的用例" },
+        { id: "", content: "链上的用例" },
+        { id: "", content: "手写" },
+      ],
+      suppressedContents: [],
+    });
+    expect(first.cases.map((item) => item.content)).toEqual(["手写", "链上的用例"]);
+    expect(first.cases[1]).toMatchObject({ origin: "agent", sourceContent: "链上的用例" });
+    const second = mergeSyncedTestCases({
+      current: first.cases,
+      synced: [{ id: "", content: "链上的用例" }],
+      suppressedContents: [],
+    });
+    expect(second.added).toEqual([]);
+    expect(second.cases).toHaveLength(2);
+  });
+
+  it("mergeSyncedTestCases：用户改过自动用例后，原始正文不会作为新用例回来；删过的正文也不恢复", () => {
+    const edited = {
+      id: "a1",
+      content: "用户改过的版本",
+      origin: "agent" as const,
+      sourceContent: "原始用例",
+    };
+    const merged = mergeSyncedTestCases({
+      current: [edited],
+      synced: [{ id: "", content: "原始用例" }],
+      suppressedContents: [],
+    });
+    expect(merged.added).toEqual([]);
+    const suppressed = mergeSyncedTestCases({
+      current: [],
+      synced: [{ id: "", content: "原始用例" }],
+      suppressedContents: ["原始用例"],
+    });
+    expect(suppressed.cases).toEqual([]);
   });
 });
 
@@ -763,7 +786,6 @@ describe("extractLatestSpec time merge", () => {
           timestamp: Date.parse("2026-01-01T00:00:05Z"),
         },
       ],
-      "2026-01-01T00:00:00Z",
     );
     expect(result.status).toBe("valid");
     if (result.status === "valid") expect(result.value.title).toBe("room-version");
@@ -778,7 +800,6 @@ describe("extractLatestSpec time merge", () => {
           timestamp: Date.parse("2026-01-01T00:00:01Z") / 1000,
         },
       ],
-      "2026-01-01T00:00:00Z",
     );
     expect(result.status).toBe("valid");
     if (result.status === "valid") expect(result.value.title).toBe("node-version");
@@ -794,43 +815,55 @@ describe("extractLatestSpec time merge", () => {
           timestamp: Date.parse("2026-01-01T00:00:05Z") / 1000,
         },
       ],
-      "2026-01-01T00:00:00Z",
     );
     expect(result.status).toBe("valid");
     if (result.status === "valid") expect(result.value.title).toBe("room-version");
   });
 
-  it("still filters Room messages before the task boundary", () => {
+  it("session tasks accept only Room messages attributed to the same session", () => {
     const result = extractLatestSpec(
-      [node("2", null, [], specBlock("node-version"))],
+      [],
       [
         {
-          content: specBlock("old-room-version"),
-          timestamp: Date.parse("2026-01-01T00:00:01Z"),
+          content: specBlock("same-session"),
+          timestamp: Date.parse("2026-01-01T00:00:03Z"),
+          turnId: "turn-mine",
+          sessionId: "s-current",
+        },
+        {
+          content: specBlock("other-session"),
+          timestamp: Date.parse("2026-01-01T00:00:04Z"),
+          turnId: "turn-other",
+          sessionId: "s-other",
+        },
+        {
+          content: specBlock("unknown-session"),
+          timestamp: Date.parse("2026-01-01T00:00:05Z"),
+          turnId: "turn-unknown",
+          sessionId: null,
         },
       ],
-      "2026-01-01T00:00:03Z",
+      "s-current",
     );
-    // 节点 2 时间戳是 00:00:02，也在边界前——但节点由上游按边界裁剪，这里不过滤节点；
-    // 本用例只验证边界前的 Room 消息不参与。
     expect(result.status).toBe("valid");
-    if (result.status === "valid") expect(result.value.title).toBe("node-version");
+    if (result.status === "valid") expect(result.value.title).toBe("same-session");
   });
 
-  it("filters Room messages after the end boundary into the next task", () => {
+  it("session tasks provisionally accept input that has not been consumed into a turn yet", () => {
     const result = extractLatestSpec(
-      [node("2", null, [], specBlock("first-task"))],
+      [],
       [
         {
-          content: specBlock("next-task-user-edit"),
-          timestamp: Date.parse("2026-01-01T00:00:06Z"),
+          content: specBlock("pending-input"),
+          timestamp: Date.parse("2026-01-01T00:00:03Z"),
+          turnId: null,
+          sessionId: null,
         },
       ],
-      "2026-01-01T00:00:01Z",
-      "2026-01-01T00:00:05Z",
+      "s-current",
     );
     expect(result.status).toBe("valid");
-    if (result.status === "valid") expect(result.value.title).toBe("first-task");
+    if (result.status === "valid") expect(result.value.title).toBe("pending-input");
   });
 });
 

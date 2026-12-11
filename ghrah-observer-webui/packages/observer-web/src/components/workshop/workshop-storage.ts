@@ -11,6 +11,10 @@ export interface WorkshopTaskRecord {
   projectId: string;
   kind: WorkshopArtifactKind;
   startAfterNodeId: string | null;
+  /** 构造 Agent 侧本任务专属 session；旧任务没有此字段时只剩节点边界尽力裁剪。 */
+  sessionId?: string | null;
+  /** 专属 session 的稳定命名。sessionId 还没 reconcile 出来时，用它防止 busy/刷新后重复创建。 */
+  sessionName?: string | null;
   startedAt: string;
   /** 下一条任务创建时写上的结束时间；还在进行的任务为 null。 */
   endedAt: string | null;
@@ -68,6 +72,14 @@ export interface WorkshopTestRoundSnapshot {
   cases: WorkshopTestCase[];
 }
 
+/** 当前用例表的可恢复事实：自动同步结果 + 用户编辑/删除标记。 */
+export interface WorkshopTestCaseBook {
+  cases: WorkshopTestCase[];
+  /** 用户删除过的正文键；之后自动同步再扫到同一正文也不恢复。 */
+  suppressedContents: string[];
+  updatedAt: string;
+}
+
 /** 一次环境准备挂载的结果：member+version 与底层回执 status（mounted/already_mounted 等）。 */
 export interface WorkshopEnvMount {
   member: string;
@@ -88,6 +100,7 @@ export interface WorkshopTaskSnapshots {
   installReceipts: Record<string, unknown>[];
   templateVersions: Record<string, unknown>[];
   testRounds: WorkshopTestRoundSnapshot[];
+  caseBook: WorkshopTestCaseBook | null;
   /** 环境准备的挂载回执（按 member 去重，最新一条覆盖同成员旧记录）。 */
   envMounts: WorkshopEnvMount[];
   delivery: Record<string, unknown> | null;
@@ -140,6 +153,8 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
     projectId,
     kind: row.kind,
     startAfterNodeId: typeof row.startAfterNodeId === "string" ? row.startAfterNodeId : null,
+    sessionId: typeof row.sessionId === "string" ? row.sessionId : null,
+    sessionName: typeof row.sessionName === "string" ? row.sessionName : null,
     startedAt: typeof row.startedAt === "string" ? row.startedAt : new Date(0).toISOString(),
     endedAt: typeof row.endedAt === "string" ? row.endedAt : null,
     currentNode: row.currentNode,
@@ -195,6 +210,7 @@ export function blankTaskSnapshots(taskId: string): WorkshopTaskSnapshots {
     installReceipts: [],
     templateVersions: [],
     testRounds: [],
+    caseBook: null,
     envMounts: [],
     delivery: null,
   };
@@ -226,6 +242,10 @@ function parseSnapshots(value: unknown): WorkshopSnapshotMap {
       testRounds: Array.isArray(row.testRounds)
         ? (row.testRounds as WorkshopTestRoundSnapshot[])
         : [],
+      caseBook:
+        row.caseBook && typeof row.caseBook === "object" && !Array.isArray(row.caseBook)
+          ? (row.caseBook as WorkshopTestCaseBook)
+          : null,
       envMounts: Array.isArray(row.envMounts) ? (row.envMounts as WorkshopEnvMount[]) : [],
       delivery:
         row.delivery && typeof row.delivery === "object" && !Array.isArray(row.delivery)
@@ -325,6 +345,8 @@ export function createTaskRecord(input: {
   projectId: string;
   kind: WorkshopArtifactKind;
   startAfterNodeId: string | null;
+  sessionId?: string | null;
+  sessionName?: string | null;
   taskId: string;
   now?: string;
 }): WorkshopTaskRecord {
@@ -335,6 +357,8 @@ export function createTaskRecord(input: {
     projectId: input.projectId,
     kind: input.kind,
     startAfterNodeId: input.startAfterNodeId,
+    sessionId: input.sessionId ?? null,
+    sessionName: input.sessionName ?? null,
     startedAt: now,
     endedAt: null,
     currentNode: "requirements",

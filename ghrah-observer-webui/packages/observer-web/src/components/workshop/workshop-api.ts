@@ -61,8 +61,13 @@ export function turnApiClient(): TurnApiClient {
   return new TurnApiClient(workshopHttpClient());
 }
 
-export async function listAgentTurns(projectId: string, agentId: string, limit = 5) {
-  return turnApiClient().listTurns(projectId, agentId, { limit });
+export async function listAgentTurns(
+  projectId: string,
+  agentId: string,
+  limit = 5,
+  sessionId?: string,
+) {
+  return turnApiClient().listTurns(projectId, agentId, { limit, sessionId });
 }
 
 export async function readAgentTurnDetail(projectId: string, agentId: string, turnId: string) {

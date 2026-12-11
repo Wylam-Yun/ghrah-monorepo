@@ -51,18 +51,20 @@ import {
 } from "./workshop-nodes";
 import {
   applySpecEdits,
+  aiTextsFromActionNodes,
   candidateCaseTurnIds,
   coerceTestCase,
   deriveWorkshopState,
   isTerminalTurnStatus,
   matchedInstallApproval,
   matchedTemplateApproval,
+  mergeSyncedTestCases,
   parseGhrahSpecTexts,
   parseTestCaseTexts,
   parseTestCasesFile,
-  roomMessageWithinBoundary,
   specDocument,
   syncCasesForTask,
+  testCaseContentKey,
   turnNodesOpenWithInput,
   type SpecEdits,
   type SpecParseResult,
@@ -117,6 +119,8 @@ const editingFile = ref(false);
 const fileDraft = ref("");
 const agentName = ref("");
 const cases = ref<WorkshopTestCase[]>([]);
+/** 用户删掉过的用例正文键：构造 Agent 链里之后再次出现同一正文，也不自动加回。 */
+const suppressedCaseContents = ref<Set<string>>(new Set());
 const testingBusy = ref(false);
 const testingError = ref("");
 const skipWarning = ref(false);
@@ -140,14 +144,29 @@ const casesOwnerTaskId = ref<string | null>(null);
  * 第一次触发快照还是空的，要等它加载完再同步一次。
  */
 watch(
-  () => [task.value?.taskId ?? null, viewNode.value, lastTestRoundId.value] as const,
+  () =>
+    [
+      task.value?.taskId ?? null,
+      viewNode.value,
+      lastTestRoundId.value,
+      task.value?.taskId ? (snapshots.value[task.value.taskId]?.caseBook?.updatedAt ?? null) : null,
+    ] as const,
   ([taskId, node]) => {
+    const book = taskId ? (snapshots.value[taskId]?.caseBook ?? null) : null;
+    if (casesOwnerTaskId.value !== taskId) {
+      suppressedCaseContents.value = new Set(book?.suppressedContents ?? []);
+    }
     const next = syncCasesForTask({
       ownerTaskId: casesOwnerTaskId.value,
       cases: cases.value,
       taskId,
       node,
-      lastRound: taskId ? (snapshots.value[taskId]?.testRounds.at(-1) ?? null) : null,
+      // 有用例簿就以它为准；旧任务没有用例簿时仍按最近一轮测试快照恢复。
+      lastRound: book
+        ? { id: `case-book-${book.updatedAt}`, cases: book.cases }
+        : taskId
+          ? (snapshots.value[taskId]?.testRounds.at(-1) ?? null)
+          : null,
     });
     if (!next) return;
     // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
@@ -157,6 +176,21 @@ watch(
   },
   { immediate: true },
 );
+
+/** 用例表是任务级草稿：编辑、删除、自动同步追加后都落进快照，刷新后仍保留用户改过的版本。 */
+function persistCaseBook() {
+  const taskId = task.value?.taskId;
+  if (!taskId || casesOwnerTaskId.value !== taskId) return;
+  const snap = taskSnapshots();
+  if (!snap) return;
+  snap.caseBook = {
+    cases: JSON.parse(JSON.stringify(cases.value)) as WorkshopTestCase[],
+    suppressedContents: [...suppressedCaseContents.value],
+    updatedAt: new Date().toISOString(),
+  };
+  saveWorkshopSnapshots(storage(), props.projectId, snapshots.value);
+}
+watch(cases, persistCaseBook, { deep: true });
 const downloadBusy = ref(false);
 const actionError = ref("");
 const createConfirmationSent = ref(false);
@@ -201,6 +235,11 @@ function loadLocalState() {
   const current = taskIndex.value.currentTaskId;
   task.value = current ? (taskIndex.value.tasks[current] ?? null) : null;
   if (task.value) viewNode.value = task.value.currentNode;
+  // 刷新/重开页面后继续补齐已声明但还没建出来的新任务 session；旧任务没有
+  // sessionName，不会被误补建（保持「旧任务不管」的决定）。
+  for (const record of Object.values(taskIndex.value.tasks)) {
+    if (record.sessionName && !record.sessionId) void ensureTaskSession(record);
+  }
 }
 
 function builderNodes() {
@@ -212,7 +251,9 @@ function builderNodes() {
     agentName: current.agentName,
   };
   const sessionId =
-    sessions.activeSessionId(target) ?? sessions.sessionsForAgent(target)[0]?.target.sessionId;
+    task.value?.sessionId ??
+    sessions.activeSessionId(target) ??
+    sessions.sessionsForAgent(target)[0]?.target.sessionId;
   if (sessionId) {
     const sessionTarget = { ...target, sessionId };
     const branchId =
@@ -242,11 +283,17 @@ const latestNodeId = computed(() => {
 const roomMessages = computed(() => {
   const target = roomTarget.value;
   if (!target) return [];
+  const turnSession = new Map(
+    transcript.turnsOf(target).map((turn) => [turn.turn_id, turn.session_id] as const),
+  );
   return transcript.entriesOf(target).map((entry) => ({
     content: entry.content,
     author: entry.author,
     authorType: entry.author_type,
     timestamp: entry.timestamp,
+    nodeId: entry.node_id,
+    turnId: entry.turn_id,
+    sessionId: entry.turn_id ? (turnSession.get(entry.turn_id) ?? null) : null,
   }));
 });
 
@@ -261,9 +308,8 @@ function progressForDerive() {
 }
 
 /**
- * 当前任务的消息窗口。只有开始边界会让旧任务继续吃到后续任务的节点；
- * 这里用「下一个任务的开始点」补出结束边界。MVP 假设任务是顺序创建/推进的，
- * 并行任务归属由后续的一任务一会话架构解决。
+ * 当前任务的节点窗口。session 才是新任务的隔离事实；这个结构边界只给
+ * 没有 sessionId 的旧记录做尽力裁剪，并用「下一个任务的开始点」补出结束边界。
  */
 const currentTaskBoundary = computed(() => {
   const current = task.value;
@@ -276,9 +322,7 @@ const currentTaskBoundary = computed(() => {
   const next = index >= 0 ? orderedTasks[index + 1] : undefined;
   return {
     startAfterNodeId: current.startAfterNodeId,
-    startedAt: current.startedAt,
     endAtNodeId: next?.startAfterNodeId ?? null,
-    endedAt: current.endedAt ?? next?.startedAt ?? "",
   };
 });
 
@@ -287,6 +331,7 @@ const derived = computed(() =>
     nodes: orderedBuilderNodes.value,
     messages: roomMessages.value,
     boundary: currentTaskBoundary.value,
+    sessionId: task.value?.sessionId ?? null,
     progress: progressForDerive(),
     kind: task.value?.kind ?? "skill",
   }),
@@ -337,11 +382,29 @@ function selectNode(key: string) {
   if (WORKSHOP_NODE_KEYS.includes(key as WorkshopNodeKey)) viewNode.value = key as WorkshopNodeKey;
 }
 
+/** ChatPanel 的发送闸门：用户直接输入也必须等本任务 session 就位/激活，不能落进上一任务。 */
+async function prepareWorkshopChatSend(): Promise<void> {
+  if (taskSessionPending(task.value)) {
+    if (task.value) void ensureTaskSession(task.value);
+    throw new Error(t("workshop.errors.sessionPending"));
+  }
+  if (task.value?.sessionId && !(await activateTaskSession())) {
+    throw new Error(t("workshop.errors.sessionActivateFailed"));
+  }
+}
+
 async function sendWorkshopMessage(content: string) {
   const target = roomTarget.value;
   const current = builder.value;
   if (!target) throw new Error(t("workshop.errors.noRoom"));
   if (!current) throw new Error(t("workshop.noBuilder"));
+  if (taskSessionPending(task.value)) {
+    if (task.value) void ensureTaskSession(task.value);
+    throw new Error(t("workshop.errors.sessionPending"));
+  }
+  if (task.value?.sessionId && !(await activateTaskSession())) {
+    throw new Error(t("workshop.errors.sessionActivateFailed"));
+  }
   // 工坊消息只发给构造 Agent。Room 里后续还会有测试 Agent / 业务 Agent，
   // 不传 targets 时后端会默认投递给整室 Agent，造成串任务和误触发。
   const result = await observer.roomSend(target, Date.now(), content, [current.agentId]);
@@ -435,6 +498,198 @@ async function createBuilder() {
 }
 
 /**
+ * activate 在 Core 端不做排队：runner busy 时直接失败（已在真机 verify-a/verify-b 上核到）。
+ * 工坊语义是「切换允许，activate 等当前轮结束」，所以页面侧串行重试。所有激活调用先过
+ * 同一条 promise 链，避免切任务时两个 activate 并发发出、后到的旧会话把新会话盖掉。
+ */
+const ACTIVATE_RETRY_MS = 1000;
+let activationGeneration = 0;
+let activationKey = "";
+let activationInFlight: Promise<boolean> | null = null;
+let activationCallChain: Promise<void> = Promise.resolve();
+
+function sessionFailureIsBusy(value: unknown): boolean {
+  let text: string;
+  if (value instanceof Error) text = value.message;
+  else if (typeof value === "string") text = value;
+  else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  return (
+    text.includes("Cannot activate session while agent runner is busy") ||
+    text.includes("Cannot create a session during an iteration") ||
+    text.includes("runner is busy")
+  );
+}
+
+function queuedSessionCommand<T>(operation: () => Promise<T>): Promise<T> {
+  const call = activationCallChain.then(operation);
+  activationCallChain = call.then(
+    () => undefined,
+    () => undefined,
+  );
+  return call;
+}
+
+function queuedActivateSession(target: Parameters<typeof observer.activateSession>[0]) {
+  return queuedSessionCommand(() => observer.activateSession(target));
+}
+
+/** 激活当前任务绑定的构造 Agent session；busy 时排队重试，直到任务切换/组件卸载取消。 */
+async function activateTaskSession(
+  current: { sessionId?: string | null } | null = task.value,
+): Promise<boolean> {
+  const target = builder.value;
+  const sessionId = current?.sessionId;
+  if (!target || !sessionId) return true;
+  const key = `${target.projectId}:${target.agentId}:${sessionId}`;
+  if (activationInFlight && activationKey === key) return activationInFlight;
+  activationGeneration += 1;
+  const generation = activationGeneration;
+  activationKey = key;
+  const promise = (async () => {
+    while (activationGeneration === generation && activationKey === key) {
+      let busy: boolean;
+      try {
+        const result = await queuedActivateSession({
+          projectId: target.projectId,
+          agentId: target.agentId,
+          agentName: target.agentName,
+          sessionId,
+        });
+        // useObserver 的 withClient 在传输失败时返回 null；这不是激活成功。
+        if (result && result.success !== false) return true;
+        busy = sessionFailureIsBusy(result);
+      } catch (error) {
+        busy = sessionFailureIsBusy(error);
+      }
+      if (!busy) return false;
+      await sleep(ACTIVATE_RETRY_MS);
+    }
+    return false;
+  })();
+  activationInFlight = promise;
+  void promise.finally(() => {
+    if (activationInFlight === promise) activationInFlight = null;
+  });
+  return promise;
+}
+
+/** 页面打开/刷新后，把构造 Agent 的运行上下文切回当前任务自己的 session。 */
+const taskSessionWatchKey = computed(
+  () =>
+    `${builder.value?.agentId ?? ""}:${task.value?.taskId ?? ""}:${task.value?.sessionId ?? ""}`,
+);
+watch(
+  taskSessionWatchKey,
+  () => {
+    void activateTaskSession();
+  },
+  { immediate: true },
+);
+
+/** 按 taskId 更新任务记录；若它正好是当前任务，同步更新响应式 task。 */
+function patchTaskRecord(
+  taskId: string,
+  patch: Partial<WorkshopTaskRecord>,
+): WorkshopTaskRecord | null {
+  const existing = taskIndex.value.tasks[taskId];
+  if (!existing) return null;
+  const next = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+  taskIndex.value = {
+    version: 2,
+    currentTaskId: taskIndex.value.currentTaskId,
+    tasks: { ...taskIndex.value.tasks, [taskId]: next },
+  };
+  saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
+  if (task.value?.taskId === taskId) task.value = next;
+  return next;
+}
+
+function sessionIdFromCreateResult(result: unknown): string | null {
+  if (!result || typeof result !== "object") return null;
+  const row = result as { success?: boolean; data?: unknown };
+  if (row.success === false || !row.data || typeof row.data !== "object") return null;
+  const sessionId = (row.data as Record<string, unknown>).session_id;
+  return typeof sessionId === "string" && sessionId ? sessionId : null;
+}
+
+function sessionIdFromListResult(result: unknown, sessionName: string): string | null {
+  if (!result || typeof result !== "object") return null;
+  const data = (result as { data?: unknown }).data;
+  if (!data || typeof data !== "object") return null;
+  const rows = (data as Record<string, unknown>).sessions;
+  if (!Array.isArray(rows)) return null;
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const row = raw as Record<string, unknown>;
+    if (row.name !== sessionName || row.lifecycle === "archived") continue;
+    if (typeof row.session_id === "string" && row.session_id) return row.session_id;
+  }
+  return null;
+}
+
+/**
+ * 新任务的 session 必须存在后才允许发第一句话。创建本身在 Core 端也会因 busy
+ * 失败（真机实测 `Cannot create a session during an iteration`），所以这里按
+ * 稳定 sessionName 在页面侧 reconcile：先查是否已建出，再补建；busy/断线/刷新
+ * 后继续重试。用稳定名字兜底，避免请求超时但服务端实际创建成功时重复建 session。
+ */
+const sessionEnsureTasks = new Set<string>();
+let sessionEnsureGeneration = 0;
+
+async function ensureTaskSession(record: WorkshopTaskRecord): Promise<void> {
+  const sessionName = record.sessionName;
+  if (!sessionName || record.sessionId || sessionEnsureTasks.has(record.taskId)) return;
+  sessionEnsureTasks.add(record.taskId);
+  const generation = sessionEnsureGeneration;
+  try {
+    while (sessionEnsureGeneration === generation) {
+      const target = builder.value;
+      if (target) {
+        const agentTarget = {
+          projectId: target.projectId,
+          agentId: target.agentId,
+          agentName: target.agentName,
+        };
+        let sessionId: string | null = null;
+        try {
+          const listed = await queuedSessionCommand(() => observer.listSessions(agentTarget));
+          sessionId = sessionIdFromListResult(listed, sessionName);
+        } catch {
+          sessionId = null;
+        }
+        if (!sessionId) {
+          try {
+            const created = await queuedSessionCommand(() =>
+              observer.createSession(agentTarget, { name: sessionName }),
+            );
+            sessionId = sessionIdFromCreateResult(created);
+          } catch {
+            sessionId = null;
+          }
+        }
+        if (sessionId) {
+          patchTaskRecord(record.taskId, { sessionId });
+          return;
+        }
+      }
+      await sleep(ACTIVATE_RETRY_MS);
+    }
+  } finally {
+    sessionEnsureTasks.delete(record.taskId);
+  }
+}
+
+function taskSessionPending(current: WorkshopTaskRecord | null): boolean {
+  return Boolean(current?.sessionName && !current.sessionId);
+}
+
+/**
  * 当前任务的产物类型还没定。用户点「新建能力」时不说类型，由构造 Agent 按需求判断；
  * Spec 出来之前页面上所有和类型有关的判断都还用不到，所以 `kind` 先占位，
  * 等解析出 Spec 再按 Spec 回填（见下方 watcher）。
@@ -453,7 +708,7 @@ async function startTask(kind?: WorkshopArtifactKind) {
   awaitedInstallDraftId.value = null;
   autoApproveTemplateSteps.value = { save: false, instantiate: false };
   const now = new Date().toISOString();
-  // 点击只划边界：上一任务到此结束。第一句话必须由用户自己发，
+  // 点击只关闭上一任务（记录用的结束时间）。第一句话必须由用户自己发，
   // 页面不再替用户说「我想做一个 Skill/Operation」，否则任务起点会被这句自动消息弄糊。
   if (current && !current.endedAt) {
     const closed = { ...current, endedAt: now, updatedAt: now };
@@ -464,12 +719,16 @@ async function startTask(kind?: WorkshopArtifactKind) {
     };
     saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
   }
+  const taskId = globalThis.crypto?.randomUUID?.() ?? `task-${Date.now()}`;
+  const sessionName = `task-${taskId.slice(0, 8)}`;
   const next = createTaskRecord({
     projectId: props.projectId,
     // 类型待定时先用 skill 占位，Spec 出来后回填。
     kind: kind ?? "skill",
     startAfterNodeId: latestNodeId.value,
-    taskId: globalThis.crypto?.randomUUID?.() ?? `task-${Date.now()}`,
+    sessionId: null,
+    sessionName,
+    taskId,
     now,
   });
   kindPending.value = !kind;
@@ -482,6 +741,8 @@ async function startTask(kind?: WorkshopArtifactKind) {
   createConfirmationSent.value = false;
   // 只确保 Room 和聊天记录就绪，不向构造 Agent 发任何开场消息。
   await ensureRoom();
+  // session 创建可能排在构造 Agent 当前轮之后；先把任务切出来，后台 reconcile 完再写 sessionId。
+  void ensureTaskSession(next);
 }
 
 /** Spec 页给人看的部分：Skill 是文档，Operation 是字段表，Agent 模板保持原样。 */
@@ -774,7 +1035,7 @@ async function confirmReviewAction() {
         return;
       }
       autoApproveTemplateSteps.value = { save: true, instantiate: true };
-      await sendWorkshopMessage("确认保存");
+      await sendWorkshopMessage(t("workshop.messages.confirmSave"));
     } else {
       const draftId = derived.value.artifacts.draftId;
       // 先记下要等的草稿再发消息：构造 Agent 可能在消息回执返回前就触发审批。
@@ -1137,12 +1398,16 @@ function addCase() {
   const added: WorkshopTestCase = {
     id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}`,
     content: "",
+    origin: "manual",
   };
   cases.value.push(added);
   selectedCaseId.value = added.id;
 }
 
 function removeCase(id: string) {
+  const removed = cases.value.find((item) => item.id === id);
+  const key = removed ? testCaseContentKey(removed.sourceContent ?? removed.content) : "";
+  if (key) suppressedCaseContents.value = new Set([...suppressedCaseContents.value, key]);
   cases.value = cases.value.filter((item) => item.id !== id);
   if (selectedCaseId.value === id) selectedCaseId.value = "";
 }
@@ -1156,6 +1421,7 @@ async function uploadCases(event: Event) {
   const imported: WorkshopTestCase[] = parsed.cases.map((item) => ({
     ...item,
     id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
+    origin: "upload",
   }));
   cases.value = [...cases.value, ...imported];
   const reasons = parsed.errors.map((error) => {
@@ -1173,30 +1439,76 @@ async function uploadCases(event: Event) {
   input.value = "";
 }
 
-/**
- * 从聊天里导入用例：构造 Agent 起草用例时每条单独一个 ```test-case 代码块，一个块一条。
- * 重复点击不会重复导入同一条（按正文去重）。
- */
-function importCasesFromChat() {
-  const entries = transcript
-    .entriesOf(roomTarget.value ?? { projectId: "", roomId: "" })
-    .filter((entry) => roomMessageWithinBoundary(entry.timestamp, currentTaskBoundary.value));
-  // 聊天记录按时间正序，导入后编号和构造 Agent 写的顺序一致；边界外属于别的任务。
-  const imported = parseTestCaseTexts(entries.map((entry) => entry.content));
-  const existing = new Set(cases.value.map((item) => item.content.trim()));
-  const fresh = imported
-    .filter((item) => !existing.has(item.content.trim()))
-    .map((item) => ({
-      ...item,
-      id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
-    }));
-  cases.value = [...cases.value, ...fresh];
-  testingError.value = imported.length
-    ? fresh.length
-      ? ""
-      : t("workshop.testing.importedAll")
-    : t("workshop.errors.noCasesInChat");
+/** 构造 Agent 用例同步轮询间隔。链节点才是用例事实源，Room 聊天只是展示投影。 */
+const CASE_SYNC_INTERVAL_MS = 3000;
+let caseSyncTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+let caseSyncInFlight = false;
+/** 终态 turn 的用例内容不可再变，缓存起来避免每次轮询都重读 detail。 */
+const caseTurnCache = new Map<string, WorkshopTestCase[]>();
+let caseSyncTargetKey = "";
+
+function stopCaseSync() {
+  if (caseSyncTimer) globalThis.clearInterval(caseSyncTimer);
+  caseSyncTimer = null;
 }
+
+async function syncCasesFromBuilderTurns() {
+  if (caseSyncInFlight || viewNode.value !== "testing") return;
+  const target = builder.value;
+  const taskId = task.value?.taskId ?? null;
+  if (!target || !taskId) return;
+  caseSyncInFlight = true;
+  try {
+    const sessionId = task.value?.sessionId ?? null;
+    const list = sessionId
+      ? await listAgentTurns(props.projectId, target.agentId, 50, sessionId)
+      : await listAgentTurns(props.projectId, target.agentId, 50);
+    const turns = [...(list?.items ?? [])].sort(
+      (a, b) => Date.parse(a.opened_at) - Date.parse(b.opened_at),
+    );
+    const texts: string[] = [];
+    for (const turn of turns) {
+      let casesForTurn = caseTurnCache.get(turn.turn_id);
+      if (!casesForTurn) {
+        const detail = await readAgentTurnDetail(props.projectId, target.agentId, turn.turn_id);
+        casesForTurn = parseTestCaseTexts(aiTextsFromActionNodes(detail.nodes));
+        if (isTerminalTurnStatus(detail.turn.status)) caseTurnCache.set(turn.turn_id, casesForTurn);
+      }
+      texts.push(...casesForTurn.map((item) => item.content));
+    }
+    // 写入前重新确认任务/对象没有切换；异步返回晚到时绝不能串任务。
+    if (task.value?.taskId !== taskId || builder.value?.agentId !== target.agentId) return;
+    const merged = mergeSyncedTestCases({
+      current: cases.value,
+      synced: texts.map((content) => ({ id: "", content })),
+      suppressedContents: [...suppressedCaseContents.value],
+    });
+    if (merged.added.length > 0) cases.value = merged.cases;
+  } catch {
+    // 自动同步失败不打断环境测试页；下一轮轮询会重试。
+  } finally {
+    caseSyncInFlight = false;
+  }
+}
+
+watch(
+  () => [viewNode.value, builder.value?.agentId ?? "", task.value?.taskId ?? ""] as const,
+  ([node, agentId, taskId]) => {
+    const key = `${taskId}:${agentId}`;
+    if (key !== caseSyncTargetKey) {
+      caseSyncTargetKey = key;
+      caseTurnCache.clear();
+    }
+    stopCaseSync();
+    if (node !== "testing" || !agentId || !taskId) return;
+    void syncCasesFromBuilderTurns();
+    caseSyncTimer = globalThis.setInterval(
+      () => void syncCasesFromBuilderTurns(),
+      CASE_SYNC_INTERVAL_MS,
+    );
+  },
+  { immediate: true },
+);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -1434,7 +1746,15 @@ watch(
   },
   { immediate: true },
 );
-onBeforeUnmount(stopTracePolling);
+onBeforeUnmount(() => {
+  stopTracePolling();
+  stopCaseSync();
+  // 让还在等待 busy 结束的 activate 队列退出，组件销毁后不再切构造 Agent 的会话。
+  activationGeneration += 1;
+  activationKey = "";
+  sessionEnsureGeneration += 1;
+  sessionEnsureTasks.clear();
+});
 
 /** 右栏实际展示的轮次：显式选中用例时看用例那一轮，否则看实时最新一轮。 */
 const traceDisplay = computed(() => selectedTurnDetail.value ?? latestTurnDetail.value);
@@ -1829,7 +2149,12 @@ onMounted(loadLocalState);
           <div class="workshop-body" :class="`workshop-layout-${viewNode}`">
             <template v-if="viewNode === 'requirements'">
               <div class="workshop-chat workshop-chat-full">
-                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
+                <ChatPanel
+                  v-if="roomId"
+                  :project-id="projectId"
+                  :room-id="roomId"
+                  :before-send="prepareWorkshopChatSend"
+                />
               </div>
             </template>
 
@@ -1873,9 +2198,6 @@ onMounted(loadLocalState);
                   </UiButton>
                 </div>
                 <div class="workshop-case-actions">
-                  <UiButton size="xs" variant="ghost" @click="importCasesFromChat">{{
-                    t("workshop.testing.importChat")
-                  }}</UiButton>
                   <label class="workshop-upload">
                     {{ t("workshop.testing.upload") }}
                     <input
@@ -1937,7 +2259,12 @@ onMounted(loadLocalState);
                 </footer>
               </section>
               <div class="workshop-chat">
-                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
+                <ChatPanel
+                  v-if="roomId"
+                  :project-id="projectId"
+                  :room-id="roomId"
+                  :before-send="prepareWorkshopChatSend"
+                />
               </div>
               <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
                 <header class="workshop-trace-head">
@@ -2303,7 +2630,12 @@ onMounted(loadLocalState);
                 </template>
               </section>
               <div class="workshop-chat">
-                <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
+                <ChatPanel
+                  v-if="roomId"
+                  :project-id="projectId"
+                  :room-id="roomId"
+                  :before-send="prepareWorkshopChatSend"
+                />
               </div>
             </template>
           </div>
