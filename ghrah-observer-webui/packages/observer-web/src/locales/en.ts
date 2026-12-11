@@ -528,7 +528,9 @@ export default {
         "Each case is sent to the agent under test in turn. The page does not judge pass or fail: click a case to see its run and decide yourself.",
       noTarget: "No test target agent was found.",
       trace: "Agent under test: execution trace",
-      noTrace: "Run the cases, or click a case that has run, to see its trace.",
+      noTrace: "The test agent has no turns yet — run the cases or send it a message.",
+      traceLive: "latest turn · live",
+      traceBackToLive: "Back to live",
       skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
         "The agent under test must load the new artifact first, otherwise you are testing the old one.",

@@ -12,7 +12,7 @@ import {
 } from "@ghrah/observer-core";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const observerMock = vi.hoisted(() => ({
   roomSend: vi.fn(),
@@ -1243,5 +1243,102 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     await flushPromises();
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
     expect(wrapper.text()).toContain("already_mounted");
+  });
+});
+
+describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => {
+  const TESTAGENT = {
+    projectId: PROJECT_ID,
+    agentId: "test-1",
+    agentName: "testagent",
+  };
+
+  function turnDetail(turnId: string, status = "completed") {
+    return {
+      turn: {
+        turn_id: turnId,
+        status,
+        agent_id: TESTAGENT.agentId,
+        session_id: "sess-1",
+        branch_id: "br-1",
+      },
+      nodes: [],
+      stats: null,
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function mountTesting() {
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("没用例被选中时，右栏自动显示 testagent 的最新一轮（不是页面发的也算）", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [{ turn_id: "turn-x", status: "completed", injections: 0 }] } as never);
+    detail.mockResolvedValue(turnDetail("turn-x") as never);
+
+    const wrapper = await mountTesting();
+    await flushPromises();
+
+    expect(list).toHaveBeenCalledWith(PROJECT_ID, TESTAGENT.agentId, 1);
+    expect(detail).toHaveBeenCalledWith(PROJECT_ID, TESTAGENT.agentId, "turn-x");
+    expect(wrapper.find(".workshop-trace-live").exists()).toBe(true);
+    expect(wrapper.find(".turn-card-stub").exists()).toBe(true);
+  });
+
+  it("testagent 还没有任何轮次时显示空提示，不报错", async () => {
+    const { listAgentTurns } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [] } as never);
+    const wrapper = await mountTesting();
+    await flushPromises();
+    expect(wrapper.find(".turn-card-stub").exists()).toBe(false);
+    expect(wrapper.text()).toContain("no turns yet");
+  });
+
+  it("轮询间隔重复触发：非终态轮次会刷新详情", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: [{ turn_id: "turn-r", status: "running", injections: 0 }] } as never);
+    detail.mockResolvedValue(turnDetail("turn-r", "running") as never);
+
+    await mountTesting();
+    await flushPromises();
+    const before = detail.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(4100);
+    await flushPromises();
+    expect(detail.mock.calls.length).toBeGreaterThan(before);
   });
 });

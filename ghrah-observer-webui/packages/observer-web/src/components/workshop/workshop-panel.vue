@@ -17,7 +17,7 @@ import {
   type AgentTarget,
 } from "@ghrah/observer-core";
 import type { RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
 import NodeRow from "@/components/room/node-row.vue";
@@ -1271,6 +1271,75 @@ const selectedCase = computed(() =>
 const selectedTurnDetail = computed(() =>
   selectedCaseId.value ? (turnDetails.value[selectedCaseId.value] ?? null) : null,
 );
+
+/**
+ * 右栏实时窗口：没有被显式选中的用例时，显示被测 Agent 的最新一轮执行，
+ * 不管是谁触发的（页面「开始测试」、用户手动聊、或别的入口）。
+ * 用户 2026-12-11 真机反馈：右栏只在页面自己发的路径下有用是设计缺陷。
+ */
+const latestTurnDetail = ref<TurnDetailView | null>(null);
+let tracePollTimer: ReturnType<typeof setInterval> | null = null;
+let tracePollInFlight = false;
+
+async function pollLatestTurn() {
+  const target = testTarget.value;
+  if (!target || tracePollInFlight) return;
+  tracePollInFlight = true;
+  try {
+    const page = await listAgentTurns(target.projectId, target.agentId, 1);
+    const latest = page.items[0];
+    if (!latest) {
+      latestTurnDetail.value = null;
+      return;
+    }
+    // 同一轮已到终态就不重拉；仍在跑或出现了新轮次才刷新详情。
+    const current = latestTurnDetail.value;
+    if (
+      current &&
+      current.turn.turn_id === latest.turn_id &&
+      isTerminalTurnStatus(current.turn.status)
+    )
+      return;
+    latestTurnDetail.value = await readAgentTurnDetail(
+      target.projectId,
+      target.agentId,
+      latest.turn_id,
+    );
+  } catch {
+    // 单次轮询失败静默：被测 Agent 可能还没跑过任何轮次，下一轮再试。
+  } finally {
+    tracePollInFlight = false;
+  }
+}
+
+function startTracePolling() {
+  if (tracePollTimer !== null) return;
+  void pollLatestTurn();
+  tracePollTimer = setInterval(() => void pollLatestTurn(), 4000);
+}
+
+function stopTracePolling() {
+  if (tracePollTimer === null) return;
+  clearInterval(tracePollTimer);
+  tracePollTimer = null;
+}
+
+watch(
+  () => [viewNode.value, testTarget.value?.agentId ?? null] as const,
+  ([node, agentId]) => {
+    if (node === "testing" && agentId) startTracePolling();
+    else stopTracePolling();
+  },
+  { immediate: true },
+);
+onBeforeUnmount(stopTracePolling);
+
+/** 右栏实际展示的轮次：显式选中用例时看用例那一轮，否则看实时最新一轮。 */
+const traceDisplay = computed(() => selectedTurnDetail.value ?? latestTurnDetail.value);
+/** 是否正盯着一个用例的历史轮次（此时提供「回到实时」出口）。 */
+const tracePinnedToCase = computed(
+  () => selectedTurnDetail.value !== null && selectedCase.value !== null,
+);
 watch(
   () => [selectedCaseId.value, selectedCase.value?.turnId],
   async () => {
@@ -1766,13 +1835,25 @@ onMounted(loadLocalState);
                 <ChatPanel v-if="roomId" :project-id="projectId" :room-id="roomId" />
               </div>
               <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
-                <h3>{{ t("workshop.testing.trace") }}</h3>
+                <header class="workshop-trace-head">
+                  <h3>{{ t("workshop.testing.trace") }}</h3>
+                  <span v-if="!tracePinnedToCase && traceDisplay" class="workshop-trace-live">{{
+                    t("workshop.testing.traceLive")
+                  }}</span>
+                  <UiButton
+                    v-if="tracePinnedToCase"
+                    size="xs"
+                    variant="ghost"
+                    @click="selectedCaseId = ''"
+                    >{{ t("workshop.testing.traceBackToLive") }}</UiButton
+                  >
+                </header>
                 <TurnCard
-                  v-if="selectedTurnDetail && roomId"
+                  v-if="traceDisplay && roomId"
                   :room-id="roomId"
                   :project-id="projectId"
-                  :turn="selectedTurnDetail.turn"
-                  :detail="selectedTurnDetail"
+                  :turn="traceDisplay.turn"
+                  :detail="traceDisplay"
                 />
                 <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
               </section>
@@ -2836,6 +2917,23 @@ onMounted(loadLocalState);
 }
 
 /* 跑过的用例：框的标题行有个「已运行」标记，点它右栏显示执行过程。页面不标通过或失败。 */
+.workshop-trace-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2);
+}
+
+.workshop-trace-head h3 {
+  margin: 0;
+}
+
+.workshop-trace-live {
+  color: var(--color-success);
+  font-size: var(--font-ui-note);
+  white-space: nowrap;
+}
+
 .workshop-case-ran-mark {
   color: var(--color-success);
   font-size: var(--font-ui-note);
