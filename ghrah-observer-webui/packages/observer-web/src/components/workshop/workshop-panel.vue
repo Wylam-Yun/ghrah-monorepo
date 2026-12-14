@@ -42,6 +42,7 @@ import {
   packageExportPath,
   readAgentTurnDetail,
   readDraftFile,
+  registerTestTarget,
   writeDraftFile,
   type BuilderModelResolution,
 } from "./workshop-api";
@@ -1384,6 +1385,20 @@ async function ensureTestAgent() {
         await observer.joinRoom(roomId.value, found.agentId, "agent", found.agentName);
       } catch (error) {
         console.warn("workshop: join test agent to room failed", error);
+      }
+    }
+    // 登记被测对象到草稿：构造 Agent 的 read_trace 不填 agent_id 时由宿主
+    // 代填这里记录的测试 Agent——不依赖浏览器，构造 Agent 不用猜名字。
+    const draftId = derived.value.artifacts.draftId;
+    if (draftId) {
+      try {
+        await registerTestTarget(draftId, {
+          testAgentId: found.agentId,
+          testAgentName: found.agentName,
+          ...(roomId.value ? { roomId: roomId.value } : {}),
+        });
+      } catch (error) {
+        console.warn("workshop: register test target failed", error);
       }
     }
     persistTask({ ...record, testAgent: found });

@@ -328,6 +328,22 @@ export async function writeDraftFile(
   );
 }
 
+/** 登记被测对象：构造 Agent 的 read_trace 不填 agent_id 时由宿主代填这里
+ *  记录的测试 Agent（答案由系统记住，构造 Agent 不猜名字、用户不传话）。 */
+export async function registerTestTarget(
+  draftId: string,
+  input: { testAgentId: string; testAgentName: string; roomId?: string },
+): Promise<{ draft_id: string; test_agent_id: string; test_agent_name: string; room_id?: string }> {
+  return workshopHttpClient().put(
+    `/api/v1/ability-creator/drafts/${encodeURIComponent(draftId)}/test-target`,
+    {
+      test_agent_id: input.testAgentId,
+      test_agent_name: input.testAgentName,
+      ...(input.roomId ? { room_id: input.roomId } : {}),
+    },
+  );
+}
+
 export function packageExportPath(namespace: string, name: string, version: string): string {
   return `/api/v1/ability-creator/export/package/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
 }

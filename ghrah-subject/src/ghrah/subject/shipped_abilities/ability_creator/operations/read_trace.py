@@ -21,10 +21,10 @@ from pydantic import BaseModel, ConfigDict, Field
 PERMISSIONS: dict[str, object] = {}
 TITLE = "Read Trace"
 SUMMARY = (
-    "读同一个项目里某个 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，"
-    "给了 turn_id 时读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。"
-    "agent_id 可以填 32 位 agent_id，也可以直接填 Agent 名字（如 test-google-url），"
-    "名字会先解析成 id 再查；项目里没有这个名字会如实报错。"
+    "读被测 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，给了 turn_id 时"
+    "读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。"
+    "agent_id 不填时自动读当前任务的被测对象（测试 Agent 或刚创建的业务 Agent，"
+    "系统登记的，不用猜）；也可以显式填 32 位 agent_id 或 Agent 名字。"
     "判定测试用例时必须用它读被测 Agent 的轨迹逐条核对，读不到轨迹不能算通过。"
     "只读，不改变任何状态。"
 )
@@ -36,9 +36,12 @@ TIMEOUT_MS = 30_000
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    agent_id: str = Field(
-        min_length=1,
-        description="被测 Agent 的标识：32 位 agent_id 或 Agent 名字均可（名字会先解析成 id）",
+    agent_id: str | None = Field(
+        default=None,
+        description=(
+            "被测 Agent：不填则自动用当前任务登记的被测对象（推荐）；"
+            "也可填 32 位 agent_id 或 Agent 名字"
+        ),
     )
     turn_id: str | None = Field(
         default=None,
@@ -77,6 +80,7 @@ async def execute(call: Any, services: Any) -> ActionResult:
         "caller_project_id": caller_project_id(call),
         "caller_agent_id": caller_agent_id(call),
     }
+    # agent_id 允许缺席：宿主按当前任务登记的被测对象代填。
     if args.get("turn_id") is not None:
         payload["turn_id"] = args["turn_id"]
     receipt = await port.dispatch("ability_creator_trace_read", payload)
