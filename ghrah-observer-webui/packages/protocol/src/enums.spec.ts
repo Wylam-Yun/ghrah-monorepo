@@ -104,6 +104,7 @@ describe("CommandType", () => {
     "project_restore",
     "project_delete",
     "project_add_agent",
+    "project_rebuild_agent",
     "agent_entity",
     "agent_entity_create",
     "agent_entity_list",
@@ -204,6 +205,7 @@ describe("EventType", () => {
     "project_resumed",
     "project_stopped",
     "project_agent_added",
+    "project_agent_rebuilt",
     "project_agent_removed",
     "project_recovery_set",
     "room_created",
@@ -232,7 +234,7 @@ describe("EventType", () => {
     "plugin_crashed",
   ]);
 
-  it("has exactly 67 values matching Python EventType", () => {
+  it("has exactly 68 values matching Python EventType", () => {
     const tsValues = new Set(Object.values(EventType));
     expect(tsValues).toEqual(PYTHON_EVENT_VALUES);
   });
@@ -428,6 +430,7 @@ describe("PROJECT_COMMANDS", () => {
     "project_restore",
     "project_delete",
     "project_add_agent",
+    "project_rebuild_agent",
     "agent_entity",
     "agent_entity_create",
     "agent_entity_list",

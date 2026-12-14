@@ -782,6 +782,43 @@ describe("connectStores", () => {
       expect(store.projects.get("p1")?.agents).toHaveLength(1);
     });
 
+    it("project_agent_rebuilt upserts projects store and resyncs project definitions", async () => {
+      await connectClient();
+      const store = useProjectsStore();
+      const listAgents = vi.spyOn(client, "listAgents").mockResolvedValue({
+        request_id: "rebuilt-agents",
+        success: true,
+        data: { agents: [] },
+      } as never);
+      const listRooms = vi.spyOn(client, "listRooms").mockResolvedValue({
+        request_id: "rebuilt-rooms",
+        success: true,
+        data: { rooms: [] },
+      } as never);
+
+      internals(client)._dispatch(
+        EventType.PROJECT_AGENT_REBUILT,
+        makeMsg(EventType.PROJECT_AGENT_REBUILT, {
+          project: makeProject("p1", {
+            agents: [
+              {
+                name: "agent-1",
+                manifest_ref: "",
+                instance_manifest_path: "",
+                system_prompt: "",
+                path_grants: [],
+              },
+            ],
+          }),
+          agent_name: "agent-1",
+        }),
+      );
+
+      expect(store.projects.get("p1")?.agents).toHaveLength(1);
+      await vi.waitFor(() => expect(listAgents).toHaveBeenCalledWith("p1"));
+      expect(listRooms).toHaveBeenCalledWith("p1", "active");
+    });
+
     it("project_restored resyncs definitions and action summaries while Agents stay stopped", async () => {
       await connectClient();
       const restoredProject = makeProject("p1", { status: "stopped", archived_at: null });

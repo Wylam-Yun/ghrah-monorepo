@@ -61,6 +61,7 @@ from ghrah.protocol.payloads import (
     ProjectLifecyclePayload,
     ProjectLinkTaskPayload,
     ProjectListPayload,
+    ProjectRebuildAgentPayload,
     ProjectRemoveAgentPayload,
     ProjectSetRecoveryPayload,
     ProjectUnlinkTaskPayload,
@@ -281,6 +282,7 @@ COMMAND_PAYLOAD_MAP: dict[CommandType, type[BaseModel]] = {
     CommandType.PROJECT_RESTORE: ProjectLifecyclePayload,
     CommandType.PROJECT_DELETE: ProjectDeletePayload,
     CommandType.PROJECT_ADD_AGENT: ProjectAddAgentPayload,
+    CommandType.PROJECT_REBUILD_AGENT: ProjectRebuildAgentPayload,
     CommandType.AGENT_ENTITY: AgentEntityPayload,
     CommandType.AGENT_ENTITY_CREATE: AgentEntityCreatePayload,
     CommandType.AGENT_ENTITY_LIST: AgentEntityListPayload,
@@ -375,6 +377,7 @@ EVENT_PAYLOAD_MAP: dict[EventType, type[BaseModel]] = {
     EventType.PROJECT_RESUMED: ProjectEventPayload,
     EventType.PROJECT_STOPPED: ProjectEventPayload,
     EventType.PROJECT_AGENT_ADDED: ProjectAgentEventPayload,
+    EventType.PROJECT_AGENT_REBUILT: ProjectAgentEventPayload,
     EventType.PROJECT_AGENT_REMOVED: ProjectAgentEventPayload,
     EventType.PROJECT_RECOVERY_SET: ProjectEventPayload,
     # Room 事件（8 个）

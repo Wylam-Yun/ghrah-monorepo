@@ -162,6 +162,7 @@ PROJECT_COMMANDS: frozenset[str] = frozenset(
         CommandType.PROJECT_RESTORE.value,
         CommandType.PROJECT_DELETE.value,
         CommandType.PROJECT_ADD_AGENT.value,
+        CommandType.PROJECT_REBUILD_AGENT.value,
         CommandType.AGENT_ENTITY.value,
         CommandType.AGENT_ENTITY_CREATE.value,
         CommandType.AGENT_ENTITY_LIST.value,

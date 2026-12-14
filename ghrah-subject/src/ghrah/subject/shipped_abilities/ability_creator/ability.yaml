@@ -3,7 +3,7 @@ schema_version: '2'
 identity:
   namespace: local
   name: ability_creator
-  version: 0.9.0
+  version: 0.10.0
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
@@ -11,7 +11,7 @@ members:
   name: ability_creator
   member: local.ability_creator.author_operation
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -92,12 +92,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/author_operation.py
+    path: local/ability_creator/0.10.0/operations/author_operation.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_skill
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -172,12 +172,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/author_skill.py
+    path: local/ability_creator/0.10.0/operations/author_skill.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_template
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -254,12 +254,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/author_template.py
+    path: local/ability_creator/0.10.0/operations/author_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.build_package
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -307,12 +307,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/build_package.py
+    path: local/ability_creator/0.10.0/operations/build_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.create_draft
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -379,12 +379,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/create_draft.py
+    path: local/ability_creator/0.10.0/operations/create_draft.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.install_package
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -444,12 +444,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/install_package.py
+    path: local/ability_creator/0.10.0/operations/install_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.instantiate_agent
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -531,19 +531,19 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/instantiate_agent.py
+    path: local/ability_creator/0.10.0/operations/instantiate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.mount_member
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Mount Member
-    description: 把一个成员（Operation 或 Skill）挂载到一个已有 Agent 上，不重启、不换 agent_id、对话历史不丢，下一轮就能用。给业务 Agent 加能力用它，不要用 recreate_agent。agent_id 填目标 Agent 的 id；member 填成员全名（install_package 或 author_* 返回的）；version 填成员所属包的版本。bind 省略表示绑定进模型上下文（下一轮直接能调），传 false 表示只可见、Agent 要用 search_tools 才能发现。返回 status：mounted 已挂载并绑定；mounted_unbound 已挂载未绑定；already_mounted 本来就在，没变化；offline 目标 Agent 没在运行，已落库，它下次启动生效。会改变目标 Agent 的能力，需要用户确认后调用。
+    description: 把一个成员（Operation 或 Skill）挂载到一个已有 Agent 上，不重启、不换 agent_id、对话历史不丢，下一轮就能用。给运行中的 Agent 单独加一个成员用它；要按模板新修订整体重建时才用 recreate_agent。agent_id 填目标 Agent 的 id；member 填成员全名（install_package 或 author_* 返回的）；version 填成员所属包的版本。bind 省略表示绑定进模型上下文（下一轮直接能调），传 false 表示只可见、Agent 要用 search_tools 才能发现。返回 status：mounted 已挂载并绑定；mounted_unbound 已挂载未绑定；already_mounted 本来就在，没变化；offline 目标 Agent 没在运行，已落库，它下次启动生效。会改变目标 Agent 的能力，需要用户确认后调用。
     input_schema:
       additionalProperties: false
       properties:
@@ -595,12 +595,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/mount_member.py
+    path: local/ability_creator/0.10.0/operations/mount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.read_trace
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -672,28 +672,28 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/read_trace.py
+    path: local/ability_creator/0.10.0/operations/read_trace.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.recreate_agent
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Recreate Agent
-    description: 删除一个已有 Agent 并按指定模板修订重建：Agent 创建时钉在当时的模板修订上，用 update_template 改了模板之后必须重建才生效。重建会丢掉这个 Agent 的全部对话历史，新 Agent 以 running 状态启动。会改变项目状态，需要用户确认后调用。返回新 agent_id；如果旧 Agent 已删除但重建失败，会如实返回 removed_old=true 和失败原因。
+    description: 把一个已有 Agent 按指定模板修订原位重建：Agent 创建时钉在当时的模板修订上，用 update_template 改了模板之后必须重建才生效。重建保留 agent_id——对话历史、所在房间和执行轨迹全部保留，只有装配内容换成新修订；Agent 正忙时会被拒绝，稍后重试即可。会改变项目状态，需要用户确认后调用。返回 agent_id（与传入相同）；重建失败时旧装配保持原样，如实返回失败原因。
     input_schema:
       additionalProperties: false
       properties:
         agent_id:
-          description: 要替换掉的旧 Agent 的 id
+          description: 要重建的 Agent 的 id
           minLength: 1
           type: string
         name:
-          description: 新 Agent 的显示名
+          description: Agent 的显示名（必须与现有名字一致）
           minLength: 1
           type: string
         template_id:
@@ -722,17 +722,17 @@ members:
       additionalProperties: false
       properties:
         agent_id:
-          description: 新 Agent 的 id
+          description: Agent 的 id（与传入相同：原位重建不换号）
           type: string
         agent_name:
           type: string
-        removed_old:
-          description: 旧 Agent 是否已删除（成功时恒为 true）
+        rebuilt:
+          description: 是否已按新修订重建完成
           type: boolean
       required:
       - agent_id
       - agent_name
-      - removed_old
+      - rebuilt
       type: object
     tags:
     - ability_creator
@@ -749,12 +749,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/recreate_agent.py
+    path: local/ability_creator/0.10.0/operations/recreate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.room_inspect
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -803,12 +803,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/room_inspect.py
+    path: local/ability_creator/0.10.0/operations/room_inspect.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.save_template
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -859,12 +859,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/save_template.py
+    path: local/ability_creator/0.10.0/operations/save_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.unmount_member
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -919,12 +919,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/unmount_member.py
+    path: local/ability_creator/0.10.0/operations/unmount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.update_template
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -1019,12 +1019,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/update_template.py
+    path: local/ability_creator/0.10.0/operations/update_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.validate_artifact
   type: operation
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -1085,12 +1085,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.9.0/operations/validate_artifact.py
+    path: local/ability_creator/0.10.0/operations/validate_artifact.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.ability-creation-workflow
   type: skill
-  version: 0.9.0
+  version: 0.10.0
   ability_type: external
   axes:
     visible: true
@@ -1101,7 +1101,7 @@ members:
     tags:
     - ability_creator
     - workflow
-    path: local/ability_creator/0.9.0/skills/ability-creation-workflow/SKILL.md
+    path: local/ability_creator/0.10.0/skills/ability-creation-workflow/SKILL.md
     media_type: text/markdown
     assets: {}
     references: {}

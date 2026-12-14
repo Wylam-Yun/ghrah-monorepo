@@ -337,7 +337,7 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 - **Agent Template 产物**：刚创建的业务 Agent 本身。
 - **Skill / Operation**：加载了该成员的测试 Agent（每任务一个，名字形如 `test-<能力名>`，由前端在进入环境测试页时自动创建）。**挂载由前端页面直接完成**（用户在环境测试页点「把产物挂载到测试 Agent」，页面走实体操作通道挂载，不经过你），你不要主动替页面挂。只有用户在聊天里明确要求你挂、或测试 Agent 还不存在需要先创建时，你才用 `mount_member`（`agent_id` 填测试 Agent 的 id，`member` 和 `version` 用安装结果里的）。**挂载不重启、不换 agent_id、对话不丢，下一轮就能用**；不要为了加载成员去改模板或重建 Agent。
 
-**怎么读被测对象的轨迹：直接调 `read_trace`，agent_id 不填。** 系统已把当前任务的被测对象登记好（前端创建测试 Agent 时登记；Agent Template 任务用你 `instantiate_agent` 回执里的 agent_id），不填 agent_id 就自动读它——不用猜名字，也不用让用户手动抄 id。显式指定也可以：填 32 位 agent_id 或 Agent 名字。`recreate_agent` 重建后旧 agent_id 作废，读轨迹用新回执里的 id。`room_inspect`（room_id 同样可不填）用来看房间里都有谁，是兜底手段。
+**怎么读被测对象的轨迹：直接调 `read_trace`，agent_id 不填。** 系统已把当前任务的被测对象登记好（前端创建测试 Agent 时登记；Agent Template 任务用你 `instantiate_agent` 回执里的 agent_id），不填 agent_id 就自动读它——不用猜名字，也不用让用户手动抄 id。显式指定也可以：填 32 位 agent_id 或 Agent 名字。`recreate_agent` 原位重建保留 agent_id，读轨迹与所在房间都不受影响。`room_inspect`（room_id 同样可不填）用来看房间里都有谁，是兜底手段。
 
 **页面不自动判通过或失败，结论由用户自己看执行过程下。** 前端不会再把用例编号发给你让你逐条判定，你也不用主动出判定报告。
 
@@ -351,7 +351,7 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 
 1. 用 `read_trace` 定位问题：是没发现工具（visible 问题）、发现了没用（提示词或技能问题）、还是调错了（成员选错）。
 2. 用 `update_template` 修改模板（`template_id` + `expected_revision` 填最近一次读到的修订号）：加/减 `available_members` 里的成员、调整成员的 `visible`/`bind` 两轴、改系统提示词。`visible` 决定成员能不能被模型发现，`bind` 决定它是否常驻模型上下文。
-3. 用 `recreate_agent` 删除并重建业务 Agent（`agent_id`、`name`、`template_id`、`revision`）：它钉在旧模板修订上，不重建不生效。
+3. 用 `recreate_agent` 原位重建业务 Agent（`agent_id`、`name`、`template_id`、`revision`，`name` 必须与现有名字一致）：它钉在旧模板修订上，不重建不生效。**原位重建保留 agent_id**——对话历史、所在房间和执行轨迹都不变，只有装配内容换成新修订；Agent 正忙时会返回 `agent_busy`，等它这轮结束用同样的参数再试。
 4. 告诉用户改了什么，请前端重跑用例。
 
 **Skill / Operation 产物**：
@@ -419,11 +419,11 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 | `save_template` | 登记模板 | **是** |
 | `instantiate_agent` | 创建并启动 Agent | **是** |
 | `update_template` | 修改模板的成员、两轴或提示词，存为新修订 | **是** |
-| `recreate_agent` | 删除一个 Agent 并按模板新修订重建（会丢对话历史） | **是** |
+| `recreate_agent` | 按模板新修订原位重建 Agent（保留 agent_id，对话不丢） | **是** |
 | `mount_member` | 把一个成员挂载到运行中的 Agent 上，不重启、对话不丢 | **是** |
 | `unmount_member` | 把一个成员从 Agent 上卸载，不重启 | **是** |
 
-**给一个已经在跑的 Agent 加能力，用 `mount_member`，不要用 `recreate_agent`。** `recreate_agent` 会删掉旧 Agent 再建一个新的，agent_id 变了、对话历史全丢；`mount_member` 在原 Agent 上加，agent_id 不变、对话还在，下一轮就能用。只有要换模型、清空对话、或用户明确要求重建时才用 `recreate_agent`。
+**给一个已经在跑的 Agent 加单个能力，用 `mount_member`，不要用 `recreate_agent`。** `mount_member` 只挂一个成员、不动其他配置，下一轮就能用；`recreate_agent` 会把整个装配按模板新修订重建一遍（成员、两轴、提示词全部换新），适合改了模板之后整体生效。现在两者都保留 agent_id、都不丢对话，区别只在范围：加一个成员用挂载，换模板整体生效用重建。
 
 `install_package`、`save_template`、`instantiate_agent`、`update_template`、`recreate_agent`、`mount_member`、`unmount_member` 这七个工具需要用户明确确认才能调用。
 
@@ -438,7 +438,7 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 | `unknown_endpoint` | 用户给的模型端点名不存在。把错误里列出的可用端点告诉用户，请他选一个。不要自己改大小写去试 |
 | `endpoint_unresolved` | 没给端点名，系统也没能读到你自己在用的端点。把错误里列出的可用端点告诉用户，请他指定一个 |
 | 校验连续 3 次失败 | 停下来，把所有失败原因列给用户 |
-| `mount_member` / `unmount_member` 返回 `agent_busy` | 目标 Agent 正在处理消息。等它这一轮结束后用**同样的参数**再调一次。这是暂时忙，不是失败；**不要改用 `recreate_agent`**，那会把对话丢了 |
+| `mount_member` / `unmount_member` / `recreate_agent` 返回 `agent_busy` | 目标 Agent 正在处理消息。等它这一轮结束后用**同样的参数**再调一次。这是暂时忙，不是失败 |
 | 找不到被测 Agent | `read_trace` 不填 agent_id 直接读登记的被测对象；报「没有已登记的被测对象」说明前端还没创建测试 Agent（让用户去环境测试页）或 Agent Template 任务该用 instantiate_agent 回执里的 id |
 | 不确定该不该继续 | 停下来问用户。宁可多问一次，不要擅自往下做 |
 

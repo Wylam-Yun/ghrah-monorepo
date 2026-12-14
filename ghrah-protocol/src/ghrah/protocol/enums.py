@@ -169,6 +169,8 @@ class CommandType(StrEnum):
     PROJECT_RESTORE = "project_restore"
     PROJECT_DELETE = "project_delete"
     PROJECT_ADD_AGENT = "project_add_agent"
+    # 按模板修订原位重建（保留 agent_id，与 remove+add 的换号重建相对）。
+    PROJECT_REBUILD_AGENT = "project_rebuild_agent"
     AGENT_ENTITY = "agent_entity"
     AGENT_ENTITY_CREATE = "agent_entity_create"
     AGENT_ENTITY_LIST = "agent_entity_list"
@@ -270,7 +272,7 @@ class EventType(StrEnum):
     TASK_VERIFIED = "task_verified"
     TASK_REJECTED = "task_rejected"
 
-    # ─── Project 事件（Subject → Observer，11 个）───
+    # ─── Project 事件（Subject → Observer，12 个）───
     PROJECT_CREATED = "project_created"
     PROJECT_UPDATED = "project_updated"
     PROJECT_ARCHIVED = "project_archived"
@@ -280,6 +282,7 @@ class EventType(StrEnum):
     PROJECT_RESUMED = "project_resumed"
     PROJECT_STOPPED = "project_stopped"
     PROJECT_AGENT_ADDED = "project_agent_added"
+    PROJECT_AGENT_REBUILT = "project_agent_rebuilt"
     PROJECT_AGENT_REMOVED = "project_agent_removed"
     PROJECT_RECOVERY_SET = "project_recovery_set"
 

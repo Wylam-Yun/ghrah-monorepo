@@ -93,6 +93,22 @@ class AgentCreateSpecSchema(BaseModel):
     """创建时选中的成员全名；``None`` 表示按模板默认轴全部绑定。"""
 
 
+class ProjectRebuildAgentPayload(BaseModel):
+    """``project_rebuild_agent``：按模板修订原位重建，保留 agent_id。
+
+    与「删旧 + 建新」的 ``recreate`` 语义不同：agent_id、Room 成员关系与
+    挂在该 id 下的 session（对话线 / 执行轨迹）全部保留，只有装配内容换成
+    新模板修订。重建会终止在线实例，Agent 忙碌时被拒绝。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str = Field(min_length=1)
+    expected_version: int | None = Field(default=None, ge=0)
+    agent_id: str = Field(min_length=1)
+    agent: AgentCreateSpecSchema
+
+
 class IsolationSpecPayload(BaseModel):
     """Project 隔离配置的 wire 形态。"""
 

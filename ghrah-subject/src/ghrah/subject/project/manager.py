@@ -41,6 +41,7 @@ from ghrah.protocol.types import (
     ProjectLifecyclePayload,
     ProjectLinkTaskPayload,
     ProjectListPayload,
+    ProjectRebuildAgentPayload,
     ProjectRemoveAgentPayload,
     ProjectSetRecoveryPayload,
     ProjectTransitionPayload,
@@ -144,6 +145,7 @@ _LOCKED_PROJECT_MUTATIONS = frozenset(
     {
         "project_update",
         "project_add_agent",
+        "project_rebuild_agent",
         "project_remove_agent",
         "project_link_task",
         "project_unlink_task",
@@ -882,6 +884,22 @@ class ProjectManager:
         except StableError as error:
             return _err_code(error.code, error.detail)
 
+    async def _handle_rebuild_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """``project_rebuild_agent``：按模板修订原位重建（保留 agent_id）。"""
+        try:
+            p = ProjectRebuildAgentPayload.model_validate(_strip_envelope(payload))
+        except ValidationError as error:
+            return _err(f"invalid_request: {error}")
+        try:
+            return await self.rebuild_agent(
+                p.project_id,
+                p.agent_id,
+                p.agent,
+                expected_version=p.expected_version,
+            )
+        except StableError as error:
+            return _err_code(error.code, error.detail)
+
     async def create_agent(
         self,
         project_id: str,
@@ -979,6 +997,155 @@ class ProjectManager:
                     "project": updated.to_wire(),
                     "agent_name": record.name,
                     "agent_id": record.agent_id,
+                    "runtime_pending": False,
+                    "runtime_error": "",
+                }
+            )
+
+    async def rebuild_agent(
+        self,
+        project_id: str,
+        agent_id: str,
+        spec: AgentCreateSpecSchema,
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """按模板新修订重建 Agent，但**保留 agent_id**。
+
+        旧路径（``recreate_agent`` / 部署脚本）是「删旧 + 建新」：agent_id 必然换新，
+        挂在旧 id 上的 session（工坊任务的对话线与执行轨迹）随之变成路由不可达的
+        孤儿。本方法改走 Core 现成的 ``update_agent_assembly``：新装配输入覆盖
+        实例快照并重启，agent_id 不动、Room 成员关系不动、session 全程可读。
+
+        成功后记录里的 origin 修订号同步更新（记录事实与实际装配一致），模板引用
+        计数由「旧修订 -1 + 新修订 +1」配对；这两步失败不影响重建结果。
+        """
+        async with self.lifecycle_lock(project_id):
+            project, error = await self._get_active_project(project_id)
+            if error is not None:
+                raise StableError("project_unavailable", str(error))
+            if project is None:
+                raise StableError("project_unavailable", project_id)
+            target = next((a for a in project.agents if a.agent_id == agent_id), None)
+            if target is None:
+                raise StableError("agent_not_found", agent_id)
+            if spec.name != target.name:
+                raise StableError("agent_name_mismatch", f"{target.name} != {spec.name}")
+            expected = project.version if expected_version is None else expected_version
+            if (conflict := self._check_expected_version(project, expected)) is not None:
+                raise ConcurrentModificationError(conflict["error"])
+            # 忙碌守卫与 remove 同口径：重建会终止在线实例，正在处理消息时拒绝。
+            runtime = await self.agents.runtime(project, target)
+            if runtime.get("busy") is True:
+                raise StableError("agent_busy", f"agent {target.name} is processing messages")
+            templates = self._template_store() if self._template_store is not None else None
+            if templates is None:
+                raise StableError(
+                    "template_store_unavailable", "agent template store is not mounted"
+                )
+            try:
+                prepared = await prepare_agent_assembly(
+                    template_id=spec.template_id,
+                    revision=spec.revision,
+                    agent_name=spec.name,
+                    templates=templates,
+                    workspaces=self._workspace_roots(project),
+                    initial_bindings=(
+                        None if spec.initial_bindings is None else tuple(spec.initial_bindings)
+                    ),
+                )
+            except CreationError as error:
+                raise StableError(error.code, error.detail) from error
+
+            handle = await self._cluster_transport.ensure_cluster(
+                project_id,
+                project_id=project_id,
+                project_root_locator=project.project_root_locator,
+            )
+            try:
+                result = await asyncio.wait_for(
+                    handle.update_assembly(agent_id, prepared.spec),
+                    timeout=CREATE_TIMEOUT_SECONDS,
+                )
+            except TimeoutError as error:
+                raise StableError(
+                    "agent_rebuild_timeout",
+                    f"agent assembly update did not finish in {CREATE_TIMEOUT_SECONDS:.0f}s",
+                ) from error
+            except Exception as error:  # noqa: BLE001
+                raise StableError("agent_rebuild_failed", str(error)) from error
+            if not result.get("success"):
+                raise StableError("agent_rebuild_failed", str(result.get("error")))
+
+            # 记录事实跟进：origin 指向新修订；失败只告警（审计字段允许陈旧，
+            # 不作为重建结果的一致性边界）。
+            metadata = prepared.metadata
+            now = datetime.now(UTC)
+
+            def mutator(r: ProjectRecord) -> ProjectRecord:
+                agents = [
+                    (
+                        a.model_copy(
+                            update={
+                                "presentation": AgentPresentation(
+                                    title=metadata.title,
+                                    description=metadata.description,
+                                    tags=list(metadata.tags),
+                                    icon=metadata.icon,
+                                    deprecated=metadata.deprecated,
+                                ),
+                                "origin": AgentOrigin(
+                                    template_id=spec.template_id, revision=spec.revision
+                                ),
+                                "runtime_status": "running",
+                                "desired_state": spec.desired_state,
+                                "updated_at": now,
+                            }
+                        )
+                        if a.agent_id == agent_id
+                        else a
+                    )
+                    for a in r.agents
+                ]
+                return r.model_copy(update={"agents": agents})
+
+            try:
+                updated = await self._store.update(project_id, expected, mutator)
+            except ConcurrentModificationError:
+                updated = None
+            if updated is None:
+                current = await self._store.get(project_id)
+                if current is not None:
+                    try:
+                        updated = await self._store.update(project_id, current.version, mutator)
+                    except ConcurrentModificationError:
+                        updated = current
+                        logger.warning(
+                            "rebuild_agent: record update conflict persisted "
+                            "project=%s agent=%s revision=%s",
+                            project_id,
+                            agent_id,
+                            spec.revision,
+                        )
+            if isinstance(templates, TemplateStore):
+                origin = target.origin
+                if origin is not None:
+                    await templates.decrement_reference(origin.template_id, origin.revision)
+                await templates.increment_reference(spec.template_id, spec.revision)
+            if spec.desired_state == "stopped":
+                await handle.stop_assembly(agent_id)
+                await self.mark_agent_runtime(project_id, agent_id, None, status="stopped")
+            if updated is not None:
+                record = next((a for a in updated.agents if a.agent_id == agent_id), target)
+                await self._emit_agent("project_agent_rebuilt", updated, record)
+            return _ok(
+                {
+                    "project": (updated or project).to_wire(),
+                    "agent_name": spec.name,
+                    "agent_id": agent_id,
+                    "replaced_revision": target.origin.revision
+                    if target.origin is not None
+                    else None,
                     "runtime_pending": False,
                     "runtime_error": "",
                 }
@@ -1494,6 +1661,7 @@ _HANDLERS: dict[str, Callable[[ProjectManager, dict[str, Any]], Awaitable[dict[s
     "project_restore": ProjectManager._handle_restore,
     "project_delete": ProjectManager._handle_delete,
     "project_add_agent": ProjectManager._handle_add_agent,
+    "project_rebuild_agent": ProjectManager._handle_rebuild_agent,
     "agent_entity": ProjectManager._handle_entity,
     "agent_entity_create": ProjectManager._handle_entity_create,
     "agent_entity_list": ProjectManager._handle_entity_list,
