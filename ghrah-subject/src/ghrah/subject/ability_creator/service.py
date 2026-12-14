@@ -48,6 +48,7 @@ from ghrah.subject.ability_creator.generate import (
 __all__ = ["CreatorError", "CreatorService"]
 
 _DRAFT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_AGENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _PACKAGE_PART = re.compile(r"^[a-z][a-z0-9_]*$")
 _SEMVER = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
 _MEMBER = re.compile(r"^([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)\.([A-Za-z0-9_-]+)$")
@@ -182,6 +183,83 @@ class CreatorService:
         (path / "skills").mkdir()
         (path / "ability.yaml").write_text(_render_header(header), encoding="utf-8", newline="\n")
         return {"draft_id": path.name.removeprefix("draft-"), "package": header}
+
+    # ───────────────────────── 被测对象登记 ─────────────────────────
+
+    async def register_test_target(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """前端创建测试 Agent 后，把「本草稿的被测对象」登记进草稿目录。
+
+        存 ``draft-<id>/test-target.json``：跟产物同生命周期、按任务天然隔离，
+        不依赖浏览器 localStorage（换浏览器也还在）。构造 Agent 的
+        read_trace 不填 agent_id 时由宿主按这里登记的代填——答案由系统
+        记住，构造 Agent 不用猜名字、用户不用传话。
+        """
+        draft_id = str(payload.get("draft_id") or "")
+        root = self._draft_dir(draft_id)
+        agent_id = str(payload.get("test_agent_id") or "")
+        agent_name = str(payload.get("test_agent_name") or "")
+        room_id = str(payload.get("room_id") or "")
+        if not _AGENT_ID_RE.fullmatch(agent_id):
+            raise CreatorError(
+                "invalid_request", f"test_agent_id 必须是 32 位 agent_id: {agent_id!r}"
+            )
+        if not agent_name.strip():
+            raise CreatorError("invalid_request", "test_agent_name 必填")
+        record: dict[str, str] = {"test_agent_id": agent_id, "test_agent_name": agent_name.strip()}
+        if room_id:
+            record["room_id"] = room_id
+        self._write(root / "test-target.json", json.dumps(record, ensure_ascii=False, indent=2))
+        return {**record, "draft_id": draft_id}
+
+    def test_target_of_draft(self, draft_id: str) -> dict[str, str] | None:
+        """读草稿登记的被测对象；没有登记或草稿不存在返回 ``None``。"""
+        try:
+            root = self._draft_dir(draft_id)
+        except CreatorError:
+            return None
+        path = root / "test-target.json"
+        if not path.is_file():
+            return None
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            return None
+        agent_id = str(record.get("test_agent_id") or "")
+        agent_name = str(record.get("test_agent_name") or "")
+        if not agent_id or not agent_name:
+            return None
+        out = {"test_agent_id": agent_id, "test_agent_name": agent_name}
+        room_id = str(record.get("room_id") or "")
+        if room_id:
+            out["room_id"] = room_id
+        return out
+
+    def latest_test_target(self) -> dict[str, str] | None:
+        """找最近修改过 test-target.json 的草稿的登记（构造 Agent 兜底解析）。
+
+        工坊串行推进（一个构造 Agent 同时只有一个活跃任务），取「最近登记」
+        语义无歧义。没有登记返回 ``None``。
+        """
+        candidates = sorted(
+            (p for p in self._draft_root.glob("draft-*/test-target.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates:
+            return None
+        try:
+            record = json.loads(candidates[0].read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            return None
+        agent_id = str(record.get("test_agent_id") or "")
+        agent_name = str(record.get("test_agent_name") or "")
+        if not agent_id or not agent_name:
+            return None
+        out = {"test_agent_id": agent_id, "test_agent_name": agent_name}
+        room_id = str(record.get("room_id") or "")
+        if room_id:
+            out["room_id"] = room_id
+        return out
 
     def _header(self, raw: Any) -> dict[str, str]:
         package = raw if isinstance(raw, Mapping) else None

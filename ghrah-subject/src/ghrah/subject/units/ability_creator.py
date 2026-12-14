@@ -59,6 +59,7 @@ ABILITY_CREATOR_COMMANDS: frozenset[str] = frozenset(
         "ability_creator_package_install",
         "ability_creator_trace_read",
         "ability_creator_room_inspect",
+        "ability_creator_test_target_register",
         "agent_template_create",
         "agent_template_update",
     }
@@ -73,6 +74,7 @@ _DRAFT_COMMANDS: frozenset[str] = frozenset(
         "ability_creator_validate",
         "ability_creator_package_build",
         "ability_creator_package_install",
+        "ability_creator_test_target_register",
     }
 )
 
@@ -218,6 +220,7 @@ class AbilityCreatorUnit(SubjectUnit):
             "ability_creator_package_build": self.service.write_manifest,
             "ability_creator_package_install": self.service.install,
             "ability_creator_validate": self.service.validate,
+            "ability_creator_test_target_register": self.service.register_test_target,
         }
         if command == "ability_creator_template_render":
             settled = await self._settle_endpoint(payload)
@@ -380,8 +383,20 @@ class AbilityCreatorUnit(SubjectUnit):
             return _fail("ability creator has not been initialized", "not_initialized")
         project_id = str(payload.get("caller_project_id") or "")
         agent_ref = str(payload.get("agent_id") or "")
-        if not project_id or not agent_ref:
+        if not project_id:
             return _fail("agent_id 必填", "trace_read_failed")
+        # agent_id 不填：用本草稿/最近草稿登记的被测对象（前端创建测试 Agent
+        # 时登记）。构造 Agent 只管「读我当前任务的被测对象」，不猜名字。
+        if not agent_ref:
+            registered = self.service.latest_test_target()
+            if registered is None:
+                return _fail(
+                    "agent_id 未填且没有已登记的被测对象。Skill/Operation 任务先在环境测试页"
+                    "创建测试 Agent（前端会自动登记）；Agent Template 任务用 instantiate_agent"
+                    " 回执里的 agent_id。",
+                    "trace_read_failed",
+                )
+            agent_ref = registered["test_agent_id"]
         try:
             limit = int(payload.get("limit") or 5)
         except TypeError, ValueError:
@@ -480,8 +495,18 @@ class AbilityCreatorUnit(SubjectUnit):
             return _fail("房间服务尚未就位，请稍后重试", "room_inspect_failed")
         project_id = str(payload.get("caller_project_id") or "")
         room_id = str(payload.get("room_id") or "")
-        if not project_id or not room_id:
+        if not project_id:
             return _fail("room_id 必填", "room_inspect_failed")
+        # room_id 不填：用最近登记被测对象时记下的工坊房间（前端创建测试
+        # Agent 时登记）。构造 Agent 只管「查我的房间」。
+        if not room_id:
+            registered = self.service.latest_test_target()
+            room_id = str((registered or {}).get("room_id") or "")
+        if not room_id:
+            return _fail(
+                "room_id 未填且没有已登记的工坊房间（先在环境测试页创建测试 Agent）。",
+                "room_inspect_failed",
+            )
         receipt = await rooms.handle_command(
             "room_get_members", {"room_id": room_id, "project_id": project_id}
         )
@@ -609,6 +634,33 @@ def build_ability_creator_router(*, config: Any, unit: AbilityCreatorUnit) -> AP
         except CreatorError as error:
             raise _creator_error(error) from error
         return {"path": path, "backed_up": backed_up}
+
+    @router.put("/drafts/{draft_id}/test-target")
+    async def _register_test_target(request: Request, draft_id: str) -> dict:
+        """前端创建测试 Agent 后登记被测对象（构造 Agent 读轨迹的默认目标）。"""
+        _guard(request, config)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise AbilityApiError("invalid_request", "body 必须是对象")
+        payload = {
+            "draft_id": draft_id,
+            "test_agent_id": body.get("test_agent_id"),
+            "test_agent_name": body.get("test_agent_name"),
+            "room_id": body.get("room_id"),
+        }
+        try:
+            record = await unit.service.register_test_target(payload)
+        except CreatorError as error:
+            raise _creator_error(error) from error
+        return record
+
+    @router.get("/drafts/{draft_id}/test-target")
+    async def _read_test_target(request: Request, draft_id: str) -> dict:
+        _guard(request, config)
+        record = unit.service.test_target_of_draft(draft_id)
+        if record is None:
+            raise AbilityApiError("not_found", "该草稿还没有登记被测对象")
+        return record
 
     @router.get("/export/package/{namespace}/{name}/{version}")
     async def _export_package(

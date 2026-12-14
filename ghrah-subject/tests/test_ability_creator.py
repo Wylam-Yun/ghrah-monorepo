@@ -232,7 +232,7 @@ def test_skill_text_matches_real_tool_parameters() -> None:
                 for name in module.Input.model_json_schema()["properties"]
                 if f"`{name}`" in text
             }
-            missing = set(module.Input.model_json_schema()["required"]) - documented
+            missing = set(module.Input.model_json_schema().get("required", [])) - documented
             assert not missing, f"{tool} 的必填参数未写进 SKILL.md: {missing}"
     finally:
         sys.path.remove(str(operations))
@@ -1364,10 +1364,9 @@ async def test_read_trace_detail_mode_passes_turn_id_and_shapes_nodes() -> None:
 @pytest.mark.parametrize(
     ("arguments", "path"),
     [
-        ({"agent_id": ""}, "agent_id"),
-        ({"agent_id": "a", "limit": 0}, "limit"),
-        ({"agent_id": "a", "limit": 21}, "limit"),
-        ({"agent_id": "a", "bogus": 1}, None),
+        ({"limit": 0}, "limit"),
+        ({"limit": 21}, "limit"),
+        ({"bogus": 1}, None),
     ],
 )
 def test_read_trace_input_validation(arguments: dict[str, Any], path: str | None) -> None:
@@ -2319,10 +2318,13 @@ class _ContextWithRooms(_ContextWithCore):
     def __init__(self, store: TemplateStore, core_ports: Any, rooms: Any) -> None:
         super().__init__(store, core_ports)
         self._rooms = rooms
+        self._projects = _Projects()
 
     def get(self, name: str) -> Any:
         if name == "room_manager":
             return self._rooms
+        if name == "project_manager":
+            return self._projects
         return super().get(name)
 
 
@@ -2507,3 +2509,133 @@ async def test_room_inspect_is_in_the_host_command_allow_list() -> None:
 
     grants = {key.split("/", 1)[1]: value for key, value in _HOST_COMMAND_GRANTS.items()}
     assert grants["room_inspect"] == frozenset({"ability_creator_room_inspect"})
+
+
+# ───────────────────────── 被测对象登记（B 方案） ─────────────────────────
+#
+# 背景（2026-12-14 真机）：前端创建的测试 Agent 叫 test-build-baidu-search-url
+# （成员键下划线被前端换横线），构造 Agent 按 SKILL.md 规则猜三个名字全落空。
+# 修复：前端创建测试 Agent 后把 id+名字+房间登记进草稿目录，read_trace /
+# room_inspect 不填时由宿主代填——答案由系统记住，构造 Agent 不猜。
+
+
+async def test_register_test_target_round_trip(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """登记 → 读回：草稿目录里的 test-target.json 是权威。"""
+    creator, ctx, _ = unit
+    draft = await _call(creator, ctx, "ability_creator_draft_create", {"package": PACKAGE_SPEC})
+    draft_id = draft["data"]["draft_id"]
+    agent_id = "4410ec80b52549e8bf61319c454fa254"
+    registered = await _call(
+        creator,
+        ctx,
+        "ability_creator_test_target_register",
+        {
+            "draft_id": draft_id,
+            "test_agent_id": agent_id,
+            "test_agent_name": "test-build-baidu-search-url",
+            "room_id": "room-1",
+        },
+    )
+    assert registered["success"], registered
+    assert registered["data"]["test_agent_id"] == agent_id
+    assert registered["data"]["room_id"] == "room-1"
+    # 读回（service 面）
+    record = creator.service.test_target_of_draft(draft_id)
+    assert record == {
+        "test_agent_id": agent_id,
+        "test_agent_name": "test-build-baidu-search-url",
+        "room_id": "room-1",
+    }
+    # 最近登记（宿主代填用）
+    latest = creator.service.latest_test_target()
+    assert latest is not None and latest["test_agent_id"] == agent_id
+
+
+async def test_register_test_target_rejects_bad_agent_id(
+    unit: tuple[AbilityCreatorUnit, CommandContext, TemplateStore],
+) -> None:
+    """agent_id 不是 32 位（如名字）：拒绝，不存一个查不到的假 id。"""
+    creator, ctx, _ = unit
+    draft = await _call(creator, ctx, "ability_creator_draft_create", {"package": PACKAGE_SPEC})
+    receipt = await _call(
+        creator,
+        ctx,
+        "ability_creator_test_target_register",
+        {
+            "draft_id": draft["data"]["draft_id"],
+            "test_agent_id": "testagent",
+            "test_agent_name": "testagent",
+        },
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "invalid_request"
+
+
+async def test_read_trace_without_agent_id_uses_registered_target(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """read_trace 不填 agent_id：宿主代填登记的测试 Agent，不再要求必填。"""
+    creator, ctx, _, _rooms = unit_with_rooms
+    # 登记一个测试 Agent（走 service 面；HTTP 面由前端用）
+    draft = await _call(creator, ctx, "ability_creator_draft_create", {"package": PACKAGE_SPEC})
+    draft_id = draft["data"]["draft_id"]
+    await _call(
+        creator,
+        ctx,
+        "ability_creator_test_target_register",
+        {
+            "draft_id": draft_id,
+            "test_agent_id": "0123456789abcdef0123456789abcdef",
+            "test_agent_name": "test-x",
+        },
+    )
+    # read_trace 不填 agent_id：project_get 会先走（替身只认 proj-1）
+    receipt = await creator.handle_command(
+        "ability_creator_trace_read",
+        {"caller_project_id": "proj-1", "limit": 3},
+        ctx,
+    )
+    # proj-1 在 _Projects 替身里不存在 → 失败但错误不是「agent_id 必填」，
+    # 证明已走到项目解析、agent_id 已由登记代填。
+    assert receipt["error"] != "agent_id 必填"
+
+
+async def test_read_trace_without_agent_id_reports_no_registration(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """不填 agent_id 且没有登记：如实报「没有已登记的被测对象」并给指引。"""
+    creator, ctx, _, _rooms = unit_with_rooms
+    receipt = await _call(
+        creator, ctx, "ability_creator_trace_read", {"caller_project_id": "proj-1"}
+    )
+    assert receipt["success"] is False
+    assert "没有已登记的被测对象" in receipt["error"]
+    assert receipt["code"] == "trace_read_failed"
+
+
+async def test_room_inspect_without_room_id_uses_registered_room(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """room_inspect 不填 room_id：代填登记时记下的工坊房间。"""
+    creator, ctx, _, rooms = unit_with_rooms
+    draft = await _call(creator, ctx, "ability_creator_draft_create", {"package": PACKAGE_SPEC})
+    await _call(
+        creator,
+        ctx,
+        "ability_creator_test_target_register",
+        {
+            "draft_id": draft["data"]["draft_id"],
+            "test_agent_id": "0123456789abcdef0123456789abcdef",
+            "test_agent_name": "test-x",
+            "room_id": "room-1",
+        },
+    )
+    receipt = await creator.handle_command(
+        "ability_creator_room_inspect", {"caller_project_id": "proj-1"}, ctx
+    )
+    assert receipt["success"], receipt
+    assert receipt["data"]["room_id"] == "room-1"
+    # 转发给 RoomManager 的 room_id 是代填的
+    assert rooms.commands[0][1]["room_id"] == "room-1"

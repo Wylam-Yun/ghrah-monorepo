@@ -3,7 +3,7 @@ schema_version: '2'
 identity:
   namespace: local
   name: ability_creator
-  version: 0.8.0
+  version: 0.9.0
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
@@ -11,7 +11,7 @@ members:
   name: ability_creator
   member: local.ability_creator.author_operation
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -92,12 +92,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/author_operation.py
+    path: local/ability_creator/0.9.0/operations/author_operation.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_skill
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -172,12 +172,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/author_skill.py
+    path: local/ability_creator/0.9.0/operations/author_skill.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_template
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -254,12 +254,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/author_template.py
+    path: local/ability_creator/0.9.0/operations/author_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.build_package
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -307,12 +307,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/build_package.py
+    path: local/ability_creator/0.9.0/operations/build_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.create_draft
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -379,12 +379,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/create_draft.py
+    path: local/ability_creator/0.9.0/operations/create_draft.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.install_package
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -444,12 +444,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/install_package.py
+    path: local/ability_creator/0.9.0/operations/install_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.instantiate_agent
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -531,12 +531,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/instantiate_agent.py
+    path: local/ability_creator/0.9.0/operations/instantiate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.mount_member
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -595,26 +595,28 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/mount_member.py
+    path: local/ability_creator/0.9.0/operations/mount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.read_trace
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Read Trace
-    description: 读同一个项目里某个 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，给了 turn_id 时读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。agent_id 可以填 32 位 agent_id，也可以直接填 Agent 名字（如 test-google-url），名字会先解析成 id 再查；项目里没有这个名字会如实报错。判定测试用例时必须用它读被测 Agent 的轨迹逐条核对，读不到轨迹不能算通过。只读，不改变任何状态。
+    description: 读被测 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，给了 turn_id 时读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。agent_id 不填时自动读当前任务的被测对象（测试 Agent 或刚创建的业务 Agent，系统登记的，不用猜）；也可以显式填 32 位 agent_id 或 Agent 名字。判定测试用例时必须用它读被测 Agent 的轨迹逐条核对，读不到轨迹不能算通过。只读，不改变任何状态。
     input_schema:
       additionalProperties: false
       properties:
         agent_id:
-          description: 被测 Agent 的标识：32 位 agent_id 或 Agent 名字均可（名字会先解析成 id）
-          minLength: 1
-          type: string
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 被测 Agent：不填则自动用当前任务登记的被测对象（推荐）；也可填 32 位 agent_id 或 Agent 名字
         turn_id:
           anyOf:
           - type: string
@@ -627,8 +629,6 @@ members:
           maximum: 20
           minimum: 1
           type: integer
-      required:
-      - agent_id
       type: object
     output_schema:
       additionalProperties: false
@@ -672,12 +672,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/read_trace.py
+    path: local/ability_creator/0.9.0/operations/read_trace.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.recreate_agent
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -749,28 +749,28 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/recreate_agent.py
+    path: local/ability_creator/0.9.0/operations/recreate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.room_inspect
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Room Inspect
-    description: 读同一个项目里某个房间的成员名单。每个 agent 成员都带 agent_id，read_trace 直接用这个 id 读轨迹，不要拿名字当 id 去查。找被测对象（测试 Agent 或业务 Agent）先看房间成员。只读，不改变任何状态。
+    description: 读工坊房间的成员名单，每个 agent 成员都带 agent_id。room_id 不填时自动用当前任务的工坊房间。找被测对象优先用 read_trace（agent_id 不填即读登记的被测对象），本工具用于看房间里都有谁。只读，不改变任何状态。
     input_schema:
       additionalProperties: false
       properties:
         room_id:
-          description: 要查看的房间 id
-          minLength: 1
-          type: string
-      required:
-      - room_id
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          description: 要查看的房间 id；不填则自动用当前任务的工坊房间
       type: object
     output_schema:
       additionalProperties: false
@@ -803,12 +803,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/room_inspect.py
+    path: local/ability_creator/0.9.0/operations/room_inspect.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.save_template
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -859,12 +859,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/save_template.py
+    path: local/ability_creator/0.9.0/operations/save_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.unmount_member
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -919,12 +919,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/unmount_member.py
+    path: local/ability_creator/0.9.0/operations/unmount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.update_template
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -1019,12 +1019,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/update_template.py
+    path: local/ability_creator/0.9.0/operations/update_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.validate_artifact
   type: operation
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -1085,12 +1085,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.8.0/operations/validate_artifact.py
+    path: local/ability_creator/0.9.0/operations/validate_artifact.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.ability-creation-workflow
   type: skill
-  version: 0.8.0
+  version: 0.9.0
   ability_type: external
   axes:
     visible: true
@@ -1101,7 +1101,7 @@ members:
     tags:
     - ability_creator
     - workflow
-    path: local/ability_creator/0.8.0/skills/ability-creation-workflow/SKILL.md
+    path: local/ability_creator/0.9.0/skills/ability-creation-workflow/SKILL.md
     media_type: text/markdown
     assets: {}
     references: {}

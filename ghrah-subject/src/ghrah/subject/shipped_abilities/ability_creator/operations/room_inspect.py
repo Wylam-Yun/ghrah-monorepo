@@ -20,9 +20,9 @@ from pydantic import BaseModel, ConfigDict, Field
 PERMISSIONS: dict[str, object] = {}
 TITLE = "Room Inspect"
 SUMMARY = (
-    "读同一个项目里某个房间的成员名单。每个 agent 成员都带 agent_id，"
-    "read_trace 直接用这个 id 读轨迹，不要拿名字当 id 去查。"
-    "找被测对象（测试 Agent 或业务 Agent）先看房间成员。只读，不改变任何状态。"
+    "读工坊房间的成员名单，每个 agent 成员都带 agent_id。room_id 不填时自动用"
+    "当前任务的工坊房间。找被测对象优先用 read_trace（agent_id 不填即读登记的"
+    "被测对象），本工具用于看房间里都有谁。只读，不改变任何状态。"
 )
 TAGS = ["ability_creator", "room"]
 EFFECTS: list[str] = []
@@ -32,7 +32,10 @@ TIMEOUT_MS = 30_000
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    room_id: str = Field(min_length=1, description="要查看的房间 id")
+    room_id: str | None = Field(
+        default=None,
+        description="要查看的房间 id；不填则自动用当前任务的工坊房间",
+    )
 
 
 class Output(BaseModel):
