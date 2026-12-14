@@ -246,7 +246,7 @@ it("stops a stalled incremental cycle and retries from the committed cursor", as
       .map(({ entry_id }) => entry_id),
   ).toEqual(["entry-1"]);
 
-  await vi.advanceTimersByTimeAsync(999);
+  await vi.advanceTimersByTimeAsync(1999);
   expect(roomTranscript).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(1);
   expect(roomTranscript.mock.calls.map(([, , options]) => options?.sinceSeq)).toEqual([
@@ -495,7 +495,7 @@ it("retries an idle Room after a failed event read and resets from a fresh tail 
   await reader.loadInitial(target);
   reader.invalidate(target);
   await vi.advanceTimersByTimeAsync(150);
-  await vi.advanceTimersByTimeAsync(999);
+  await vi.advanceTimersByTimeAsync(1999);
   expect(roomTranscript).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(1);
   expect(useTranscriptStore().room(target)?.nextSinceSeq).toBe(2);
@@ -633,4 +633,73 @@ it("uses the server node cursor and retries a failed older-page read without los
   );
   expect(store.turnDetail(scope)?.nodes).toEqual([earlier, tail]);
   expect(store.turnDetail(scope)?.next_before_node_id).toBeNull();
+});
+
+// ───────────────── 瞬时失败退避重试（2026-12-14 真机：部署重启后 canChat 永久灰） ─────────────────
+//
+// 旧实现：一次 403/409 即置 work.unavailable=true，scheduleNext 永久短路，
+// 该房间不再轮询；配 readPage 404/409 时 clearUnavailableRoom（房间出
+// store），canChat 永久 false，只有硬刷新能救。新实现：连续失败达
+// MAX_CONSECUTIVE_FAILURES（6）才降级；任何一次成功清零翻案。
+
+it("单次 403 走退避重试而不是拉黑：2 秒后自动重读", async () => {
+  const { reader, roomTranscript } = setup();
+  roomTranscript
+    .mockResolvedValueOnce(page([]))
+    .mockRejectedValueOnce(new HttpError({ status: 403, code: "forbidden", message: "x" }))
+    .mockResolvedValueOnce(page([entry(1)], { next_since_seq: 1 }));
+
+  await reader.loadInitial(target);
+  // 手动刷新触发一次失败（403）
+  await expect(reader.refreshRoom(target)).rejects.toMatchObject({ status: 403 });
+  // 退避 2 秒（TRANSIENT_RETRY_DELAY）内不再读
+  const callsAtBackoff = roomTranscript.mock.calls.length;
+  expect(callsAtBackoff).toBe(2);
+  await vi.advanceTimersByTimeAsync(1999);
+  expect(roomTranscript.mock.calls.length).toBe(callsAtBackoff);
+  // 退避期满自动重试并成功（entry-1 进库即证明没被拉黑）
+  await vi.advanceTimersByTimeAsync(1);
+  expect(roomTranscript.mock.calls.length).toBeGreaterThan(callsAtBackoff);
+  expect(
+    useTranscriptStore()
+      .entriesOf(target)
+      .map((item) => item.entry_id),
+  ).toEqual(["entry-1"]);
+});
+
+it("成功一次即清零连续失败计数：再遇单次 403 仍按退避重试", async () => {
+  const { reader, roomTranscript } = setup();
+  roomTranscript
+    .mockResolvedValueOnce(page([])) // loadInitial
+    .mockRejectedValueOnce(new HttpError({ status: 403, code: "forbidden", message: "x" })) // 手动刷新：403（计数 1）
+    .mockResolvedValueOnce(page([])) // 退避后自动重试：成功（清零）
+    .mockRejectedValueOnce(new HttpError({ status: 403, code: "forbidden", message: "x" })) // 再失败（又是计数 1）
+    .mockResolvedValueOnce(page([entry(1)], { next_since_seq: 1 })); // 退避后成功
+  await reader.loadInitial(target);
+  await expect(reader.refreshRoom(target)).rejects.toMatchObject({ status: 403 });
+  await vi.advanceTimersByTimeAsync(2000); // 退避后第 3 次读：成功（清零）
+  await expect(reader.refreshRoom(target)).rejects.toMatchObject({ status: 403 }); // 又 403
+  await vi.advanceTimersByTimeAsync(2000); // 退避后第 5 次读：成功
+  expect(
+    useTranscriptStore()
+      .entriesOf(target)
+      .map((item) => item.entry_id),
+  ).toEqual(["entry-1"]);
+});
+
+it("连续 6 次失败才降级为 unavailable（低频停读）", async () => {
+  const { reader, roomTranscript } = setup();
+  roomTranscript
+    .mockResolvedValueOnce(page([]))
+    .mockRejectedValue(new HttpError({ status: 403, code: "forbidden", message: "down" }));
+
+  await reader.loadInitial(target);
+  // 6 轮退避重试（每轮 2s）
+  for (let i = 0; i < 6; i += 1) {
+    await vi.advanceTimersByTimeAsync(2000);
+  }
+  const callsAfterDegraded = roomTranscript.mock.calls.length;
+  // 降级后：常规轮询窗口内不再读
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(roomTranscript.mock.calls.length).toBe(callsAfterDegraded);
 });

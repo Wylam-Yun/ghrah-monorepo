@@ -72,7 +72,8 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "review",
     order: 4,
-    skillSection: "## \u8282\u70b9 4 \u4e0a\u7ebf → \u505c\u6b62\u70b9 ③（\u6a21\u677f\u4ea7\u7269\uff1a③ ④）",
+    skillSection:
+      "## \u8282\u70b9 4 \u4e0a\u7ebf → \u505c\u6b62\u70b9 ③（\u6a21\u677f\u4ea7\u7269\uff1a③ ④）",
     tools: ["install_package", "save_template", "instantiate_agent"],
     branchTools: {
       skill: ["install_package"],

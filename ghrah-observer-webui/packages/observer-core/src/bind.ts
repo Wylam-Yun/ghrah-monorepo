@@ -206,14 +206,11 @@ export function connectStores(
     restoreHitl = options.turnApi !== undefined;
     syncPluginAndTaskState();
     // 重连即触发重同步（S3.1/M3b）：断线窗口内的事件已丢失，须从权威读通量
-    // 重建投影。对全部已知 operable 项目重放 listAgents → syncAgentActionState
-    // 链（后者 nextGeneration 使旧轮次结果全部逻辑过期）。
+    // 重建投影。对全部已知 operable 项目重放 syncProject（listAgents +
+    // listRooms——后者把断线窗口里被 404/409 误清的房间拉回 store，否则
+    // canChat 永久灰、只能硬刷新；2026-12-14 真机）。
     for (const [projectId] of projects.projects) {
-      if (!projects.isProjectOperable(projectId)) continue;
-      void client
-        .listAgents(projectId)
-        .then(() => undefined)
-        .catch(() => undefined);
+      void syncProject(projectId);
     }
     void abilityAdmin.reloadVisible();
     void abilityPackages.reloadIfVisible();

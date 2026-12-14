@@ -19,6 +19,11 @@ import type { TranscriptPageOptions, TurnApiClient } from "./turn-api.js";
 
 const EVENT_DELAY = 150;
 const POLL_DELAY = 1000;
+/** 一次瞬时失败后的退避基线：403/409 常是后端重启窗口里的瞬时错，拉黑是
+ *  真机踩过的坑（2026-12-14：部署重启后 canChat 永久灰，硬刷新才恢复）。 */
+const TRANSIENT_RETRY_DELAY = 2000;
+/** 连续失败达到该次数才放弃该 Room（降到低频探测）。 */
+const MAX_CONSECUTIVE_FAILURES = 6;
 const MAX_INCREMENTAL_PAGES = 5;
 const MAX_SUPPLEMENTAL_READS = 2;
 
@@ -41,6 +46,8 @@ interface RoomWork {
   reset: boolean;
   flushing: boolean;
   unavailable: boolean;
+  /** 连续失败计数：成功一次即清零；达上限才置 unavailable（瞬时错误自愈）。 */
+  consecutiveFailures: number;
 }
 
 export function createTranscriptReader(api: Pick<TurnApiClient, "roomTranscript" | "turnNodes">) {
@@ -97,6 +104,7 @@ export function createTranscriptReader(api: Pick<TurnApiClient, "roomTranscript"
       reset: state.nextSinceSeq === null,
       flushing: false,
       unavailable: false,
+      consecutiveFailures: 0,
     };
     workByRoom.set(key, work);
     return work;
@@ -156,7 +164,9 @@ export function createTranscriptReader(api: Pick<TurnApiClient, "roomTranscript"
   }
 
   function scheduleNext(work: RoomWork) {
-    if (work.retry) schedule(work, POLL_DELAY);
+    // 瞬时失败退避用独立间隔：比常规轮询（1s）慢半拍，给重启中的后端
+    // 恢复时间；退避成功一次即回到常规节奏。
+    if (work.retry) schedule(work, TRANSIENT_RETRY_DELAY);
     else if (work.dirty) schedule(work, EVENT_DELAY);
     else if (hasActivity(work.state)) schedule(work, POLL_DELAY);
   }
@@ -375,8 +385,8 @@ export function createTranscriptReader(api: Pick<TurnApiClient, "roomTranscript"
               invalidated,
               false,
             ),
-          ).catch((error: unknown) => {
-            recordRefreshFailure(work, error, invalidated);
+          ).catch(() => {
+            recordRefreshFailure(work, invalidated);
             scheduleNext(work);
           });
         }
@@ -405,21 +415,25 @@ export function createTranscriptReader(api: Pick<TurnApiClient, "roomTranscript"
         if (count === MAX_INCREMENTAL_PAGES - 1) work.dirty = true;
       }
       await supplement(work, previous, seenEntries, seenTurns, invalidated, manual);
+      // 成功走通：连续失败计数清零（房间恢复「健康」，先前退避状态翻案）。
+      work.consecutiveFailures = 0;
     } catch (error) {
       // 失败时保留旧的阅读窗口和游标，重连重试仍走尾页重建。
       if (rebuilding) work.reset = true;
-      recordRefreshFailure(work, error, invalidated);
+      recordRefreshFailure(work, invalidated);
       throw error;
     }
   }
 
-  function recordRefreshFailure(work: RoomWork, error: unknown, invalidated: ReadonlySet<string>) {
+  function recordRefreshFailure(work: RoomWork, invalidated: ReadonlySet<string>) {
     if (!current(work)) return;
     for (const turnId of invalidated) work.turnIds.add(turnId);
-    if (
-      error instanceof HttpError &&
-      (error.status === 403 || error.code === "capability_unavailable" || error.code === "internal")
-    ) {
+    // 瞬时失败按退避重试而不是永久拉黑：403/409 常出现在后端重启窗口
+    // （WS 重连后 transcript 恰好撞上服务未就绪），一次失败就置 unavailable
+    // 会让 canChat 永久灰、只能硬刷新恢复（2026-12-14 真机）。连续失败达
+    // 上限才降级为低频探测（unavailable），任何一次成功即清零计数翻案。
+    work.consecutiveFailures += 1;
+    if (work.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
       work.unavailable = true;
     } else {
       work.retry = true;
