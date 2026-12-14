@@ -396,3 +396,38 @@ describe("MessageInput", () => {
     ]);
   });
 });
+
+describe("MessageInput 锁定目标（工坊只发构造 Agent）", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it("lockTargetAgentId 钉死目标：先加入的成员不会把默认目标漂走", async () => {
+    // testagent 先加入、builder 后加入：不锁定时默认选 testagent（第一个成员）。
+    const members = memberList(["testagent", "ability-builder"]);
+    const wrapper = mount(MessageInput, {
+      props: { members, projectId: "p1", lockTargetAgentId: "ability-builder" },
+    });
+    // 锁定时目标选择器隐藏（不可切换），发送 targets 恒为锁定的 agent。
+    expect(targetButton(wrapper).exists()).toBe(false);
+    await wrapper.find("textarea").setValue("帮我打开 google");
+    await wrapper.find("form").trigger("submit");
+    expect(wrapper.emitted("send")![0]).toEqual([["ability-builder"], "帮我打开 google", []]);
+  });
+
+  it("锁定 id 不在成员表（构造 Agent 重建换 id）时不发送：不落给错误目标", async () => {
+    const members = memberList(["testagent"]);
+    const wrapper = mount(MessageInput, {
+      props: { members, projectId: "p1", lockTargetAgentId: "ability-builder" },
+    });
+    await wrapper.find("textarea").setValue("hi");
+    await wrapper.find("form").trigger("submit");
+    // 目标不在房间：不发（与「无 agent 成员」同语义），不误投给 testagent。
+    expect(wrapper.emitted("send")).toBeUndefined();
+  });
+
+  it("不传 lockTargetAgentId 行为不变：默认第一个 agent", async () => {
+    const wrapper = mountInput();
+    expect(targetButton(wrapper).text()).toContain("@frontend");
+  });
+});

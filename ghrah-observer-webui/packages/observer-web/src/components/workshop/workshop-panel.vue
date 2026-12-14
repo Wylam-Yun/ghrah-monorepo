@@ -2385,6 +2385,7 @@ onMounted(loadLocalState);
                   :project-id="projectId"
                   :room-id="roomId"
                   :before-send="prepareWorkshopChatSend"
+                  :lock-target-agent-id="builder?.agentId"
                 />
               </div>
             </template>
@@ -2495,6 +2496,7 @@ onMounted(loadLocalState);
                   :project-id="projectId"
                   :room-id="roomId"
                   :before-send="prepareWorkshopChatSend"
+                  :lock-target-agent-id="builder?.agentId"
                 />
               </div>
               <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
@@ -2963,6 +2965,7 @@ onMounted(loadLocalState);
                   :project-id="projectId"
                   :room-id="roomId"
                   :before-send="prepareWorkshopChatSend"
+                  :lock-target-agent-id="builder?.agentId"
                 />
               </div>
             </template>

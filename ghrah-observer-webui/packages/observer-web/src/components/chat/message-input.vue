@@ -30,6 +30,8 @@ const props = defineProps<{
   projectId: string;
   /** 测试/嵌入式注入点；正常渲染不传。 */
   attachmentDeps?: AttachmentDeps;
+  /** 锁定收件目标（工坊只发给构造 Agent）：传入后不可切换，不随成员顺序漂移。 */
+  lockTargetAgentId?: string;
 }>();
 const emit = defineEmits<{ send: [targets: string[], content: string, blocks: ChatBlock[]] }>();
 
@@ -82,11 +84,18 @@ const memberAgents = computed(() =>
 
 const memberIdsKey = computed(() => memberAgents.value.map((agent) => agent.id).join("|"));
 
-/** 默认选中第一个 agent；成员变化时保留仍有效的选择，失效则回到第一个。 */
+/** 默认选中第一个 agent；成员变化时保留仍有效的选择，失效则回到第一个。
+ *  锁定模式（lockTargetAgentId）下目标钉死为该 agent：构造 Agent 重建换 id、
+ *  房间里先后顺序变化都不会把目标漂到别的成员（工坊只发构造 Agent）。 */
 watch(
-  memberIdsKey,
+  [memberIdsKey, () => props.lockTargetAgentId],
   () => {
     const valid = new Set(memberAgents.value.map((agent) => agent.id));
+    const locked = props.lockTargetAgentId;
+    if (locked) {
+      selectedTargets.value = valid.has(locked) ? new Set([locked]) : new Set();
+      return;
+    }
     const kept = [...selectedTargets.value].filter((id) => valid.has(id));
     selectedTargets.value = new Set(
       kept.length > 0 ? kept : memberAgents.value[0] ? [memberAgents.value[0].id] : [],
@@ -248,6 +257,9 @@ function handleSubmit() {
   const parsed = parseLeadingMentions(raw);
   const targets = new Set(selectedTargets.value);
   for (const t of parsed.targets) targets.add(t);
+  // 锁定模式下目标只有锁定的 agent：它不在成员表（如构造 Agent 重建换 id
+  // 的窗口）就不发，宁可让用户等重连也不能误投给房间里别的 agent。
+  if (props.lockTargetAgentId && !targets.has(props.lockTargetAgentId)) return;
   // 有 agent 成员时发送目标恒非空（默认第一个 agent）；无成员时保留历史广播语义。
   if (targets.size === 0 && memberAgents.value[0]) targets.add(memberAgents.value[0].id);
   // 有前导 @ 被解析时 content 取剥离后剩余；否则 content 取原文。
@@ -385,7 +397,7 @@ const placeholder = computed(() =>
       />
 
       <div
-        v-if="memberAgents.length > 0"
+        v-if="memberAgents.length > 0 && !props.lockTargetAgentId"
         ref="targetRoot"
         class="chat-target"
         @focusout="onTargetFocusout"

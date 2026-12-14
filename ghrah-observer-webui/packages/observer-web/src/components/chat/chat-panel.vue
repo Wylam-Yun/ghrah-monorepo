@@ -50,6 +50,9 @@ const props = defineProps<{
   roomId: string;
   /** 发送前的外部闸门（如 Workshop 先切到任务 session）；抛错时这条待发消息标错，不落 Room。 */
   beforeSend?: () => void | Promise<void>;
+  /** 锁定收件目标（工坊聊天只发给构造 Agent）：传入后输入框目标钉死为该 agent，
+   *  不随房间成员顺序漂移（此前「默认选第一个成员」会把目标跳到先加入的 testagent）。 */
+  lockTargetAgentId?: string;
 }>();
 
 const emit = defineEmits<{
@@ -657,6 +660,7 @@ function displayName(id: string): string {
       :disabled="!canChat"
       :members="room.members"
       :project-id="projectId"
+      :lock-target-agent-id="lockTargetAgentId"
       @send="handleSend"
     >
       <template #before-send>
