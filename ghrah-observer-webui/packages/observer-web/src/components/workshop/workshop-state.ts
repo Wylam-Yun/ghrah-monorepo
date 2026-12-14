@@ -257,6 +257,63 @@ export interface SpecDocField {
  * Skill 是一份文档（标题 + 包信息 + Markdown 正文），Operation 是一份字段表，Agent 模板
  * 结构差异大、保持原样由调用方结构化展示。`sections` 非空时按 Markdown 渲染。
  */
+/** 模板成员的展示形态：member 是全名（`<namespace>.<ability>.<key>`），version 空串表示无版本层。 */
+export interface TemplatePreviewMember {
+  member: string;
+  type: string;
+  abilityType: string;
+  version: string;
+}
+
+/** Agent 模板拆成给人读的部分：身份 → 模型端点 → 系统提示词 → 成员列表。 */
+export interface TemplatePreviewModel {
+  title: string;
+  /** `namespace.name`，缺哪项就少哪项。 */
+  identity: string;
+  description: string;
+  tags: string[];
+  endpointName: string;
+  systemPrompt: string;
+  members: TemplatePreviewMember[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * 把模板对象（ghrah-spec 里的 Spec 与 author_template 回执里的 template 同构）拆成展示模型。
+ * 全部防御式取值：模板可能缺字段或是手工拼的半成品，预览不能因为缺键崩掉。
+ */
+export function templatePreviewModel(template: Record<string, unknown>): TemplatePreviewModel {
+  const metadata = asRecord(template.metadata);
+  const model = asRecord(template.model);
+  const prompt = asRecord(template.prompt);
+  const rawMembers = Array.isArray(template.available_members) ? template.available_members : [];
+  const members: TemplatePreviewMember[] = rawMembers.map((item) => {
+    const row = asRecord(item);
+    return {
+      member: text(row.member),
+      type: text(row.type),
+      abilityType: text(row.ability_type),
+      version: text(row.version),
+    };
+  });
+  const namespace = text(metadata.namespace);
+  const name = text(metadata.name);
+  return {
+    title: text(metadata.title),
+    identity: [namespace, name].filter(Boolean).join("."),
+    description: text(metadata.description),
+    tags: Array.isArray(metadata.tags) ? metadata.tags.map(String) : [],
+    endpointName: text(model.endpoint_name),
+    systemPrompt: text(prompt.system_prompt),
+    members,
+  };
+}
+
 export type SpecDocument =
   | {
       view: "document";
@@ -277,7 +334,7 @@ export type SpecDocument =
       /** 输入输出例子，原样展示（JSON）。 */
       example: { input: string; output: string };
     }
-  | { view: "raw"; kind: "agent_template"; title: string };
+  | { view: "template"; kind: "agent_template"; title: string; model: TemplatePreviewModel };
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -331,12 +388,8 @@ export function specDocument(
   }
   if (kind === "agent_template") {
     // 模板的标题在 metadata.title（Spec 就是 author_template 的 template 对象本身）。
-    const metadata = spec.metadata;
-    const title =
-      metadata && typeof metadata === "object" && !Array.isArray(metadata)
-        ? text((metadata as Record<string, unknown>).title)
-        : "";
-    return { view: "raw", kind: "agent_template", title };
+    const model = templatePreviewModel(spec);
+    return { view: "template", kind: "agent_template", title: model.title, model };
   }
   const tags = Array.isArray(spec.tags) ? spec.tags.map(String) : [];
   return {
@@ -375,6 +428,22 @@ export function applySpecEdits(
   spec: Record<string, unknown>,
   edits: SpecEdits,
 ): Record<string, unknown> {
+  // Agent 模板的可编辑字段住在嵌套对象里（metadata.title/description、prompt.system_prompt），
+  // 顶层没有这些键——走顶层写入会平白污染模板请求体。嵌套对象必须拷贝覆盖，不突变输入。
+  if (spec.metadata !== undefined && spec.available_members !== undefined) {
+    const next: Record<string, unknown> = { ...spec };
+    const metadata = { ...asRecord(spec.metadata) };
+    const prompt = { ...asRecord(spec.prompt) };
+    const title = nonBlank(edits.title);
+    if (title) metadata.title = title;
+    const description = nonBlank(edits.description);
+    if (description) metadata.description = description;
+    const systemPrompt = nonBlank(edits.body);
+    if (systemPrompt) prompt.system_prompt = systemPrompt;
+    next.metadata = metadata;
+    next.prompt = prompt;
+    return next;
+  }
   const next: Record<string, unknown> = { ...spec };
   const namespace = nonBlank(edits.namespace);
   const name = nonBlank(edits.name);

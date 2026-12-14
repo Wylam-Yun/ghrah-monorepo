@@ -43,6 +43,10 @@ vi.mock("./workshop-api", () => ({
   readAgentTurnDetail: vi.fn(),
   agentTemplatesApi: vi.fn(),
   listProjectAgents: vi.fn(),
+  downloadWorkshopExport: vi.fn(),
+  agentBundleExportPath: (id: string) => `/api/v1/ability-creator/export/agent-bundle/${id}`,
+  packageExportPath: (ns: string, name: string, version: string) =>
+    `/api/v1/ability-creator/export/package/${ns}/${name}/${version}`,
 }));
 
 import WorkshopPanel from "./workshop-panel.vue";
@@ -1257,9 +1261,9 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     const wrapper = await mountAtTesting([], stored);
     await flushPromises();
     expect(caseTexts(wrapper)).toEqual(["存过的用例一", "存过的用例二"]);
-    // 跑过的那条标「已运行」，但它不是「通过」。
-    expect(caseBoxes(wrapper)[0]!.text()).toContain("Ran");
-    expect(caseBoxes(wrapper)[1]!.text()).not.toContain("Ran");
+    // 跑过的那条标「查看执行」入口，但它不是「通过」。
+    expect(caseBoxes(wrapper)[0]!.text()).toContain("View run");
+    expect(caseBoxes(wrapper)[1]!.text()).not.toContain("View run");
   });
 
   it("记录里是旧格式的用例（分五列 + 自动判定）也能读回来，只留正文", async () => {
@@ -1738,5 +1742,638 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     });
     await flushPromises();
     expect(createAgentEntity).not.toHaveBeenCalled();
+  });
+});
+
+/** 真实形状的 Agent 模板 Spec（对齐 author_template 回执的 template 对象）。 */
+const TEMPLATE_SPEC = {
+  metadata: {
+    namespace: "homechef",
+    name: "chinese_cooking_agent",
+    title: "中餐烹饪助手",
+    description: "按食材和口味推荐中餐做法",
+    tags: ["cooking"],
+  },
+  model: { endpoint_name: "step-5-preview", model_overrides: {} },
+  prompt: { system_prompt: "你是一位中餐大厨。" },
+  context_policy: { max_iterations: 8 },
+  available_members: [
+    {
+      namespace: "ghrah",
+      name: "core",
+      member: "ghrah.core.conversation",
+      type: "operation",
+      version: null,
+      ability_type: "kernel",
+    },
+    {
+      namespace: "research",
+      name: "investigation",
+      member: "research.investigation.web-research",
+      type: "skill",
+      version: "0.1.0",
+      ability_type: "external",
+    },
+  ],
+};
+const TEMPLATE_SPEC_TEXT = specText(JSON.stringify(TEMPLATE_SPEC));
+
+/** 模板链路的工具事件节点（author_template / save_template / instantiate_agent）。 */
+function templateToolNode(
+  id: string,
+  iteration: number,
+  tool: string,
+  data: Record<string, unknown>,
+  timestamp?: string,
+) {
+  return {
+    id,
+    parent_id: null,
+    agent_name: "ability-builder",
+    timestamp: timestamp ?? `2026-01-01T00:01:0${iteration}Z`,
+    iteration,
+    ability_names: [`local.ability_creator.${tool}`],
+    agent_state: {},
+    messages_delta: [],
+    messages_snapshot: null,
+    is_snapshot: false,
+    action_results: [
+      {
+        ability_name: `local.ability_creator.${tool}`,
+        action_result: { outcome: "success", data, next_action_hint: null },
+      },
+    ],
+    metadata: {},
+    session_id: "s1",
+    created_on_branch_id: "b1",
+    turn_id: null,
+  };
+}
+
+/** 模板任务记录的工厂。 */
+function templateTask(taskId: string, overrides: Partial<WorkshopTaskRecord> = {}) {
+  return makeTask(taskId, {
+    kind: "agent_template",
+    title: "中餐烹饪助手",
+    ...overrides,
+  });
+}
+
+describe("WorkshopPanel 模板链路：结构化预览", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  async function mountTemplateAtSpec() {
+    const current = templateTask("cur-1", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z")],
+    });
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("Spec 页渲染结构化预览：标题、端点、成员表，不再出现 JSON 原文", async () => {
+    const wrapper = await mountTemplateAtSpec();
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.find(".template-preview-head h4").text()).toBe("中餐烹饪助手");
+    expect(pane.text()).toContain("step-5-preview");
+    expect(pane.text()).toContain("ghrah.core.conversation");
+    expect(pane.text()).toContain("research.investigation.web-research");
+    expect(pane.find("pre.workshop-code").exists()).toBe(false);
+    expect(pane.text()).not.toContain('"available_members"');
+  });
+
+  it("编辑模板 Spec：表单装载嵌套字段，保存发回 metadata/prompt 更新且顶层不染", async () => {
+    const wrapper = await mountTemplateAtSpec();
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Edit")!
+      .trigger("click");
+    await flushPromises();
+
+    const form = wrapper.find(".workshop-spec-form");
+    expect(form.exists()).toBe(true);
+    const inputs = form.findAll("input").map((i) => (i.element as HTMLInputElement).value);
+    expect(inputs).toContain("中餐烹饪助手");
+    const promptEditor = form.find(".workshop-spec-body-editor");
+    expect((promptEditor.element as HTMLTextAreaElement).value).toBe("你是一位中餐大厨。");
+
+    await promptEditor.setValue("你是一位川菜大厨。");
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Save and send to builder")!
+      .trigger("click");
+    await flushPromises();
+
+    const sent = observerMock.roomSend.mock.calls.at(-1)?.[2] as string;
+    const block = /```ghrah-spec\n([\s\S]*?)\n```/.exec(sent)?.[1];
+    const spec = JSON.parse(block ?? "{}");
+    expect(spec.prompt.system_prompt).toBe("你是一位川菜大厨。");
+    expect(spec.metadata.title).toBe("中餐烹饪助手");
+    // 顶层不多键；成员与模型原样保留。
+    expect("title" in spec).toBe(false);
+    expect("system_prompt" in spec).toBe(false);
+    expect(spec.available_members).toEqual(TEMPLATE_SPEC.available_members);
+    expect(spec.model).toEqual(TEMPLATE_SPEC.model);
+  });
+
+  it("审阅页模板分支渲染结构化预览而不是 JSON 墙", async () => {
+    const current = templateTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [
+        textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+        templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+      ],
+    });
+    await flushPromises();
+
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.find(".template-preview-head h4").text()).toBe("中餐烹饪助手");
+    expect(pane.text()).toContain("ghrah.core.conversation");
+    expect(pane.find("pre.workshop-code").exists()).toBe(false);
+  });
+});
+
+describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  async function mountTemplateAtReview(extraAgents: Array<Record<string, unknown>> = []) {
+    setActivePinia(createPinia());
+    const current = templateTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    storeTasks([current], "cur-1");
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      ...extraAgents,
+    ] as never);
+    useActionChainsStore().setChain(CHAIN, [
+      textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+      templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+    ] as never);
+    observerMock.roomSend.mockResolvedValue({ success: true });
+    observerMock.sendHitlResponse.mockResolvedValue(undefined);
+    const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    await flushPromises();
+    return wrapper;
+  }
+
+  function nameInput(wrapper: ReturnType<typeof mount>) {
+    const input = wrapper.find(".workshop-review-name input");
+    if (!input.exists()) throw new Error("name input not found");
+    return input;
+  }
+
+  it("任务记录里存过确认名时用水合值而不是预填默认值（刷新场景）", async () => {
+    setActivePinia(createPinia());
+    const current = templateTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      reviewActionRequested: true,
+      agentName: "我的私厨",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    storeTasks([current], "cur-1");
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+    ] as never);
+    // 挂载时链只到起草——savedTemplate 还没出现；真机刷新后是链异步补齐触发补发 watcher。
+    useActionChainsStore().setChain(CHAIN, [
+      textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+      templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+    ] as never);
+    observerMock.roomSend.mockResolvedValue({ success: true });
+    const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    await flushPromises();
+    // 模板标题是「中餐烹饪助手」，但记录里存了用户确认过的「我的私厨」——以水合为准。
+    expect((nameInput(wrapper).element as HTMLInputElement).value).toBe("我的私厨");
+    // 链补齐（save_template 成功事件出现）→ 自动补发「确认创建」，用的是水合的确认名。
+    useActionChainsStore().setChain(CHAIN, [
+      textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+      templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+      templateToolNode("n3", 2, "save_template", { template_id: "tpl-1", revision: 1 }),
+    ] as never);
+    await flushPromises();
+    const resent = observerMock.roomSend.mock.calls.map((call) => String(call[2]));
+    expect(resent.some((text) => text.includes("确认创建") && text.includes("我的私厨"))).toBe(
+      true,
+    );
+  });
+
+  it("名字按模板标题预填，输入框带标签和说明", async () => {
+    const wrapper = await mountTemplateAtReview();
+    expect((nameInput(wrapper).element as HTMLInputElement).value).toBe("中餐烹饪助手");
+    expect(wrapper.find(".workshop-review-name-label").text().length).toBeGreaterThan(0);
+    expect(wrapper.find(".workshop-review-name-hint").text().length).toBeGreaterThan(0);
+  });
+
+  it("项目里已有同名 Agent 时预填加后缀", async () => {
+    const wrapper = await mountTemplateAtReview([
+      { project_id: PROJECT_ID, agent_id: "other-1", name: "中餐烹饪助手" },
+    ]);
+    expect((nameInput(wrapper).element as HTMLInputElement).value).toBe("中餐烹饪助手-2");
+  });
+
+  it("点「保存并创建」后最终名字写进任务记录（刷新后自动补发用同一个名字）", async () => {
+    const wrapper = await mountTemplateAtReview();
+    await nameInput(wrapper).setValue("我的私厨");
+    await flushPromises();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.agentName).toBe("我的私厨");
+    expect(index.tasks["cur-1"]?.reviewActionRequested).toBe(true);
+    const sent = observerMock.roomSend.mock.calls.at(-1)?.[2] as string;
+    expect(sent).toContain("确认保存");
+  });
+
+  it("名字清空后点主按钮：错误在输入框旁且不发消息、不挤页面顶部", async () => {
+    const wrapper = await mountTemplateAtReview();
+    await nameInput(wrapper).setValue("");
+    await flushPromises();
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+
+    const inline = wrapper.find(".workshop-review-name .workshop-error");
+    expect(inline.exists()).toBe(true);
+    expect(inline.text().length).toBeGreaterThan(0);
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    // 全页错误元素恰好只有输入框旁这一个——页面顶部的通栏错误条没有出现。
+    expect(wrapper.findAll(".workshop-error")).toHaveLength(1);
+  });
+
+  it("保存 Spec 编辑即确认：页面切到生成节点，任务记录同步推进", async () => {
+    const current = templateTask("cur-1", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z")],
+    });
+    await flushPromises();
+
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Edit")!
+      .trigger("click");
+    await flushPromises();
+    await wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text() === "Save and send to builder")!
+      .trigger("click");
+    await flushPromises();
+
+    // 页面落到生成节点（生成页的标志元素出现）。
+    expect(wrapper.find(".workshop-live-list").exists()).toBe(true);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.currentNode).toBe("generation");
+    expect(index.tasks["cur-1"]?.specConfirmed).toBe(true);
+  });
+});
+
+describe("WorkshopPanel 模板链路：审阅停止点状态条", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  function templateHitl(ability: string, promiseId = "promise-t1") {
+    useHitlStore().onHitlRequest({
+      promise_id: promiseId,
+      project_id: PROJECT_ID,
+      agent_id: BUILDER.agentId,
+      agent_name: BUILDER.agentName,
+      ability_name: ability,
+      tool_args: {},
+      context: {},
+      reason: "",
+    });
+  }
+
+  async function mountTemplateReview(options: {
+    reviewActionRequested?: boolean;
+    chain?: unknown[];
+  }) {
+    const current = templateTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      reviewActionRequested: options.reviewActionRequested ?? false,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    return mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: options.chain ?? [
+        textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+        templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+      ],
+    });
+  }
+
+  const SAVED_CHAIN = () => [
+    textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+    templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+    templateToolNode("n3", 2, "save_template", { template_id: "tpl-1", revision: 1 }),
+  ];
+
+  function stageStrip(wrapper: ReturnType<typeof mount>) {
+    const strip = wrapper.find('[data-testid="review-stage"]');
+    if (!strip.exists()) throw new Error("stage strip not found");
+    return strip;
+  }
+
+  it("未点主按钮时是待保存、无重试入口", async () => {
+    const wrapper = await mountTemplateReview({});
+    expect(stageStrip(wrapper).text()).toContain("Ready to save");
+    expect(
+      stageStrip(wrapper)
+        .findAll("button")
+        .filter((b) => b.text().includes("Retry")),
+    ).toHaveLength(0);
+  });
+
+  it("保存审批在列时显示审批中且重试可见；不在列时显示保存中", async () => {
+    const wrapper = await mountTemplateReview({ reviewActionRequested: true });
+    // 无审批在列：保存中。
+    expect(stageStrip(wrapper).text()).toContain("Saving the template");
+    expect(stageStrip(wrapper).text()).toContain("Stuck? Retry");
+    // 审批出现在列表里：变成审批中。
+    templateHitl("local.ability_creator.save_template");
+    await flushPromises();
+    expect(stageStrip(wrapper).text()).toContain("Save approval pending");
+  });
+
+  it("已保存未创建时按创建进度显示；创建完成后显示完成且无重试", async () => {
+    const wrapper = await mountTemplateReview({
+      reviewActionRequested: true,
+      chain: SAVED_CHAIN(),
+    });
+    // 链在挂载前已就位，确认创建还没发出：待创建确认。
+    expect(stageStrip(wrapper).text()).toContain("Template saved");
+
+    // 创建审批在列：创建审批中。
+    templateHitl("local.ability_creator.instantiate_agent", "promise-t2");
+    await flushPromises();
+    expect(stageStrip(wrapper).text()).toContain("Create approval pending");
+  });
+
+  it("创建完成后页面自动离开审阅推进到环境测试（done 只是推进前的瞬态）", async () => {
+    const wrapper = await mountTemplateReview({
+      reviewActionRequested: true,
+      chain: [
+        ...SAVED_CHAIN(),
+        templateToolNode("n4", 3, "instantiate_agent", {
+          agent_id: "agent-new-1",
+          agent_name: "中餐烹饪助手",
+        }),
+      ],
+    });
+    // 审阅页已不在：环境测试页的用例区取而代之。
+    expect(wrapper.find('[data-testid="review-stage"]').exists()).toBe(false);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.currentNode).toBe("testing");
+  });
+
+  it("保存阶段点重试：重发「确认保存」", async () => {
+    const wrapper = await mountTemplateReview({ reviewActionRequested: true });
+    observerMock.roomSend.mockClear();
+    const retry = stageStrip(wrapper)
+      .findAll("button")
+      .find((b) => b.text().includes("Retry"))!;
+    await retry.trigger("click");
+    await flushPromises();
+    const sent = observerMock.roomSend.mock.calls.at(-1)?.[2] as string;
+    expect(sent).toContain("确认保存");
+  });
+
+  it("保存已成功后点重试：只重发「确认创建」，不让构造 Agent 重复保存", async () => {
+    const wrapper = await mountTemplateReview({
+      reviewActionRequested: true,
+      chain: SAVED_CHAIN(),
+    });
+    observerMock.roomSend.mockClear();
+    const retry = stageStrip(wrapper)
+      .findAll("button")
+      .find((b) => b.text().includes("Retry"))!;
+    await retry.trigger("click");
+    await flushPromises();
+    const sent = observerMock.roomSend.mock.calls.at(-1)?.[2] as string;
+    expect(sent).toContain("确认创建");
+    expect(sent).not.toContain("确认保存");
+  });
+});
+
+describe("WorkshopPanel 环境测试页：用例切换器", () => {
+  const TESTAGENT = {
+    projectId: PROJECT_ID,
+    agentId: "test-1",
+    agentName: "testagent",
+  };
+
+  function turnDetail(turnId: string) {
+    return {
+      turn: {
+        turn_id: turnId,
+        status: "completed",
+        agent_id: TESTAGENT.agentId,
+        session_id: "sess-1",
+        branch_id: "br-1",
+      },
+      nodes: [],
+      stats: null,
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockResolvedValue(undefined);
+  });
+
+  /** 两条已跑用例（带 turnId）的环境测试页。 */
+  async function mountWithRanCases() {
+    const { readAgentTurnDetail, listAgentTurns } = await import("./workshop-api");
+    vi.mocked(readAgentTurnDetail).mockImplementation(
+      async (_p: string, _a: string, turnId: string) => turnDetail(turnId) as never,
+    );
+    vi.mocked(listAgentTurns).mockResolvedValue({
+      agent_id: TESTAGENT.agentId,
+      items: [],
+    } as never);
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        testRounds: [
+          {
+            id: "r1",
+            createdAt: "",
+            cases: [
+              { id: "c1", content: "用例一", turnId: "turn-1" },
+              { id: "c2", content: "用例二", turnId: "turn-2" },
+              { id: "c3", content: "用例三还没跑" },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+    return wrapper;
+  }
+
+  function navButtons(wrapper: ReturnType<typeof mount>) {
+    const nav = wrapper.find(".workshop-trace-nav");
+    return {
+      nav,
+      prev: nav.findAll("button")[0],
+      next: nav.findAll("button")[1],
+    };
+  }
+
+  it("点一条已跑用例：右栏出现切换器并显示位置，边界按钮 disable", async () => {
+    const wrapper = await mountWithRanCases();
+    // 点第一条用例（整个框可点）。
+    const boxes = wrapper.findAll(".workshop-case");
+    await boxes[0]!.trigger("click");
+    await flushPromises();
+
+    const { nav, prev, next } = navButtons(wrapper);
+    expect(nav.exists()).toBe(true);
+    expect(nav.text()).toContain("Case 1/2");
+    // 第一条时「上一条」不可点，「下一条」可点。
+    expect(prev!.attributes("disabled")).toBeDefined();
+    expect(next!.attributes("disabled")).toBeUndefined();
+
+    await next!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-trace-nav").text()).toContain("Case 2/2");
+    // 到最后一条后「下一条」也不可点。
+    expect(wrapper.findAll(".workshop-trace-nav button")[1]!.attributes("disabled")).toBeDefined();
+    // 左边列表的选中态跟着走。
+    expect(wrapper.findAll(".workshop-case")[1]!.classes()).toContain("selected");
+  });
+
+  it("切换器只在已跑用例间翻页：没跑的用例不进总数", async () => {
+    const wrapper = await mountWithRanCases();
+    await wrapper.findAll(".workshop-case")[1]!.trigger("click");
+    await flushPromises();
+    // 直接点第二条：位置是 2/2 而不是 2/3——没跑的那条不算。
+    expect(wrapper.find(".workshop-trace-nav").text()).toContain("Case 2/2");
+  });
+});
+
+describe("WorkshopPanel 模板链路：交付文件名", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockResolvedValue(undefined);
+  });
+
+  it("Agent 包下载文件名是 namespace.name-版本.zip（版本按修订合成），不是内部 id", async () => {
+    const current = templateTask("cur-1", {
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      specConfirmed: true,
+      reviewActionRequested: true,
+      testingFinished: true,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: [
+        textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+        templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+        templateToolNode("n3", 2, "save_template", { template_id: "tpl-1", revision: 1 }),
+        templateToolNode("n4", 3, "instantiate_agent", {
+          agent_id: "agent-new-1",
+          agent_name: "中餐烹饪助手",
+        }),
+      ],
+    });
+    await flushPromises();
+
+    const { downloadWorkshopExport } = await import("./workshop-api");
+    const download = vi.mocked(downloadWorkshopExport);
+    download.mockResolvedValue(undefined as never);
+    const button = wrapper
+      .findAll(".workshop-main-pane button")
+      .find((b) => b.text().toLowerCase().includes("download"))!;
+    await button.trigger("click");
+    await flushPromises();
+
+    expect(download).toHaveBeenCalledWith(
+      "/api/v1/ability-creator/export/agent-bundle/tpl-1",
+      "homechef.chinese_cooking_agent-0.1.0.zip",
+    );
   });
 });

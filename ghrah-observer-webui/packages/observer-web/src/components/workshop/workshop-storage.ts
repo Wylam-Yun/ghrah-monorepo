@@ -31,6 +31,9 @@ export interface WorkshopTaskRecord {
   /** 本任务专属的测试 Agent：进入环境测试节点时页面自动创建（每任务一个，
    * 用户 2026-12-11 决定），创建前为 null/undefined（旧记录没有此字段）。 */
   testAgent?: { agentId: string; agentName: string } | null;
+  /** 用户在审阅页确认过的新 Agent 名字：点「保存并创建」时写入。
+   * 持久化是为了刷新后「确认创建」的自动补发仍用同一个名字，不会退回预填默认值。 */
+  agentName?: string | null;
   updatedAt: string;
 }
 
@@ -179,6 +182,7 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
             agentName: (row.testAgent as Record<string, unknown>).agentName as string,
           }
         : null,
+    agentName: typeof row.agentName === "string" ? row.agentName : null,
     updatedAt: typeof row.updatedAt === "string" ? row.updatedAt : new Date(0).toISOString(),
   };
 }

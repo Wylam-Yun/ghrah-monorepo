@@ -225,11 +225,78 @@ describe("specDocument / applySpecEdits", () => {
     expect(JSON.parse(doc.example.output)).toEqual({ text: "登录 失败" });
   });
 
-  it("Agent 模板的 Spec 不硬套文档式，交给调用方结构化展示", () => {
-    expect(specDocument({ metadata: {}, available_members: [] }, "agent_template")).toEqual({
-      view: "raw",
-      kind: "agent_template",
+  const templateSpec = {
+    metadata: {
+      namespace: "homechef",
+      name: "chinese_cooking_agent",
+      title: "中餐烹饪助手",
+      description: "按食材和口味推荐中餐做法",
+      tags: ["cooking", "chinese"],
+    },
+    model: { endpoint_name: "step-5-preview", model_overrides: {} },
+    prompt: { system_prompt: "你是一位中餐大厨。" },
+    context_policy: { max_iterations: 8 },
+    available_members: [
+      {
+        namespace: "ghrah",
+        name: "core",
+        member: "ghrah.core.conversation",
+        type: "operation",
+        version: null,
+        ability_type: "kernel",
+      },
+      {
+        namespace: "research",
+        name: "investigation",
+        member: "research.investigation.web-research",
+        type: "skill",
+        version: "0.1.0",
+        ability_type: "external",
+      },
+    ],
+  };
+
+  it("Agent 模板的 Spec 拆成结构化预览模型", () => {
+    const doc = specDocument(templateSpec, "agent_template");
+    expect(doc.view).toBe("template");
+    if (doc.view !== "template") return;
+    expect(doc.title).toBe("中餐烹饪助手");
+    expect(doc.model).toEqual({
+      title: "中餐烹饪助手",
+      identity: "homechef.chinese_cooking_agent",
+      description: "按食材和口味推荐中餐做法",
+      tags: ["cooking", "chinese"],
+      endpointName: "step-5-preview",
+      systemPrompt: "你是一位中餐大厨。",
+      members: [
+        {
+          member: "ghrah.core.conversation",
+          type: "operation",
+          abilityType: "kernel",
+          version: "",
+        },
+        {
+          member: "research.investigation.web-research",
+          type: "skill",
+          abilityType: "external",
+          version: "0.1.0",
+        },
+      ],
+    });
+  });
+
+  it("模板预览模型对缺字段/半成品防御式取值，不崩", () => {
+    const doc = specDocument({ metadata: {}, available_members: [] }, "agent_template");
+    expect(doc.view).toBe("template");
+    if (doc.view !== "template") return;
+    expect(doc.model).toEqual({
       title: "",
+      identity: "",
+      description: "",
+      tags: [],
+      endpointName: "",
+      systemPrompt: "",
+      members: [],
     });
   });
 
@@ -302,6 +369,51 @@ describe("specDocument / applySpecEdits", () => {
     expect("description" in next).toBe(false);
     // 数组字段不被编辑碰成字符串。
     expect(next.input).toEqual(["text"]);
+  });
+
+  it("模板编辑写嵌套对象：标题/描述进 metadata，正文进 prompt.system_prompt，顶层不染", () => {
+    const original = {
+      ...templateSpec,
+      permission_request: { preset: "x" },
+    };
+    const next = applySpecEdits(original, {
+      namespace: "",
+      name: "",
+      version: "",
+      key: "",
+      title: "中餐烹饪大师",
+      description: "新描述",
+      body: "新系统提示词。",
+    });
+    expect(next.metadata).toEqual({
+      ...templateSpec.metadata,
+      title: "中餐烹饪大师",
+      description: "新描述",
+    });
+    expect(next.prompt).toEqual({ system_prompt: "新系统提示词。" });
+    // 顶层不多 title/description/body 键；其余键（含未列在表单里的）原样保留。
+    expect("title" in next).toBe(false);
+    expect("description" in next).toBe(false);
+    expect("body" in next).toBe(false);
+    expect(next.permission_request).toEqual({ preset: "x" });
+    expect(next.available_members).toEqual(templateSpec.available_members);
+    // 不突变输入：原对象的嵌套对象还是原值。
+    expect(original.metadata.title).toBe("中餐烹饪助手");
+    expect(original.prompt.system_prompt).toBe("你是一位中餐大厨。");
+  });
+
+  it("模板编辑留空等于没改：system_prompt 不会被清空（后端必填非空）", () => {
+    const next = applySpecEdits(templateSpec, {
+      namespace: "",
+      name: "",
+      version: "",
+      key: "",
+      title: "",
+      description: "",
+      body: "",
+    });
+    expect(next.metadata).toEqual(templateSpec.metadata);
+    expect(next.prompt).toEqual(templateSpec.prompt);
   });
 
   it("改完的 Spec 仍能通过解析器的字段检查", () => {

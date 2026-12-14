@@ -20,6 +20,7 @@ import type { RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
+import TemplatePreview from "./template-preview.vue";
 import NodeRow from "@/components/room/node-row.vue";
 import TurnCard from "@/components/room/turn-card.vue";
 import StageStepper from "@/components/ui/stage-stepper.vue";
@@ -64,6 +65,7 @@ import {
   parseTestCasesFile,
   specDocument,
   syncCasesForTask,
+  templatePreviewModel,
   testCaseContentKey,
   turnNodesOpenWithInput,
   type SpecEdits,
@@ -118,6 +120,13 @@ const fileError = ref("");
 const editingFile = ref(false);
 const fileDraft = ref("");
 const agentName = ref("");
+/** 用户手改过名字后不再被预填覆盖；换任务时复位。 */
+const agentNameDirty = ref(false);
+/** 名字校验错误就近显示在输入框旁（不挤页面顶部的通栏错误）。 */
+const agentNameError = ref("");
+const agentNameInput = ref<{ element?: HTMLInputElement | HTMLTextAreaElement | null } | null>(
+  null,
+);
 const cases = ref<WorkshopTestCase[]>([]);
 /** 用户删掉过的用例正文键：构造 Agent 链里之后再次出现同一正文，也不自动加回。 */
 const suppressedCaseContents = ref<Set<string>>(new Set());
@@ -766,6 +775,7 @@ const specDoc = computed(() =>
 // 模板里按形态分支：vue-tsc 无法在 v-else-if 里收窄联合类型，这里拆成三个独立的计算属性。
 const specSkillDoc = computed(() => (specDoc.value?.view === "document" ? specDoc.value : null));
 const specFieldDoc = computed(() => (specDoc.value?.view === "fields" ? specDoc.value : null));
+const specTemplateDoc = computed(() => (specDoc.value?.view === "template" ? specDoc.value : null));
 
 const specTitle = computed(() => {
   const doc = specDoc.value;
@@ -825,11 +835,29 @@ const specForm = ref<SpecEdits>(emptySpecForm());
 
 function beginEditSpec() {
   const spec = derived.value.spec;
-  // 解析不了的 Spec 拆不成表单：模板那一支不提供编辑按钮，这里直接返回。
   if (spec.status !== "valid") return;
   specEditError.value = "";
   const value = spec.value;
   const pkg = specPackageOf(value);
+  if (spec.kind === "agent_template") {
+    // 模板的可编辑字段住在嵌套对象里：标题/描述在 metadata，正文对应 prompt.system_prompt。
+    const metadata =
+      value.metadata && typeof value.metadata === "object" && !Array.isArray(value.metadata)
+        ? (value.metadata as Record<string, unknown>)
+        : {};
+    const prompt =
+      value.prompt && typeof value.prompt === "object" && !Array.isArray(value.prompt)
+        ? (value.prompt as Record<string, unknown>)
+        : {};
+    specForm.value = {
+      ...emptySpecForm(),
+      title: typeof metadata.title === "string" ? metadata.title : "",
+      description: typeof metadata.description === "string" ? metadata.description : "",
+      body: typeof prompt.system_prompt === "string" ? prompt.system_prompt : "",
+    };
+    editingSpec.value = true;
+    return;
+  }
   specForm.value = {
     ...pkg,
     key: typeof value.key === "string" ? value.key : "",
@@ -850,6 +878,11 @@ async function saveSpecEdit() {
     // 只覆盖用户改了的字段，Spec 里其余内容原样保留。
     const next = applySpecEdits(spec.value, specForm.value);
     const compact = JSON.stringify(next, null, 2);
+    await sendWorkshopMessage(
+      `${t("workshop.messages.revisedSpec")}\n\n\`\`\`ghrah-spec\n${compact}\n\`\`\``,
+    );
+    // 发送成功才落快照、关表单：失败时用户的修改还在表单里，记录页也不会多一条
+    // 构造 Agent 从没收到过的「用户手改版」。
     const snap = taskSnapshots();
     snap?.specVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `spec-${Date.now()}`,
@@ -860,9 +893,13 @@ async function saveSpecEdit() {
     });
     persistSnapshots();
     editingSpec.value = false;
-    await sendWorkshopMessage(
-      `${t("workshop.messages.revisedSpec")}\n\n\`\`\`ghrah-spec\n${compact}\n\`\`\``,
-    );
+    // 保存即确认：构造侧把用户回传的 ghrah-spec 块当最终稿直接生成（SKILL.md 协议），
+    // 页面停在 Spec 页就是状态错位（2026-12-14 真机反馈）。推进到生成节点与构造进度对齐；
+    // 之后还想改走聊天自然语言，构造 Agent 会重起草。
+    if (task.value) {
+      persistTask(advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"));
+      viewNode.value = "generation";
+    }
   } catch (error) {
     specEditError.value = error instanceof Error ? error.message : String(error);
   }
@@ -1040,10 +1077,13 @@ const autoApproveTemplateSteps = ref({ save: false, instantiate: false });
 async function confirmReviewAction() {
   if (!task.value) return;
   actionError.value = "";
+  agentNameError.value = "";
   try {
     if (task.value.kind === "agent_template") {
       if (!agentName.value.trim()) {
-        actionError.value = t("workshop.errors.agentNameRequired");
+        // 报错就近：名字输入框旁显示并聚焦，不再只挤在页面顶部（真机上根本找不到输入框）。
+        agentNameError.value = t("workshop.errors.agentNameRequired");
+        agentNameInput.value?.element?.focus();
         return;
       }
       autoApproveTemplateSteps.value = { save: true, instantiate: true };
@@ -1054,9 +1094,18 @@ async function confirmReviewAction() {
       if (draftId) awaitedInstallDraftId.value = draftId;
       await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5");
     }
-    persistTask({ ...task.value, reviewActionRequested: true });
+    // 模板链路把最终采用的名字写进任务记录：刷新后「确认创建」自动补发仍用同一个名字。
+    const confirmedName = task.value.kind === "agent_template" ? agentName.value.trim() : null;
+    persistTask({
+      ...task.value,
+      reviewActionRequested: true,
+      ...(confirmedName ? { agentName: confirmedName } : {}),
+    });
   } catch (error) {
     awaitedInstallDraftId.value = null;
+    // 发送失败 = 用户那次「确认」没生效，one-shot 代批旗标一并复位：
+    // 否则日后构造 Agent 的任何保存/创建审批会被页面在用户没点过确认的情况下静默代批。
+    autoApproveTemplateSteps.value = { save: false, instantiate: false };
     actionError.value = error instanceof Error ? error.message : String(error);
   }
 }
@@ -1107,6 +1156,69 @@ watch(
   },
 );
 
+/** 发「确认创建」：停止点协议靠前缀咬合，名字只能后缀拼接；Builder 按它填 instantiate 的 name。 */
+async function sendCreateConfirmation() {
+  createConfirmationSent.value = true;
+  const createdName = agentName.value.trim();
+  // 用的是哪个名字就持久化哪个：用户点了「保存并创建」之后又改名的，
+  // 刷新后自动补发要用这条真正发出去的名字，不是点按钮那一刻的旧名。
+  if (task.value && createdName && task.value.agentName !== createdName) {
+    persistTask({ ...task.value, agentName: createdName });
+  }
+  const confirmMessage = createdName
+    ? `\u786e\u8ba4\u521b\u5efa\u3002\u65b0 Agent \u540d\u5b57\u53eb\u300c${createdName}\u300d\u3002`
+    : "\u786e\u8ba4\u521b\u5efa";
+  await sendWorkshopMessage(confirmMessage).catch((error: unknown) => {
+    createConfirmationSent.value = false;
+    actionError.value = error instanceof Error ? error.message : String(error);
+  });
+}
+
+/** 构造 Agent 当前有没有挂起的保存/创建审批（按能力后缀精确匹配，与 matchedTemplateApproval 同规则）。 */
+const templateHitlPending = computed(() => {
+  const current = builder.value;
+  const empty = { save: false, instantiate: false };
+  if (!current) return empty;
+  const pending = (suffix: string) =>
+    hitl.requests.some(
+      (request) =>
+        request.projectId === props.projectId &&
+        request.agentId === current.agentId &&
+        (request.abilityName === suffix || request.abilityName.endsWith(`.${suffix}`)),
+    );
+  return { save: pending("save_template"), instantiate: pending("instantiate_agent") };
+});
+
+/**
+ * 审阅停止点状态条的阶段。只陈述可观察事实，不做「卡死自动检测」：
+ * 审批超时消失与正在执行在这组输入下不可区分，而构造 Agent 会把失败说在聊天里——
+ * 用户要的是「现在到哪一步」的可见性加一个永远可用的重试入口。
+ */
+const reviewStage = computed(() => {
+  const artifacts = derived.value.artifacts;
+  if (artifacts.createdAgent) return "done";
+  // 用户没点过「保存并创建」时，构造 Agent 就算抢跑触发了审批/保存，页面也不会替他批、
+  // 不会自动补发——那些「进行中/会代批」的文案全是谎话，归并回 idle（审批由审批条处理）。
+  if (!task.value?.reviewActionRequested) return "idle";
+  if (templateHitlPending.value.instantiate) return "createPending";
+  if (artifacts.savedTemplate) {
+    return createConfirmationSent.value ? "creating" : "awaitCreate";
+  }
+  if (templateHitlPending.value.save) return "savePending";
+  return "saving";
+});
+
+/** 重试入口：保存还没成功过时重跑完整确认流（重新武装 one-shot 代批）；
+ * 保存已成功过则只重发创建确认，不让构造 Agent 重复保存攒出新修订。 */
+async function retryReviewAction() {
+  if (!task.value) return;
+  if (derived.value.artifacts.savedTemplate) {
+    await sendCreateConfirmation();
+  } else {
+    await confirmReviewAction();
+  }
+}
+
 watch(
   () => derived.value.artifacts.savedTemplate,
   async (saved) => {
@@ -1117,15 +1229,7 @@ watch(
       !derived.value.artifacts.createdAgent &&
       !createConfirmationSent.value
     ) {
-      createConfirmationSent.value = true;
-      // 停止点协议靠「确认创建」前缀咬合，名字只能后缀拼接；Builder 按它填 instantiate 的 name。
-      const createdName = agentName.value.trim();
-      const confirmMessage = createdName
-        ? `\u786e\u8ba4\u521b\u5efa\u3002\u65b0 Agent \u540d\u5b57\u53eb\u300c${createdName}\u300d\u3002`
-        : "\u786e\u8ba4\u521b\u5efa";
-      await sendWorkshopMessage(confirmMessage).catch(() => {
-        createConfirmationSent.value = false;
-      });
+      await sendCreateConfirmation();
     }
   },
 );
@@ -1782,6 +1886,22 @@ const traceDisplay = computed(() => selectedTurnDetail.value ?? latestTurnDetail
 const tracePinnedToCase = computed(
   () => selectedTurnDetail.value !== null && selectedCase.value !== null,
 );
+
+/** 跑过的用例（有对应轮次的）——右栏切换器只在它们之间翻页。 */
+const ranCases = computed(() => cases.value.filter((item) => Boolean(item.turnId)));
+/** 当前钉住的用例在已跑用例里的序号（0 起）；没钉住或钉的还没跑时为 -1。 */
+const pinnedRanIndex = computed(() =>
+  ranCases.value.findIndex((item) => item.id === selectedCaseId.value),
+);
+
+/** 右栏切换器翻页：在已跑用例间夹紧移动（到边界按钮 disable，不循环）。 */
+function stepPinnedCase(direction: -1 | 1) {
+  const list = ranCases.value;
+  const index = pinnedRanIndex.value;
+  const next = index + direction;
+  if (index < 0 || next < 0 || next >= list.length) return;
+  selectedCaseId.value = list[next].id;
+}
 watch(
   () => [selectedCaseId.value, selectedCase.value?.turnId],
   async () => {
@@ -1803,6 +1923,53 @@ const templatePreview = computed(() => {
   if (derived.value.artifacts.template) return derived.value.artifacts.template;
   return derived.value.spec.status === "valid" ? derived.value.spec.value : null;
 });
+const reviewTemplateModel = computed(() =>
+  templatePreview.value ? templatePreviewModel(templatePreview.value) : null,
+);
+
+// 换任务时水合名字：任务记录里存过（用户确认过）就用存的，否则清空等预填。
+watch(
+  () => task.value?.taskId ?? null,
+  (id, prev) => {
+    if (id === prev) return;
+    agentName.value = task.value?.agentName ?? "";
+    agentNameDirty.value = false;
+    agentNameError.value = "";
+    // 上一个任务没保存的编辑草稿不带进新任务。
+    editingSpec.value = false;
+  },
+  { immediate: true },
+);
+
+/**
+ * 名字预填：默认名由构造 Agent 起草（用户 2026-12-14 拍板），页面从模板 metadata 抽出、
+ * 与项目里现有 Agent 撞名时加 -2/-3 后缀。用户手改过（dirty）或记录里已有确认名就不动。
+ * agents 列表没加载完时可能漏重——后果是后端报 agent_name_exists、构造 Agent 多说一轮，可接受。
+ */
+watch(
+  () => [task.value?.taskId ?? null, reviewTemplateModel.value] as const,
+  () => {
+    if (task.value?.kind !== "agent_template") return;
+    if (agentNameDirty.value || agentName.value.trim()) return;
+    const model = reviewTemplateModel.value;
+    if (!model) return;
+    const base = model.title.trim() || model.identity.split(".").at(-1)?.trim() || "";
+    if (!base) return;
+    const taken = new Set(agents.agentsForProject(props.projectId).map((agent) => agent.agentName));
+    if (!taken.has(base)) {
+      agentName.value = base;
+      return;
+    }
+    for (let index = 2; index < 100; index += 1) {
+      const candidate = `${base}-${index}`;
+      if (!taken.has(candidate)) {
+        agentName.value = candidate;
+        return;
+      }
+    }
+  },
+  { immediate: true },
+);
 const artifactKinds: WorkshopArtifactKind[] = ["skill", "operation", "agent_template"];
 
 /** 所有非空用例都跑过一轮（各自对应到一轮执行）才算测完。 */
@@ -1851,10 +2018,23 @@ const packageInfo = computed(() => {
 });
 const exportTarget = computed(() => {
   if (task.value?.kind === "agent_template") {
-    const id = derived.value.artifacts.savedTemplate?.template_id;
-    return typeof id === "string" && id
-      ? { path: agentBundleExportPath(id), filename: `agent-bundle-${id}.zip` }
-      : null;
+    const saved = derived.value.artifacts.savedTemplate;
+    const id = saved?.template_id;
+    if (typeof id !== "string" || !id) return null;
+    // 文件名与能力包对齐 `namespace.name-版本.zip`：包版本按 0.1.<revision-1> 合成
+    // （与后端 build_agent_bundle 同一规则），拿不到模板身份时退回 id 文件名。
+    const metadata = templatePreview.value?.metadata;
+    const record =
+      metadata && typeof metadata === "object" && !Array.isArray(metadata)
+        ? (metadata as Record<string, unknown>)
+        : null;
+    const namespace = typeof record?.namespace === "string" ? record.namespace : "";
+    const name = typeof record?.name === "string" ? record.name : "";
+    const revision = typeof saved?.revision === "number" ? saved.revision : 1;
+    const version = `0.1.${Math.max(revision - 1, 0)}`;
+    const filename =
+      namespace && name ? `${namespace}.${name}-${version}.zip` : `agent-bundle-${id}.zip`;
+    return { path: agentBundleExportPath(id), filename };
   }
   const info = packageInfo.value;
   if (!info?.namespace || !info.name || !info.version) return null;
@@ -2069,6 +2249,9 @@ const openedSpecSkillDoc = computed(() =>
 const openedSpecFieldDoc = computed(() =>
   openedSpecDoc.value?.view === "fields" ? openedSpecDoc.value : null,
 );
+const openedSpecTemplateDoc = computed(() =>
+  openedSpecDoc.value?.view === "template" ? openedSpecDoc.value : null,
+);
 
 function formatTime(iso: string): string {
   const parsed = new Date(iso);
@@ -2239,12 +2422,12 @@ onMounted(loadLocalState);
                       selected: selectedCaseId === item.id,
                       'workshop-case-ran': Boolean(item.turnId),
                     }"
-                    @click="selectedCaseId = item.id"
+                    @click="item.turnId && (selectedCaseId = item.id)"
                   >
                     <div class="workshop-case-head">
                       <strong>{{ t("workshop.testing.caseLabel", { n: index + 1 }) }}</strong>
-                      <span v-if="item.turnId" class="workshop-case-ran-mark">
-                        {{ t("workshop.testing.ran") }}
+                      <span v-if="item.turnId" class="workshop-case-view-run">
+                        {{ t("workshop.testing.viewRun") }}
                       </span>
                       <UiButton size="xs" variant="ghost" @click.stop="removeCase(item.id)"
                         >×</UiButton
@@ -2292,6 +2475,30 @@ onMounted(loadLocalState);
                   <span v-if="!tracePinnedToCase && traceDisplay" class="workshop-trace-live">{{
                     t("workshop.testing.traceLive")
                   }}</span>
+                  <span v-if="tracePinnedToCase && pinnedRanIndex >= 0" class="workshop-trace-nav">
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      :disabled="pinnedRanIndex === 0"
+                      :aria-label="t('workshop.testing.tracePrevCase')"
+                      @click="stepPinnedCase(-1)"
+                      >‹</UiButton
+                    >
+                    <span class="workshop-trace-nav-label">{{
+                      t("workshop.testing.traceCasePosition", {
+                        n: pinnedRanIndex + 1,
+                        total: ranCases.length,
+                      })
+                    }}</span>
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      :disabled="pinnedRanIndex >= ranCases.length - 1"
+                      :aria-label="t('workshop.testing.traceNextCase')"
+                      @click="stepPinnedCase(1)"
+                      >›</UiButton
+                    >
+                  </span>
                   <UiButton
                     v-if="tracePinnedToCase"
                     size="xs"
@@ -2482,11 +2689,54 @@ onMounted(loadLocalState);
                       </template>
                     </div>
                   </template>
-                  <template v-else>
-                    <!-- Agent 模板的 Spec 结构不同（成员、模型、提示词），保持结构化展示。 -->
-                    <pre class="workshop-code">{{
-                      JSON.stringify(derived.spec.value, null, 2)
-                    }}</pre>
+                  <template v-else-if="specTemplateDoc">
+                    <!-- Agent 模板与 Skill/Operation 同一形态：结构化预览 + 分字段编辑
+                       （标题/描述/系统提示词可改，成员列表只读——改成员让构造 Agent 重挑）。 -->
+                    <template v-if="editingSpec">
+                      <div class="workshop-spec-form">
+                        <label>
+                          <span>{{ t("workshop.spec.field.title") }}</span>
+                          <UiTextField v-model="specForm.title" />
+                        </label>
+                        <label class="workshop-spec-form-wide">
+                          <span>{{ t("workshop.spec.field.description") }}</span>
+                          <textarea
+                            v-model="specForm.description"
+                            rows="2"
+                            class="workshop-editor"
+                          />
+                        </label>
+                        <label class="workshop-spec-form-wide">
+                          <span>{{ t("workshop.spec.field.systemPrompt") }}</span>
+                          <textarea
+                            v-model="specForm.body"
+                            rows="10"
+                            class="workshop-editor workshop-spec-body-editor"
+                          />
+                        </label>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <TemplatePreview :model="specTemplateDoc.model" />
+                    </template>
+                    <p v-if="specEditError" class="workshop-error">{{ specEditError }}</p>
+                    <div v-if="!readonlyView" class="workshop-inline-actions">
+                      <UiButton
+                        v-if="!editingSpec"
+                        variant="secondary"
+                        size="sm"
+                        @click="beginEditSpec"
+                        >{{ t("workshop.spec.edit") }}</UiButton
+                      >
+                      <template v-else>
+                        <UiButton variant="primary" size="sm" @click="saveSpecEdit">{{
+                          t("workshop.spec.save")
+                        }}</UiButton>
+                        <UiButton variant="ghost" size="sm" @click="cancelEditSpec">{{
+                          t("common.cancel")
+                        }}</UiButton>
+                      </template>
+                    </div>
                   </template>
                 </template>
 
@@ -2539,7 +2789,20 @@ onMounted(loadLocalState);
                     }}
                   </p>
                   <template v-if="task.kind === 'agent_template'">
-                    <pre class="workshop-code">{{ JSON.stringify(templatePreview, null, 2) }}</pre>
+                    <div class="workshop-review-stage" data-testid="review-stage">
+                      <span class="workshop-review-stage-label">{{
+                        t(`workshop.review.stage.${reviewStage}`)
+                      }}</span>
+                      <UiButton
+                        v-if="!readonlyView && task.reviewActionRequested && reviewStage !== 'done'"
+                        variant="ghost"
+                        size="xs"
+                        @click="retryReviewAction"
+                        >{{ t("workshop.review.stage.retry") }}</UiButton
+                      >
+                    </div>
+                    <TemplatePreview v-if="reviewTemplateModel" :model="reviewTemplateModel" />
+                    <p v-else class="workshop-muted">{{ t("workshop.review.noTemplate") }}</p>
                   </template>
                   <template v-else>
                     <div class="workshop-file-browser">
@@ -2600,10 +2863,26 @@ onMounted(loadLocalState);
                     v-if="!readonlyView && task.kind === 'agent_template'"
                     class="workshop-review-action"
                   >
-                    <UiTextField
-                      v-model="agentName"
-                      :placeholder="t('workshop.review.agentName')"
-                    />
+                    <label class="workshop-review-name">
+                      <span class="workshop-review-name-label">{{
+                        t("workshop.review.agentNameLabel")
+                      }}</span>
+                      <UiTextField
+                        ref="agentNameInput"
+                        v-model="agentName"
+                        :placeholder="t('workshop.review.agentName')"
+                        @input="
+                          agentNameDirty = true;
+                          agentNameError = '';
+                        "
+                      />
+                      <span class="workshop-review-name-hint">{{
+                        t("workshop.review.agentNameHint")
+                      }}</span>
+                      <span v-if="agentNameError" class="workshop-error" role="alert">{{
+                        agentNameError
+                      }}</span>
+                    </label>
                   </div>
                 </template>
 
@@ -2792,6 +3071,10 @@ onMounted(loadLocalState);
                     </template>
                   </dl>
                 </article>
+                <TemplatePreview
+                  v-else-if="openedSpecTemplateDoc"
+                  :model="openedSpecTemplateDoc.model"
+                />
                 <pre v-else class="workshop-code">{{ openedSpec.raw }}</pre>
               </template>
             </section>
@@ -3346,6 +3629,37 @@ onMounted(loadLocalState);
   margin-top: var(--spacing-3);
 }
 
+.workshop-review-stage {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  margin: 0 0 var(--spacing-2);
+  padding: var(--spacing-2);
+  background: var(--color-surface-2);
+  border-radius: var(--radius-md);
+}
+
+.workshop-review-stage-label {
+  flex: 1;
+  font-size: var(--font-ui-note);
+}
+
+.workshop-review-name {
+  display: grid;
+  gap: 0.25rem;
+  max-width: 24rem;
+  flex: 1;
+}
+
+.workshop-review-name-label {
+  font-weight: 600;
+}
+
+.workshop-review-name-hint {
+  color: var(--color-text-muted);
+  font-size: var(--font-ui-note);
+}
+
 .workshop-case-list {
   display: grid;
   gap: var(--spacing-2);
@@ -3361,6 +3675,36 @@ onMounted(loadLocalState);
 
 .workshop-case.selected {
   border-color: var(--color-action);
+  box-shadow: inset 3px 0 0 var(--color-action);
+}
+
+/* 跑过的用例整个框可点（右栏看它的执行过程）：hover/手型把 affordance 摆出来。 */
+.workshop-case-ran {
+  cursor: pointer;
+  border-color: var(--color-border-strong, var(--color-border));
+}
+
+.workshop-case-ran:hover {
+  border-color: var(--color-action);
+  background: var(--color-surface-2);
+}
+
+.workshop-case-view-run {
+  color: var(--color-action);
+  font-size: var(--font-ui-note);
+  white-space: nowrap;
+}
+
+.workshop-trace-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.workshop-trace-nav-label {
+  font-size: var(--font-ui-note);
+  color: var(--color-text-muted);
+  white-space: nowrap;
 }
 
 .workshop-case-head {
@@ -3395,10 +3739,6 @@ onMounted(loadLocalState);
   color: var(--color-success);
   font-size: var(--font-ui-note);
   white-space: nowrap;
-}
-
-.workshop-case-ran {
-  border-color: var(--color-border-strong, var(--color-border));
 }
 
 .workshop-upload {
