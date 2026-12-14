@@ -328,7 +328,8 @@ def validate_custom_code(code: str) -> None:
                 saw_input = True
             elif node.name == "Output":
                 saw_output = True
-        elif isinstance(node, ast.AsyncFunctionDef):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # 普通同步 def（辅助函数）与 async def 同样合法。
             if node.name == "execute" and len(node.args.args) == 2:
                 saw_execute = True
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -364,7 +365,7 @@ def _check_custom_import(node: ast.Import | ast.ImportFrom) -> None:
         modules = [node.module or ""]
     for module in modules:
         root = module.split(".")[0]
-        if root not in CUSTOM_IMPORT_WHITELIST:
+        if root not in CUSTOM_IMPORT_WHITELIST and module not in CUSTOM_IMPORT_WHITELIST:
             raise ArtifactError("code", f"不允许 import {module}（白名单外的模块）")
 
 

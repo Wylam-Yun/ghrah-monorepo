@@ -308,30 +308,54 @@ def test_operation_is_rendered_from_a_fixed_recipe_only() -> None:
 
 
 _CUSTOM_CODE = """
+from urllib.parse import urlencode
+
 from pydantic import BaseModel, ConfigDict, Field
+
+_SAFE_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+
+
+def _encode_query(text: str) -> str:
+    parts = []
+    for ch in text:
+        if ch == " ":
+            parts.append("+")
+        elif ch in _SAFE_CHARS:
+            parts.append(ch)
+        else:
+            parts.append("".join("%%%02X" % byte for byte in ch.encode("utf-8")))
+    return "".join(parts)
 
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    url: str = Field(min_length=1)
+    query: str = Field(default="", description="搜索关键词，留空返回 Google 首页")
 
 
 class Output(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    domain: str
+    url: str
 
 
 async def execute(call: object, services: object) -> object:
     args = Input.model_validate(call.arguments)  # type: ignore[attr-defined]
-    domain = args.url.split("://", 1)[-1].split("/", 1)[0]
-    return Output(domain=domain)
+    query = args.query.strip()
+    if query:
+        url = "https://www.google.com/search?q=" + _encode_query(query)
+    else:
+        url = "https://www.google.com"
+    return Output(url=url)
 """
 
 
 def test_custom_operation_renders_and_passes_static_checks() -> None:
-    """custom 路径：合法函数体渲染成模块，AST 检查全过。"""
+    """custom 路径：合法函数体渲染成模块，AST 检查全过。
+
+    覆盖真机「打开 Google 网址」撞墙的两个缺口：``from urllib.parse import``
+    （带子模块的白名单条目）与模块级普通同步 ``def`` 辅助函数。
+    """
     spec = {**OPERATION_SPEC, "recipe": "custom", "code": _CUSTOM_CODE}
     source = render_operation_module(spec)
     assert "from pydantic import" in source
@@ -340,6 +364,9 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
     assert '''"custom"''' in source
     # 三要素保留在渲染产物里。
     assert "class Input" in source and "class Output" in source
+    # 辅助函数与白名单子模块 import 原样保留。
+    assert "from urllib.parse import urlencode" in source
+    assert "def _encode_query" in source
 
 
 @pytest.mark.parametrize(
@@ -349,6 +376,16 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
         ("import 白名单外", "import os"),
         ("import 白名单外 from", "from subprocess import run"),
         ("相对 import", "from . import x"),
+        (
+            # 同根但不在白名单的子模块：精确匹配修好后必须仍被拒。
+            "import 白名单外子模块",
+            "from urllib.robotparser import RobotFileParser",
+        ),
+        (
+            # 只 import 根模块（urllib 裸名不在白名单）同样要拒。
+            "import 白名单外根名",
+            "import urllib",
+        ),
         ("缺 Input", _CUSTOM_CODE.replace("class Input(BaseModel):", "class InputX(BaseModel):")),
         (
             "缺 Output",
