@@ -22,6 +22,7 @@ const observerMock = vi.hoisted(() => ({
   loadTranscript: vi.fn(),
   listAgents: vi.fn(),
   memberMount: vi.fn(),
+  memberUnmount: vi.fn(),
   createSession: vi.fn(),
   activateSession: vi.fn(),
   client: { value: null as null | object },
@@ -1417,13 +1418,16 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
     observerMock.memberMount.mockReset().mockResolvedValue({ status: "mounted" });
+    observerMock.memberUnmount.mockReset().mockResolvedValue({ status: "unmounted" });
     observerMock.client.value = {
-      agent: () => ({ members: { mount: observerMock.memberMount } }),
+      agent: () => ({
+        members: { mount: observerMock.memberMount, unmount: observerMock.memberUnmount },
+      }),
     };
   });
 
   /** 安装回执带 member_records 的链（两个成员）。 */
-  function chainWithMemberRecords() {
+  function chainWithMemberRecords(version = "0.1.0") {
     const nodes = installableChain(true) as Array<Record<string, unknown>>;
     const last = { ...(nodes.at(-1) as Record<string, unknown>) };
     last.action_results = [
@@ -1433,7 +1437,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
           outcome: "success",
           data: {
             full_name: "demo.x",
-            version: "0.1.0",
+            version,
             already_installed: false,
             member_records: [
               {
@@ -1441,14 +1445,14 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
                 name: "x",
                 member: "demo.x.hello-check",
                 type: "skill",
-                version: "0.1.0",
+                version,
               },
               {
                 namespace: "demo",
                 name: "x",
                 member: "demo.x.helper",
                 type: "operation",
-                version: "0.1.0",
+                version,
               },
             ],
           },
@@ -1578,6 +1582,182 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     await flushPromises();
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
     expect(wrapper.text()).toContain("already_mounted");
+  });
+
+  it("产物升版后重挂：先卸同包旧版本再挂新版本，快照清掉旧版本记录", async () => {
+    // 用户 2026-12-15 实测：改了一版 skill 后 0.1.0 还占着别名，直接挂 0.2.0
+    // 被宿主 alias_conflict 拒绝——挂载前必须按快照记录先卸同包旧版本。
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        envMounts: [
+          {
+            member: "demo.x.hello-check",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+          {
+            member: "demo.x.helper",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+        ],
+      },
+    };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.2.0"),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    // 快照里 0.1.0 回执对不上 0.2.0 产物：不就绪，挂载按钮出现。
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(false);
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+
+    // 两个成员的旧版本都先卸载，且卸载严格早于任何新版本挂载。
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+    const firstUnmountAt = Math.min(
+      ...observerMock.memberUnmount.mock.invocationCallOrder.map(Number),
+    );
+    const firstMountAt = Math.min(...observerMock.memberMount.mock.invocationCallOrder.map(Number));
+    expect(firstUnmountAt).toBeLessThan(firstMountAt);
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.2.0");
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.2.0");
+
+    // 快照只剩 0.2.0：旧版本记录被清掉，刷新后不会再卸一遍。
+    const snaps = JSON.parse(
+      Object.keys(localStorage)
+        .filter((k) => k.endsWith(":snapshots"))
+        .map((k) => localStorage.getItem(k))[0] ?? "{}",
+    );
+    const mounts = snaps["cur-1"].envMounts;
+    expect(mounts.every((m: { version: string }) => m.version === "0.2.0")).toBe(true);
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+  });
+
+  it("快照丢失但链上有历史安装记录：照样按链上版本先卸后挂", async () => {
+    // 快照只是本浏览器的挂载回执；清掉它（换浏览器/清数据）后旧版本仍占着别名。
+    // 卸载候选必须并上链上全部历史 install 回执的版本——服务端数据，不随快照丢。
+    const chain = chainWithMemberRecords("0.2.0") as Array<Record<string, unknown>>;
+    // 在中间节点补一条 0.1.0 的安装回执，模拟「先装过 0.1.0、后迭代到 0.2.0」的链。
+    const middle = { ...(chain[1] as Record<string, unknown>) };
+    middle.action_results = [
+      {
+        ability_name: "local.ability_creator.install_package",
+        action_result: {
+          outcome: "success",
+          data: {
+            full_name: "demo.x",
+            version: "0.1.0",
+            already_installed: false,
+            member_records: [
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.hello-check",
+                type: "skill",
+                version: "0.1.0",
+              },
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.helper",
+                type: "operation",
+                version: "0.1.0",
+              },
+            ],
+          },
+          next_action_hint: null,
+        },
+      },
+    ];
+    chain[1] = middle;
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain,
+      // 关键：快照完全空白——只靠链上历史找回旧版本。
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.2.0");
+  });
+
+  it("同版本重复挂载不触发卸载（幂等路径不被升版逻辑误伤）", async () => {
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        envMounts: [
+          {
+            member: "demo.x.hello-check",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+        ],
+      },
+    };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    // 缺一个成员的回执 → 不就绪 → 用户再点一次挂载；版本没变，不该卸任何东西。
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.1.0"),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
   });
 });
 

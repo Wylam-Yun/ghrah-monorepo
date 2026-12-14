@@ -598,3 +598,60 @@ it("targets one delivery for cancellation and verifies retry eligibility before 
   await confirm!.trigger("click");
   expect(changeRoomDelivery).toHaveBeenLastCalledWith(target, "entry-1", "delivery-2", "retry");
 });
+
+it("focusAgentId 视角过滤：只显示与聚焦对象相关的消息和轮次，房间事实本身不变", async () => {
+  // 工坊右栏按发送目标聚焦（用户 2026-12-15：切构造/测试目标时记录不该一模一样）。
+  // 判据：它写的、@它的 显示；无定向的人类广播人人有份也显示；其余藏起。
+  hydrate(
+    [
+      entry({ entry_id: "e1", seq: 1, content: "给构造的消息", targets: ["builder-1"] }),
+      entry({ entry_id: "e2", seq: 2, content: "给测试的用例", targets: ["test-1"] }),
+      entry({ entry_id: "e3", seq: 3, content: "无定向广播", targets: [] }),
+      entry({
+        entry_id: "e4",
+        seq: 4,
+        author_type: "agent",
+        author: "builder-1",
+        content: "构造的回复",
+      }),
+      entry({
+        entry_id: "e5",
+        seq: 5,
+        author_type: "agent",
+        author: "test-1",
+        content: "测试的回复",
+      }),
+    ],
+    [
+      turn({ turn_id: "turn-b", agent_name: "builder-1", opener_entry_id: null }),
+      turn({ turn_id: "turn-t", agent_name: "test-1", opener_entry_id: null }),
+    ],
+  );
+  const wrapper = mount(RoomConversation, {
+    props: { ...target, focusAgentId: "test-1" },
+    attachTo: document.body,
+  });
+  await flushPromises();
+  const text = wrapper.text();
+  expect(text).toContain("给测试的用例");
+  expect(text).toContain("测试的回复");
+  expect(text).toContain("无定向广播");
+  expect(text).not.toContain("给构造的消息");
+  expect(text).not.toContain("构造的回复");
+  // 轮次同步过滤：只剩 test-1 的一张轮次卡。
+  expect(wrapper.findAll(".turn-card")).toHaveLength(1);
+});
+
+it("不传 focusAgentId 时不过滤：所有消息照常显示（普通房间用法不受影响）", async () => {
+  hydrate(
+    [
+      entry({ entry_id: "e1", seq: 1, content: "给构造的消息", targets: ["builder-1"] }),
+      entry({ entry_id: "e2", seq: 2, content: "给测试的用例", targets: ["test-1"] }),
+    ],
+    [],
+  );
+  const wrapper = mount(RoomConversation, { props: target, attachTo: document.body });
+  await flushPromises();
+  expect(wrapper.text()).toContain("给构造的消息");
+  expect(wrapper.text()).toContain("给测试的用例");
+});

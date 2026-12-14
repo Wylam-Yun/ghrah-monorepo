@@ -69,13 +69,16 @@ describe("buildWorkshopArtifactTree", () => {
     expect(findArtifactNode(tree, "file:src/utils/helper.py")?.label).toBe("helper.py");
   });
 
-  it("文件节点的 selectable 受阶段门控：review 未解锁时不可选", () => {
+  it("文件节点生成即解锁：selectable 不受阶段门控，editable 仍门控", () => {
+    // 用户 2026-12-15 决定：文件既然已经生成，任何阶段都该能点开看；
+    // 查看不绑流程阶段，编辑权限仍只在 review 解锁后放开。
     const locked = buildWorkshopArtifactTree({
       ...baseInput,
       files: ["SKILL.md"],
       furthestNode: "spec",
     });
-    expect(findArtifactNode(locked, "file:SKILL.md")?.selectable).toBe(false);
+    expect(findArtifactNode(locked, "file:SKILL.md")?.selectable).toBe(true);
+    expect(findArtifactNode(locked, "file:SKILL.md")?.editable).toBe(false);
 
     const unlocked = buildWorkshopArtifactTree({
       ...baseInput,
@@ -83,6 +86,7 @@ describe("buildWorkshopArtifactTree", () => {
       furthestNode: "review",
     });
     expect(findArtifactNode(unlocked, "file:SKILL.md")?.selectable).toBe(true);
+    expect(findArtifactNode(unlocked, "file:SKILL.md")?.editable).toBe(true);
   });
 
   it("Agent Template 任务出现虚拟模板节点，普通任务没有", () => {

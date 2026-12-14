@@ -549,6 +549,7 @@ export default {
       envMounted: "已挂载",
       envMountFailed: "部分成员挂载失败：{detail}",
       envNoTarget: "没有找到测试 Agent 或产物成员，无法准备环境。",
+      envBlockedRun: "自动准备后测试环境仍未就绪，本次未运行。请先看上方的挂载失败原因。",
       fileErrors: {
         "empty-file": "文件是空的。",
         "json-shape": "JSON 须是数组，或带 cases 数组的对象。",
@@ -575,7 +576,7 @@ export default {
       installedNote: "装进当前实例和 zip 下载是两件事；两处回执都会保留。",
     },
     ide: {
-      artifacts: "任务产物",
+      artifacts: "任务导航",
       sections: {
         spec: "Spec",
         artifacts: "产物",
@@ -594,6 +595,10 @@ export default {
       testingTrace: "执行轨迹",
       deliverySummary: "交付摘要",
       unknownFormat: "仅预览：这类文件暂无专用查看器，也不可编辑。",
+      resize: {
+        handle: "调整工坊栏宽",
+        hint: "拖动调整宽度 · 双击恢复默认",
+      },
       chatTarget: {
         label: "发送给：",
         builder: "构造",

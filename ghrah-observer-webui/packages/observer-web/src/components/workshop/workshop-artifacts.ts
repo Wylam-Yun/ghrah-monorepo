@@ -140,10 +140,12 @@ function buildFileTree(
       label: name,
       kind: "file",
       section: "artifacts",
+      // stage 只作归属标记（决定何时可编辑、预览横幅何时出现），不再用于门控查看：
+      // 文件既然已经生成，任何阶段都该能点开看。
       stage: "review",
       path,
       format: artifactFormat(path),
-      selectable: nodeUnlocked("review", unlocked),
+      selectable: true,
       editable: artifactFormat(path) === "text" && nodeUnlocked("review", unlocked),
     });
   }
@@ -214,7 +216,8 @@ export function buildWorkshopArtifactTree(
       kind: "agent-template",
       section: "artifacts",
       stage: "review",
-      selectable: nodeUnlocked("review", input.furthestNode),
+      // 与文件同一规则：产物一旦存在就全程可查看，stage 只作归属标记。
+      selectable: true,
     });
   }
   if (artifactChildren.length === 0) {

@@ -577,6 +577,8 @@ export default {
       envMounted: "mounted",
       envMountFailed: "Some members failed to mount: {detail}",
       envNoTarget: "No test agent or artifact members found — cannot prepare the environment.",
+      envBlockedRun:
+        "The test environment is still not ready after automatic preparation, so the run did not start. Check the mount errors above.",
       fileErrors: {
         "empty-file": "The file is empty.",
         "json-shape": "JSON must be an array, or an object with a cases array.",
@@ -605,7 +607,7 @@ export default {
         "Installation in this instance and zip export are separate artifacts; both receipts are retained.",
     },
     ide: {
-      artifacts: "Task artifacts",
+      artifacts: "Task navigation",
       sections: {
         spec: "Spec",
         artifacts: "Artifacts",
@@ -624,6 +626,10 @@ export default {
       testingTrace: "Execution trace",
       deliverySummary: "Delivery summary",
       unknownFormat: "Preview only: this file type has no dedicated viewer or editor yet.",
+      resize: {
+        handle: "Resize workshop columns",
+        hint: "Drag to resize · double-click to reset",
+      },
       chatTarget: {
         label: "Send to:",
         builder: "Builder",

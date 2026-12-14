@@ -33,7 +33,17 @@ import TurnCard from "./turn-card.vue";
 import { firstLine, recipientOrder } from "./turn-card-model.js";
 import { waitRequestFromPending, type WaitRequest } from "./wait-request.js";
 
-const props = defineProps<{ projectId: string; roomId: string; canSend?: boolean }>();
+const props = defineProps<{
+  projectId: string;
+  roomId: string;
+  canSend?: boolean;
+  /**
+   * 可选聚焦对象（agent_id 或名字）：设置后只显示与它相关的消息和轮次——
+   * 它写的、@ 它的、以及无定向的人类广播（广播人人有份，属于每一段对话）。
+   * 房间事实不变，这只是视角过滤；不传则显示全部（普通房间用法）。
+   */
+  focusAgentId?: string;
+}>();
 const emit = defineEmits<{ retrySend: [clientSeq: number]; openAgent: [target: ChainTarget] }>();
 const { t } = useI18n();
 const transcript = useTranscriptStore();
@@ -47,8 +57,35 @@ onScopeDispose(() => {
   disposed = true;
 });
 
-const entries = computed(() => transcript.entriesOf(props));
-const turns = computed(() => transcript.turnsOf(props));
+/** 聚焦匹配宽松比对 id 与名字：entry.author 用 id、turn.agent_name 两台都出现过。 */
+function matchesFocus(value: string | null | undefined, focus: string): boolean {
+  if (!value) return false;
+  if (value === focus) return true;
+  const agent = agents
+    .agentsForProject(props.projectId)
+    .find((item) => item.agentId === focus || item.agentName === focus);
+  return agent !== undefined && (value === agent.agentId || value === agent.agentName);
+}
+
+function entryInvolvesFocus(entry: TranscriptEntryView, focus: string): boolean {
+  if (matchesFocus(entry.author, focus)) return true;
+  if ((entry.targets ?? []).some((target) => matchesFocus(target, focus))) return true;
+  // 无定向的人类广播人人有份：它在事实上也发给了聚焦对象，藏起来反而断层。
+  return entry.author_type === "human" && (entry.targets ?? []).length === 0;
+}
+
+const entries = computed(() => {
+  const all = transcript.entriesOf(props);
+  const focus = props.focusAgentId;
+  if (!focus) return all;
+  return all.filter((entry) => entryInvolvesFocus(entry, focus));
+});
+const turns = computed(() => {
+  const all = transcript.turnsOf(props);
+  const focus = props.focusAgentId;
+  if (!focus) return all;
+  return all.filter((turn) => matchesFocus(turn.agent_name, focus));
+});
 const turnsById = computed(() => new Map(turns.value.map((turn) => [turn.turn_id, turn])));
 const conversationRoot = ref<HTMLElement | null>(null);
 const outgoing = computed(() =>

@@ -51,7 +51,9 @@ describe("WorkshopArtifactTree", () => {
     ).toBe(true);
   });
 
-  it("未解锁的叶子对象禁用并带提示；目录仍可折叠", async () => {
+  it("文件叶子生成即解锁不受门控；阶段别名叶子未解锁仍禁用并带提示", async () => {
+    // 用户 2026-12-15 决定：文件一旦生成任何阶段都可点开查看（查看不绑流程）；
+    // validation/testing/delivery 是阶段别名而非文件，仍按各自阶段门控。
     const locked = buildWorkshopArtifactTree({
       files: ["SKILL.md"],
       kind: "skill",
@@ -62,8 +64,11 @@ describe("WorkshopArtifactTree", () => {
       props: { nodes: locked, selectedId: "" },
     });
     const file = rowByText(wrapper, "SKILL.md");
-    expect(file.attributes("disabled")).toBeDefined();
-    expect(file.attributes("title")).toBeTruthy();
+    expect(file.attributes("disabled")).toBeUndefined();
+    // 叶子文案 "Generation and validation"（小写 v），与分区标题 "Validation" 区分。
+    const validation = rowByText(wrapper, "Generation and validation");
+    expect(validation.attributes("disabled")).toBeDefined();
+    expect(validation.attributes("title")).toBeTruthy();
     expect(rowByText(wrapper, "Artifacts").attributes("disabled")).toBeUndefined();
   });
 });

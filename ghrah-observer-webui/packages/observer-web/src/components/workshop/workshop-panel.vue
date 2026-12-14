@@ -29,7 +29,23 @@ import UiButton from "@/components/ui/button.vue";
 import UiTextField from "@/components/ui/text-field.vue";
 import WorkshopAgentTargetBar from "./workshop-agent-target-bar.vue";
 import WorkshopArtifactTree from "./workshop-artifact-tree.vue";
+import WorkshopColumnResizer from "./workshop-column-resizer.vue";
 import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
+import {
+  WORKSHOP_CHAT_WIDTH_MAX_REM,
+  WORKSHOP_CHAT_WIDTH_MIN_REM,
+  WORKSHOP_COLUMN_WIDTH_STEP_REM,
+  WORKSHOP_TREE_WIDTH_MAX_REM,
+  WORKSHOP_TREE_WIDTH_MIN_REM,
+  previewWorkshopChatWidth,
+  previewWorkshopTreeWidth,
+  resetWorkshopChatWidth,
+  resetWorkshopTreeWidth,
+  setWorkshopChatWidth,
+  setWorkshopTreeWidth,
+  workshopChatWidthRem,
+  workshopTreeWidthRem,
+} from "@/composables/useWorkshopColumnWidths";
 import {
   buildWorkshopArtifactTree,
   defaultArtifactForNode,
@@ -232,6 +248,12 @@ const roomTarget = computed(() =>
 
 /** 右侧 Room 聊天当前手动消息的收件人。页面程序化消息不读它，仍固定发给构造 Agent。 */
 const chatTargets = ref<string[]>([]);
+
+/** 右栏聊天视角聚焦：单选一个目标时只看与它相关的对话（它说的/@它的/人类广播）。
+ *  房间事实不变——这只是视角过滤，解决「切构造/测试目标时聊天记录一模一样」的困惑。 */
+const chatFocusAgentId = computed(() =>
+  chatTargets.value.length === 1 ? chatTargets.value[0] : undefined,
+);
 
 function resetChatTargetsToBuilder() {
   chatTargets.value = builder.value?.agentId ? [builder.value.agentId] : [];
@@ -498,36 +520,39 @@ function navigateToNode(key: WorkshopNodeKey, options: { keepSelection?: boolean
   );
 }
 
-/** 用户点树：选中对象；对象归属的节点可查看时同时切过去，编辑上下文不与对象脱节。 */
+/**
+ * 用户点树：选中对象。校验/测试/交付叶子是阶段别名、Spec 文档归 requirements/spec 上下文，
+ * 这四类点击等于切到归属阶段（spec:current 是从后期阶段回到 spec 上下文的入口，见既有回归测试）；
+ * 文件/模板是纯产物——任何阶段都该能点开看，但点击不搬动业务流程，
+ * 对象不属于当前阶段时顶部给预览横幅和返回入口（与测试阶段既有的 peek 同一模式，泛化到全阶段）。
+ */
 function selectArtifact(node: WorkshopArtifactNode) {
   if (!node.selectable) return;
   selectedArtifactId.value = node.id;
   artifactUserPicked.value = true;
-  // testing 是长驻工作阶段：临时看 Spec/文件/校验不把业务流程切走，顶部给返回入口。
-  if (
-    task.value?.currentNode === "testing" &&
-    viewNode.value === "testing" &&
-    node.kind !== "testing"
-  ) {
-    return;
-  }
-  if (node.stage && selectableNodeKeys.value.includes(node.stage)) {
+  const navigatesHome =
+    node.kind === "validation" ||
+    node.kind === "testing" ||
+    node.kind === "delivery" ||
+    node.kind === "spec";
+  if (navigatesHome && node.stage && selectableNodeKeys.value.includes(node.stage)) {
     viewNode.value = node.stage;
   }
 }
 
-/** testing 阶段正在临时查看非测试对象（业务流程仍停在 testing）。 */
-const isPeekingInTesting = computed(
-  () =>
-    task.value?.currentNode === "testing" &&
-    viewNode.value === "testing" &&
-    Boolean(selectedArtifact.value) &&
-    selectedArtifact.value?.kind !== "testing",
+/** 正在临时查看不属于当前阶段的对象（业务流程停在原处，中间只读预览）。 */
+const isPeekingArtifact = computed(
+  () => Boolean(selectedArtifact.value?.stage) && selectedArtifact.value?.stage !== viewNode.value,
 );
 
-function backToTestingTrace() {
-  selectedArtifactId.value = "testing:trace";
+/** 回到当前阶段的默认对象：返回入口的落点与阶段语义保持一致。 */
+function backToStageDefault() {
   artifactUserPicked.value = false;
+  selectedArtifactId.value = defaultArtifactForNode(
+    viewNode.value,
+    task.value?.kind ?? "skill",
+    derived.value.artifacts.files,
+  );
 }
 
 /** 文件编辑仍只在 review 节点上下文且非 readonly 时出现（对象可展示，权限不放大）。 */
@@ -1687,11 +1712,22 @@ function artifactMemberRecords(): Array<{ member: string; version: string }> {
 
 const prepareEnvBusy = ref(false);
 
+/** 成员全名的包段：ns.pkg.key → ns.pkg。别名冲突是按包发生的，不按成员。 */
+function packageOfMember(member: string): string {
+  const parts = member.split(".");
+  return parts.length >= 3 ? parts.slice(0, 2).join(".") : member;
+}
+
 /**
  * 准备测试环境：页面作为中控直接把本次产物的成员挂载到测试 Agent 上。
  * 不经构造 Agent 代挂——实体操作是用户自己的命令通道，点击按钮即授权，
  * 没有模型参与也就没有「它到底挂没挂」的确认问题。挂载是幂等的
  * （已挂过回 already_mounted），重复点击安全；agent_busy 时提示用户稍后再点。
+ *
+ * 产物升版迭代时先卸后挂：同一包别名在同一时刻只能被一个版本占用，
+ * 挂着 0.1.0 直接挂 0.2.0 会被宿主以 alias_conflict 拒绝。卸载对象的版本号
+ * 取自本页面自己的挂载回执快照——同一测试 Agent 的挂载本来就由这里发起，
+ * 它是唯一覆盖主路径的数据源（实体快照不暴露成员版本）。
  */
 async function prepareTestEnv() {
   if (prepareEnvBusy.value) return;
@@ -1710,7 +1746,59 @@ async function prepareTestEnv() {
   actionError.value = "";
   const results: WorkshopEnvMount[] = [];
   const failures: string[] = [];
+  const unmountedKeys = new Set<string>();
   try {
+    // 0. 升版迭代先卸后挂：同一包别名同一时刻只能被一个版本占用，挂着 0.1.0 直接挂
+    //    0.2.0 会被宿主以 alias_conflict 拒绝。卸载候选的版本号来自两个互不依赖的
+    //    数据源，取并集：
+    //    a) 本页面的挂载回执快照——覆盖「挂过但链上安装回执已被裁剪/失效」；
+    //    b) 构造链上全部历史 install_package 回执的 member_records——服务端数据，
+    //       覆盖快照丢失/换浏览器后旧版本仍占别名（实测复现过这个盲区）。
+    //    后端对错版本卸载是幂等 no-op（changed:false，已对运行实例实测），所以
+    //    候选宁宽勿漏：多卸一个没挂过的版本没有任何副作用。失败不中止——后续挂载
+    //    若因此撞上 alias_conflict，错误照样展示给用户，语义不变。
+    const incomingVersionByPackage = new Map<string, string>();
+    for (const item of members) {
+      incomingVersionByPackage.set(packageOfMember(item.member), item.version);
+    }
+    const candidateVersions = new Map<string, Set<string>>(); // member -> versions
+    const noteVersion = (member: string, version: string) => {
+      if (!incomingVersionByPackage.has(packageOfMember(member))) return;
+      const set = candidateVersions.get(member) ?? new Set<string>();
+      set.add(version);
+      candidateVersions.set(member, set);
+    };
+    for (const mount of envMounts.value) {
+      if (mount.agentId === target.agentId) noteVersion(mount.member, mount.version);
+    }
+    for (const event of derived.value.events) {
+      const records = (event.data as { member_records?: unknown }).member_records;
+      if (!Array.isArray(records)) continue;
+      for (const record of records) {
+        const row = record as { member?: unknown; version?: unknown };
+        if (typeof row.member === "string" && typeof row.version === "string") {
+          noteVersion(row.member, row.version);
+        }
+      }
+    }
+    const unmountPlan: Array<{ member: string; version: string }> = [];
+    for (const [member, versions] of candidateVersions) {
+      const incoming = incomingVersionByPackage.get(packageOfMember(member));
+      for (const version of versions) {
+        if (version !== incoming) unmountPlan.push({ member, version });
+      }
+    }
+    for (const old of unmountPlan) {
+      const key = `${old.member}@${old.version}`;
+      try {
+        await client
+          .agent(target.projectId, target.agentId)
+          .members.unmount(old.member, old.version);
+        unmountedKeys.add(key);
+      } catch {
+        // 卸载失败时挂载结果会如实反映（多半仍挂着旧版而冲突），不在这里放大错误面。
+      }
+    }
     for (const item of members) {
       try {
         const receipt = await client
@@ -1738,10 +1826,13 @@ async function prepareTestEnv() {
       }
     }
     // 按 member 去重写入快照：同成员的旧记录被本次覆盖，刷新页面后状态还在。
+    // 被卸载的旧版本记录一并清除，否则刷新后快照还声称旧版本挂着。
     const snap = taskSnapshots();
     if (snap) {
       const rest = snap.envMounts.filter(
-        (old) => !results.some((item) => item.member === old.member),
+        (old) =>
+          !results.some((item) => item.member === old.member) &&
+          !unmountedKeys.has(`${old.member}@${old.version}`),
       );
       snap.envMounts = [...rest, ...results];
       persistSnapshots();
@@ -1943,7 +2034,12 @@ function appendTestRoundSnapshot() {
 }
 
 /**
- * 把一条用例发给被测 Agent，等它跑完，记下对应的轮次。
+ * 把一条用例发到工坊房间并 @ 被测 Agent，等它跑完，记下对应的轮次。
+ *
+ * 走房间不走直发私聊：测试 Agent 本来就坐在工坊房间里，测试问答留在房间
+ * transcript 里，用户和构造 Agent 都看得见——「跟房间里成员的对话不在房间里」
+ * 是反直觉的（用户 2026-12-15 决定）。归属核验不受通道影响：房间触发的轮次
+ * 开场用户消息同样逐字保存原文（实测 metadata 带 room_ids，正文无 mention 污染）。
  *
  * 页面替用户发用例、替用户找回它对应的执行过程，但不替用户下「通过 / 失败」的结论：
  * 用户自己看右栏的执行过程判断（用户 2026-12-10 决定）。
@@ -1973,8 +2069,20 @@ async function runOneCase(
   //    客户端层超时/异常（ws 60s 硬上限早于 Core 通讯超时）不代表发送失败——
   //    轮次可能已在服务端正常执行，继续走归属核验，核验不上再报。
   let sendInconclusive = false;
+  if (!roomId.value) {
+    noteCaseNotRun(item, t("workshop.errors.noRoom"));
+    return;
+  }
   try {
-    const sent = await observer.sendMessage(target, item.content);
+    // 与构造对话同一条发送路径（observer.roomSend 封装）：回执一致、transcript 失效刷新，
+    // 测试问答实时出现在右栏房间视图里。clientSeq 没有对应的 pending 气泡——
+    // 测试用例不是用户手敲的消息，不进气泡队列，Date.now() 只是占位关联 id。
+    const sent = await observer.roomSend(
+      { projectId: target.projectId, roomId: roomId.value },
+      Date.now(),
+      item.content,
+      [target.agentId],
+    );
     if (!sent?.success) {
       noteCaseNotRun(
         item,
@@ -2028,7 +2136,7 @@ async function runOneCase(
     );
     return;
   }
-  // 4. 等归属轮次到终态（sendMessage 是 await_reply，通常第一轮取回已是终态）。
+  // 4. 等归属轮次到终态（房间发送回执只证明入库、不等回复，终态靠这段轮询等到）。
   while (!isTerminalTurnStatus(detail.turn.status) && Date.now() < deadline) {
     await sleep(CASE_POLL_INTERVAL_MS);
     try {
@@ -2052,8 +2160,21 @@ async function runOneCase(
 async function runTests() {
   const target = testTarget.value;
   if (!target || testingBusy.value) return;
-  testingBusy.value = true;
   testingError.value = "";
+  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。未就绪时自动先准备一次：
+  // 用户改完产物升版后不该被要求记得多点一个按钮；准备失败则宁可不跑也不测错的。
+  if (!envReady.value) {
+    await prepareTestEnv();
+    if (!envReady.value) {
+      testingError.value = t("workshop.testing.envBlockedRun");
+      return;
+    }
+  }
+  testingBusy.value = true;
+  // 右栏视角切到被测 Agent：测试问答以它为收件人，而聚焦过滤下构造视角里它们不可见——
+  // 用户点了「运行」就是要看测试过程，不该让右栏看起来什么都没发生。
+  // 发送目标随视角一起切合乎测试工作流语义；用户想跟构造说话可随时切回。
+  if (target.agentId) chatTargets.value = [target.agentId];
   // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
   const consumedTurnIds = new Set<string>();
   try {
@@ -2656,7 +2777,28 @@ onMounted(loadLocalState);
 
           <div class="workshop-ide-shell">
             <div class="workshop-ide-main">
+              <WorkshopColumnResizer
+                side="tree"
+                :width="workshopTreeWidthRem"
+                :min="WORKSHOP_TREE_WIDTH_MIN_REM"
+                :max="WORKSHOP_TREE_WIDTH_MAX_REM"
+                :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
+                @preview="previewWorkshopTreeWidth"
+                @commit="setWorkshopTreeWidth"
+                @reset="resetWorkshopTreeWidth"
+              />
+              <WorkshopColumnResizer
+                side="chat"
+                :width="workshopChatWidthRem"
+                :min="WORKSHOP_CHAT_WIDTH_MIN_REM"
+                :max="WORKSHOP_CHAT_WIDTH_MAX_REM"
+                :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
+                @preview="previewWorkshopChatWidth"
+                @commit="setWorkshopChatWidth"
+                @reset="resetWorkshopChatWidth"
+              />
               <aside class="workshop-ide-artifacts" :aria-label="t('workshop.ide.artifacts')">
+                <h3 class="workshop-ide-artifacts-title">{{ t("workshop.ide.artifacts") }}</h3>
                 <WorkshopArtifactTree
                   :nodes="artifactTree"
                   :selected-id="selectedArtifactId"
@@ -2665,14 +2807,14 @@ onMounted(loadLocalState);
               </aside>
 
               <section class="workshop-main-pane">
-                <div v-if="isPeekingInTesting" class="workshop-peek-banner" role="status">
+                <div v-if="isPeekingArtifact" class="workshop-peek-banner" role="status">
                   <span class="workshop-peek-badge">{{ t("workshop.ide.previewBadge") }}</span>
                   <span class="workshop-peek-label">{{
                     selectedArtifact?.labelKey
                       ? t(selectedArtifact.labelKey)
                       : selectedArtifact?.label
                   }}</span>
-                  <UiButton size="xs" variant="ghost" @click="backToTestingTrace">
+                  <UiButton size="xs" variant="ghost" @click="backToStageDefault">
                     {{ t("workshop.ide.backToTrace") }}
                   </UiButton>
                 </div>
@@ -3136,6 +3278,7 @@ onMounted(loadLocalState);
                   :room-id="roomId"
                   :before-send="prepareWorkshopChatSend"
                   :selected-targets="chatTargets"
+                  :focus-agent-id="chatFocusAgentId"
                   :hide-target-menu="true"
                   @update:selected-targets="chatTargets = $event"
                 />
@@ -3669,7 +3812,10 @@ onMounted(loadLocalState);
   gap: var(--spacing-3);
 }
 
-.workshop-ide-topbar-row .stage-stepper {
+/* StageStepper 是多根 fragment 组件：根节点不继承本组件的 scoped 属性，
+ * 普通 scoped 选择器打不中它，必须 :deep() 穿透——否则 flex:1 不生效，
+ * 步骤条缩成内容宽度（350px），六个步骤挤成一团、标签互相叠字。 */
+.workshop-ide-topbar-row :deep(.stage-stepper) {
   flex: 1;
   min-width: 0;
 }
@@ -3684,8 +3830,15 @@ onMounted(loadLocalState);
   flex: 1;
   min-height: 0;
   display: grid;
-  /* 宽屏：左树 11–14rem | 中间工作区弹性 | 右侧聊天 22–30rem（352px–480px） */
-  grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr) minmax(22rem, 30rem);
+  position: relative;
+  /* 左树 | 中间弹性 | 右侧聊天。两列宽度优先取用户拖出来的偏好（--workshop-*-width，
+     挂在根元素上）；没有偏好时回落到容器级 fallback，fallback 随视口宽度响应式收窄，
+     且必须是【定值】——手柄位置的 calc 靠它推算列边缘，minmax 弹性区间会对不上。 */
+  --workshop-tree-width-fallback: 12.5rem;
+  --workshop-chat-width-fallback: 26rem;
+  grid-template-columns:
+    var(--workshop-tree-width, var(--workshop-tree-width-fallback)) minmax(0, 1fr)
+    var(--workshop-chat-width, var(--workshop-chat-width-fallback));
   gap: var(--spacing-2);
 }
 
@@ -3697,6 +3850,14 @@ onMounted(loadLocalState);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
   padding: var(--spacing-2);
+}
+
+.workshop-ide-artifacts-title {
+  margin: 0 0 var(--spacing-2);
+  padding-inline: 0.25rem;
+  font-size: var(--font-ui-note);
+  font-weight: 600;
+  color: var(--color-text-muted);
 }
 
 .workshop-ide-chat {
@@ -3894,9 +4055,11 @@ onMounted(loadLocalState);
   color: var(--color-text-muted);
 }
 
+/* 中窄屏收窄默认列宽（只调 fallback，用户拖出的偏好宽度优先） */
 @media (max-width: 75rem) {
   .workshop-ide-main {
-    grid-template-columns: minmax(9.5rem, 11.5rem) minmax(0, 1fr) minmax(18rem, 22rem);
+    --workshop-tree-width-fallback: 10.5rem;
+    --workshop-chat-width-fallback: 20rem;
   }
 }
 
