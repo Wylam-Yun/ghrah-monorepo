@@ -30,15 +30,28 @@ const props = defineProps<{
   projectId: string;
   /** 测试/嵌入式注入点；正常渲染不传。 */
   attachmentDeps?: AttachmentDeps;
+  /** 受控发送目标；传入后组件只通过 update:selectedTargets 请求变更。 */
+  selectedTargets?: readonly string[];
+  /** 隐藏 Room 目标菜单；输入与 @mention 解析不受影响。 */
+  hideTargetMenu?: boolean;
 }>();
-const emit = defineEmits<{ send: [targets: string[], content: string, blocks: ChatBlock[]] }>();
+const emit = defineEmits<{
+  send: [targets: string[], content: string, blocks: ChatBlock[]];
+  "update:selectedTargets": [targets: string[]];
+}>();
 
 const input = ref("");
 const inputEl = ref<{ element: HTMLTextAreaElement | null } | null>(null);
 const inputField = ref<HTMLElement | null>(null);
 let inputWidthObserver: ResizeObserver | undefined;
-/** 目标选择：恒至少一个 agent（无 agent 成员时为空，退回历史广播语义）。 */
-const selectedTargets = ref<Set<string>>(new Set());
+/** 非受控目标选择：恒至少一个 agent（无 agent 成员时为空，退回历史广播语义）。 */
+const internalSelectedTargets = ref<Set<string>>(new Set());
+const isTargetsControlled = computed(() => props.selectedTargets !== undefined);
+/** 统一读取入口：受控时以外部数组为准，非受控时读内部 Set。 */
+const effectiveTargets = computed<Set<string>>(() => {
+  const controlled = props.selectedTargets;
+  return controlled !== undefined ? new Set(controlled) : internalSelectedTargets.value;
+});
 const targetMenuOpen = ref(false);
 const targetRoot = ref<HTMLElement | null>(null);
 const targetTrigger = ref<HTMLButtonElement | null>(null);
@@ -82,35 +95,52 @@ const memberAgents = computed(() =>
 
 const memberIdsKey = computed(() => memberAgents.value.map((agent) => agent.id).join("|"));
 
-/** 默认选中第一个 agent；成员变化时保留仍有效的选择，失效则回到第一个。 */
+function sameTargetSets(a: Set<string>, b: Set<string>): boolean {
+  return a.size === b.size && [...a].every((id) => b.has(id));
+}
+
+/** 写入目标选择：受控模式只发更新请求；非受控模式维持原有内部状态。 */
+function commitTargets(next: Set<string>) {
+  if (!isTargetsControlled.value) {
+    internalSelectedTargets.value = new Set(next);
+    return;
+  }
+  if (!sameTargetSets(next, effectiveTargets.value)) {
+    emit("update:selectedTargets", [...next]);
+  }
+}
+
+/** 默认选中第一个 agent；成员变化时保留仍有效的选择，失效则回到第一个。
+ *  受控模式下同样只计算裁剪结果并请求更新；watcher 不监听外部数组本身，避免请求-回写死循环。 */
 watch(
   memberIdsKey,
   () => {
     const valid = new Set(memberAgents.value.map((agent) => agent.id));
-    const kept = [...selectedTargets.value].filter((id) => valid.has(id));
-    selectedTargets.value = new Set(
+    const kept = [...effectiveTargets.value].filter((id) => valid.has(id));
+    const next = new Set(
       kept.length > 0 ? kept : memberAgents.value[0] ? [memberAgents.value[0].id] : [],
     );
+    commitTargets(next);
   },
   { immediate: true },
 );
 
 const allTargetsSelected = computed(
-  () => memberAgents.value.length > 0 && selectedTargets.value.size === memberAgents.value.length,
+  () => memberAgents.value.length > 0 && effectiveTargets.value.size === memberAgents.value.length,
 );
 const targetLabel = computed(() => {
   // 单选优先显示 @name（只有一个 agent 时与「全部」等价，但 @name 更具体）。
-  if (selectedTargets.value.size === 1) {
-    const id = [...selectedTargets.value][0];
+  if (effectiveTargets.value.size === 1) {
+    const id = [...effectiveTargets.value][0];
     const name = memberAgents.value.find((agent) => agent.id === id)?.name ?? id;
     return `@${name}`;
   }
   if (allTargetsSelected.value) return t("chat.input.targetAll");
-  return t("chat.input.targetCount", { count: selectedTargets.value.size });
+  return t("chat.input.targetCount", { count: effectiveTargets.value.size });
 });
 
 function toggleTarget(id: string) {
-  const next = new Set(selectedTargets.value);
+  const next = new Set(effectiveTargets.value);
   if (next.has(id)) {
     // 至少保留一个目标：取消最后一个时忽略，避免退回广播语义。
     if (next.size <= 1) return;
@@ -118,12 +148,12 @@ function toggleTarget(id: string) {
   } else {
     next.add(id);
   }
-  selectedTargets.value = next;
+  commitTargets(next);
 }
 
 function onTargetCheckbox(id: string, event: Event) {
   const target = event.target as HTMLInputElement;
-  const next = new Set(selectedTargets.value);
+  const next = new Set(effectiveTargets.value);
   if (next.has(id)) {
     if (next.size <= 1) {
       target.checked = true;
@@ -133,17 +163,17 @@ function onTargetCheckbox(id: string, event: Event) {
   } else {
     next.add(id);
   }
-  selectedTargets.value = next;
+  commitTargets(next);
 }
 
 function selectAllTargets() {
-  selectedTargets.value = new Set(memberAgents.value.map((agent) => agent.id));
+  commitTargets(new Set(memberAgents.value.map((agent) => agent.id)));
 }
 
 /** 取消全选 = 回到默认的第一个 agent（发送目标恒非空）。 */
 function clearAllTargets() {
   const first = memberAgents.value[0];
-  selectedTargets.value = new Set(first ? [first.id] : []);
+  commitTargets(new Set(first ? [first.id] : []));
 }
 
 function closeTargetMenu() {
@@ -246,7 +276,7 @@ function handleSubmit() {
   const blocks = attachments.blocks.value;
   if (!raw && blocks.length === 0) return;
   const parsed = parseLeadingMentions(raw);
-  const targets = new Set(selectedTargets.value);
+  const targets = new Set(effectiveTargets.value);
   for (const t of parsed.targets) targets.add(t);
   // 有 agent 成员时发送目标恒非空（默认第一个 agent）；无成员时保留历史广播语义。
   if (targets.size === 0 && memberAgents.value[0]) targets.add(memberAgents.value[0].id);
@@ -255,7 +285,12 @@ function handleSubmit() {
   if (!content && blocks.length === 0) return;
   emit("send", [...targets], content, blocks);
   input.value = "";
-  selectedTargets.value = new Set(memberAgents.value[0] ? [memberAgents.value[0].id] : []);
+  // 非受控模式保持旧行为：发送后回到第一个 agent；受控模式完全由调用方决定是否保留/回写。
+  if (!isTargetsControlled.value) {
+    internalSelectedTargets.value = new Set(
+      memberAgents.value[0] ? [memberAgents.value[0].id] : [],
+    );
+  }
   targetMenuOpen.value = false;
   attachments.clear();
 }
@@ -297,7 +332,7 @@ function onPaste(event: ClipboardEvent) {
 }
 
 const selectedTargetNames = computed(() =>
-  [...selectedTargets.value]
+  [...effectiveTargets.value]
     .map((id) => memberAgents.value.find((agent) => agent.id === id)?.name ?? id)
     .filter(Boolean),
 );
@@ -385,7 +420,7 @@ const placeholder = computed(() =>
       />
 
       <div
-        v-if="memberAgents.length > 0"
+        v-if="!props.hideTargetMenu && memberAgents.length > 0"
         ref="targetRoot"
         class="chat-target"
         @focusout="onTargetFocusout"
@@ -422,7 +457,7 @@ const placeholder = computed(() =>
           <label v-for="agent in memberAgents" :key="agent.id" class="chat-target-option">
             <input
               type="checkbox"
-              :checked="selectedTargets.has(agent.id)"
+              :checked="effectiveTargets.has(agent.id)"
               @change="onTargetCheckbox(agent.id, $event)"
             />
             <span>@{{ agent.name }}</span>

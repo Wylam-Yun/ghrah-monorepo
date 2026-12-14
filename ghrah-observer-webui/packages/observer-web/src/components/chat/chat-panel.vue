@@ -49,12 +49,17 @@ const props = defineProps<{
   projectId: string;
   roomId: string;
   /** 发送前的外部闸门（如 Workshop 先切到任务 session）；抛错时这条待发消息标错，不落 Room。 */
-  beforeSend?: () => void | Promise<void>;
+  beforeSend?: (targets: string[]) => void | Promise<void>;
+  /** 受控发送目标；传入后 MessageInput 不再自行维护/重置目标。 */
+  selectedTargets?: readonly string[];
+  /** 隐藏 MessageInput 自带的 Room 目标菜单。 */
+  hideTargetMenu?: boolean;
 }>();
 
 const emit = defineEmits<{
   roomInvalidated: [target: { projectId: string; roomId: string }];
   openAgent: [target: ChainTarget];
+  "update:selectedTargets": [targets: string[]];
 }>();
 
 const chat = useChatStore();
@@ -237,6 +242,8 @@ async function handleSend(targets: string[], content: string, blocks: ChatBlock[
   const currentRoom = room.value;
   if (!roomId || !projectId || !currentRoom) return;
   if (!content && blocks.length === 0) return;
+  // 受控模式下马上以本次实际发送目标为准回写：前导 @mention 可能把单目标扩展成多目标。
+  if (props.selectedTargets !== undefined) emit("update:selectedTargets", [...targets]);
   const target = { projectId, roomId };
   chat.clearBlockLoss(roomId);
   const pending = chat.addPendingEntry({
@@ -251,7 +258,7 @@ async function handleSend(targets: string[], content: string, blocks: ChatBlock[
   deliveryPolicy.value = "queue";
   if (props.beforeSend) {
     try {
-      await props.beforeSend();
+      await props.beforeSend([...targets]);
     } catch (error) {
       chat.markPendingErrorBySeq(
         target,
@@ -657,7 +664,10 @@ function displayName(id: string): string {
       :disabled="!canChat"
       :members="room.members"
       :project-id="projectId"
+      :selected-targets="selectedTargets"
+      :hide-target-menu="hideTargetMenu"
       @send="handleSend"
+      @update:selected-targets="emit('update:selectedTargets', $event)"
     >
       <template #before-send>
         <UiSelect

@@ -28,6 +28,8 @@ function mountInput(
   overrides: {
     members?: RoomMember[];
     disabled?: boolean;
+    selectedTargets?: readonly string[];
+    hideTargetMenu?: boolean;
     attachmentDeps?: import("@/composables/useAttachments").AttachmentDeps;
   } = {},
 ) {
@@ -36,6 +38,10 @@ function mountInput(
       members: overrides.members ?? DEFAULT_MEMBERS,
       disabled: overrides.disabled ?? false,
       projectId: "p1",
+      ...(overrides.selectedTargets ? { selectedTargets: overrides.selectedTargets } : {}),
+      ...(overrides.hideTargetMenu !== undefined
+        ? { hideTargetMenu: overrides.hideTargetMenu }
+        : {}),
       ...(overrides.attachmentDeps ? { attachmentDeps: overrides.attachmentDeps } : {}),
     },
   });
@@ -200,6 +206,73 @@ describe("MessageInput", () => {
     const wrapper = mountInput({ members: memberList([]) });
     expect(wrapper.find(".chat-target-trigger").exists()).toBe(false);
     expect(wrapper.find('button[aria-label="Add attachment"]').exists()).toBe(true);
+  });
+
+  describe("受控 targets", () => {
+    it("受控模式发送后不重置：保留调用方选择", async () => {
+      const wrapper = mountInput({ selectedTargets: ["backend"] });
+      expect(targetButton(wrapper).text()).toContain("@backend");
+      await wrapper.find("textarea").setValue("hi builder");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["backend"], "hi builder", []]);
+      // 发送后仍显示外部传入的选择，没有跌回第一个 agent。
+      expect(targetButton(wrapper).text()).toContain("@backend");
+    });
+
+    it("受控模式目标变更 emit update:selectedTargets", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend"] });
+      await openTargets(wrapper);
+      await toggleOption(wrapper, "backend");
+      const updates = wrapper.emitted("update:selectedTargets");
+      expect(updates!.at(-1)).toEqual([["frontend", "backend"]]);
+      // 外部状态未回写前，组件仍按外部 prop 显示（单源事实）。
+      expect(targetButton(wrapper).text()).toContain("@frontend");
+    });
+
+    it("受控模式 members 变化时裁剪失效目标，不丢仍有效的，不膨胀到全成员", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend", "backend"] });
+      await wrapper.setProps({
+        members: memberList(["backend", "fresh-agent"]),
+      });
+      const updates = wrapper.emitted("update:selectedTargets");
+      // frontend 被裁掉，backend 保留，不自动带出 fresh-agent。
+      expect(updates!.at(-1)).toEqual([["backend"]]);
+    });
+
+    it("受控模式全选目标被裁空时回到默认第一个 agent", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend", "backend"] });
+      await wrapper.setProps({ members: memberList(["fresh-agent"]) });
+      const updates = wrapper.emitted("update:selectedTargets");
+      expect(updates!.at(-1)).toEqual([["fresh-agent"]]);
+    });
+
+    it("hideTargetMenu 隐藏目标菜单，发送目标仍按受控值", async () => {
+      const wrapper = mountInput({
+        selectedTargets: ["backend"],
+        hideTargetMenu: true,
+      });
+      expect(wrapper.find(".chat-target-trigger").exists()).toBe(false);
+      await wrapper.find("textarea").setValue("direct");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["backend"], "direct", []]);
+    });
+
+    it("受控模式 @mention 合并进本次发送目标", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend"] });
+      await wrapper.find("textarea").setValue("@backend 合并一下");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["frontend", "backend"], "合并一下", []]);
+    });
+
+    it("受控模式清空/全选动作也走 update 请求", async () => {
+      const wrapper = mountInput({ selectedTargets: ["backend"] });
+      await openTargets(wrapper);
+      await wrapper.findAll(".chat-target-action")[0].trigger("click");
+      const updates = wrapper.emitted("update:selectedTargets");
+      expect(updates!.at(-1)).toEqual([["frontend", "backend"]]);
+      await wrapper.findAll(".chat-target-action")[1].trigger("click");
+      expect(wrapper.emitted("update:selectedTargets")!.at(-1)).toEqual([["frontend"]]);
+    });
   });
 
   it("renders member names but emits stable IDs for targets and mentions", async () => {
