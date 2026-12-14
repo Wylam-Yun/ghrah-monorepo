@@ -604,6 +604,40 @@ export default {
       installedNote:
         "Installation in this instance and zip export are separate artifacts; both receipts are retained.",
     },
+    ide: {
+      artifacts: "Task artifacts",
+      sections: {
+        spec: "Spec",
+        artifacts: "Artifacts",
+        validation: "Validation",
+        testing: "Testing",
+        delivery: "Delivery",
+      },
+      currentSpec: "Spec (drafting)",
+      emptySpec: "No Spec yet. It forms here as you chat with the builder agent.",
+      emptyArtifacts: "No artifacts yet.",
+      noSelection: "Nothing selected.",
+      previewBadge: "Preview",
+      backToTrace: "Back to trace",
+      agentTemplate: "Agent template",
+      validation: "Generation and validation",
+      testingTrace: "Execution trace",
+      deliverySummary: "Delivery summary",
+      unknownFormat: "Preview only: this file type has no dedicated viewer or editor yet.",
+      chatTarget: {
+        label: "Send to:",
+        builder: "Builder",
+        test: "Test",
+        testUnavailable: "The test agent is not available yet.",
+      },
+      testPanel: {
+        expand: "Expand test cases",
+        collapse: "Collapse test cases",
+        resize: "Resize test cases panel",
+        notActive:
+          "Run and environment preparation become available once the task reaches the environment test step.",
+      },
+    },
   },
   quality: {
     title: "Skill quality check",

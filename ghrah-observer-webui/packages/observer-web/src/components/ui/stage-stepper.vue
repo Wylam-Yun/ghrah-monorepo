@@ -13,6 +13,7 @@ const props = defineProps<{
   itemsLabel?: string;
   ariaLabel?: string;
   selectableKeys?: readonly string[];
+  compact?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -25,7 +26,12 @@ function select(key: string) {
 </script>
 
 <template>
-  <div class="stage-stepper quality-stepper" role="list" :aria-label="ariaLabel">
+  <div
+    class="stage-stepper quality-stepper"
+    :class="{ 'stage-stepper--compact': compact }"
+    role="list"
+    :aria-label="ariaLabel"
+  >
     <div
       v-for="node in nodes"
       :key="node.key"
@@ -40,7 +46,9 @@ function select(key: string) {
     >
       <span class="stage-step-node quality-step-node" aria-hidden="true">{{ node.glyph }}</span>
       <span class="stage-step-label quality-step-label">{{ node.label ?? node.key }}</span>
-      <span class="stage-step-note quality-step-note">{{ node.note }}</span>
+      <span class="stage-step-note quality-step-note" :class="{ 'sr-only': compact }">{{
+        node.note
+      }}</span>
     </div>
   </div>
   <p v-if="currentNote || itemsLabel" class="stage-step-current quality-step-current">
@@ -144,6 +152,28 @@ function select(key: string) {
 .stage-step.is-interrupted .stage-step-node {
   border-color: var(--color-warn);
   color: var(--color-warn);
+}
+
+.stage-stepper--compact {
+  padding-top: 0;
+}
+
+.stage-stepper--compact .stage-step::after {
+  top: 0.625rem;
+  left: calc(50% + 0.75rem);
+  right: calc(-50% + 0.75rem);
+}
+
+.stage-stepper--compact .stage-step-node {
+  width: 1.25rem;
+  height: 1.25rem;
+  font-size: 0.6875rem;
+}
+
+.stage-stepper--compact .stage-step-label {
+  margin-top: 0.25rem;
+  font-size: var(--font-ui-eyebrow);
+  line-height: 1.2;
 }
 
 .stage-step-current {
