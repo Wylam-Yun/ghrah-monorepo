@@ -7,12 +7,19 @@
 本模块只做字符串渲染与形状校验，不读写磁盘、不访问网络、不调用宿主。写盘、
 构建与安装由 :mod:`ghrah.subject.ability_creator.service` 承接。
 
-Operation 一律由**固定配方**渲染：调用方只提供配方标识与类型化参数，函数体来自
-本模块内的模板，不接受调用方提交的 Python 源码。
+Operation 有两条生成路径：
+
+- **固定配方**（``recipe`` 命中 RECIPES）：调用方只提供配方标识与类型化参数，
+  函数体来自本模块内的模板。
+- **custom**（``recipe == "custom"``）：调用方提交函数体源码。落盘前经
+  :func:`validate_custom_code` 做 **AST 静态检查**（只解析、永不执行）：
+  语法必须可解析、import 限定在白名单、模块级结构必须满足 Operation ABI。
+  动态行为（执行后果）不在本层保证——那是沙箱与 HITL 安装闸门的责任。
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections.abc import Mapping
@@ -28,6 +35,7 @@ __all__ = [
     "render_operation_module",
     "render_skill_markdown",
     "render_template_request",
+    "validate_custom_code",
     "validate_operation_spec",
     "validate_skill_spec",
     "validate_template_spec",
@@ -172,24 +180,30 @@ def normalize_text_recipe(text: str) -> str:
     return " ".join(text.split())
 
 
-def validate_operation_spec(spec: Mapping[str, Any]) -> Recipe:
-    """校验 Operation Spec；返回命中的配方。"""
+def validate_operation_spec(spec: Mapping[str, Any]) -> Recipe | None:
+    """校验 Operation Spec；返回命中的配方，custom 路径返回 ``None``。"""
     key = spec.get("key")
     if not isinstance(key, str) or not OPERATION_KEY_PATTERN.fullmatch(key):
         raise ArtifactError("key", "须匹配 ^[a-z][a-z0-9_]{0,63}$")
     if key in {"search_tools", "describe_tool", "execute_tool", "run_script"}:
         raise ArtifactError("key", "与框架保留的工具名冲突")
     recipe_id = spec.get("recipe")
-    if not isinstance(recipe_id, str) or recipe_id not in RECIPES:
-        raise ArtifactError("recipe", f"未知配方；可用配方：{sorted(RECIPES)}")
+    if not isinstance(recipe_id, str) or (recipe_id not in RECIPES and recipe_id != "custom"):
+        raise ArtifactError("recipe", f"未知配方；可用：{sorted(RECIPES)} 或 custom")
     _require_str(spec, "title", max_length=128)
     _require_str(spec, "summary", max_length=512)
     _optional_str_list(spec, "tags", max_items=16)
+    if recipe_id == "custom":
+        return None
     return RECIPES[recipe_id]
 
 
 def render_operation_module(spec: Mapping[str, Any]) -> str:
-    """按固定配方渲染 ``operations/<key>.py`` 全文。"""
+    """按固定配方或 custom 源码渲染 ``operations/<key>.py`` 全文。
+
+    custom 路径：函数体来自调用方提交的 ``code``，落盘前经
+    :func:`validate_custom_code` 的 AST 静态检查。
+    """
     recipe = validate_operation_spec(spec)
     title = spec["title"].strip()
     summary = spec["summary"].strip()
@@ -198,8 +212,24 @@ def render_operation_module(spec: Mapping[str, Any]) -> str:
     literals = {
         "TITLE": json.dumps(title, ensure_ascii=False),
         "SUMMARY": json.dumps(summary, ensure_ascii=False),
-        "TAGS": json.dumps([*tags, recipe.recipe_id], ensure_ascii=False),
+        "TAGS": json.dumps(
+            [*tags, "custom" if recipe is None else recipe.recipe_id], ensure_ascii=False
+        ),
     }
+    if recipe is None:
+        code = spec.get("code")
+        if not isinstance(code, str) or not code.strip():
+            raise ArtifactError("code", "recipe 为 custom 时必须提供函数体源码")
+        validate_custom_code(code)
+        return (
+            _CUSTOM_OPERATION_HEADER.format(
+                title=literals["TITLE"],
+                summary=literals["SUMMARY"],
+                tags=literals["TAGS"],
+            )
+            + code.strip()
+            + "\n"
+        )
     return _OPERATION_TEMPLATE.format(
         title=literals["TITLE"],
         summary=literals["SUMMARY"],
@@ -207,6 +237,135 @@ def render_operation_module(spec: Mapping[str, Any]) -> str:
         input_field=recipe.input_field,
         output_field=recipe.output_field,
     )
+
+
+#: custom 路径的文件头：元信息由本模块渲染，函数体追加在后。
+_CUSTOM_OPERATION_HEADER = '''\
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""由 ability_creator 按 custom 配方生成：函数体由构造方提供，经 AST 静态检查。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ghrah.types.results import ActionOutcome, ActionResult
+
+PERMISSIONS: dict[str, object] = {{}}
+TITLE = {title}
+SUMMARY = {summary}
+TAGS = {tags}
+EFFECTS: list[str] = []
+TIMEOUT_MS = 30_000
+RESOURCES = {{"paths": []}}
+EXPOSE = True
+'''
+
+
+#: custom 函数体允许 import 的模块白名单：框架类型 + 标准库安全子集 + 纯计算库。
+#: 执行隔离（沙箱）落地前，这是校验期的静态网；沙箱落地后可按需放宽。
+CUSTOM_IMPORT_WHITELIST: frozenset[str] = frozenset(
+    {
+        # 框架
+        "ghrah",
+        "pydantic",
+        # 标准库：纯计算/文本/数据
+        "json",
+        "re",
+        "math",
+        "statistics",
+        "collections",
+        "itertools",
+        "functools",
+        "dataclasses",
+        "typing",
+        "datetime",
+        "time",
+        "unicodedata",
+        "textwrap",
+        "hashlib",
+        "base64",
+        "uuid",
+        "random",
+        "html",
+        "urllib.parse",
+        # 常用纯计算三方库
+        "numpy",
+    }
+)
+
+
+def validate_custom_code(code: str) -> None:
+    """对 custom 函数体做 **AST 静态检查**：只解析，永不执行。
+
+    检查四类问题，任何一条命中即抛 :class:`ArtifactError`：
+
+    1. 语法不可解析；
+    2. import 了白名单外的模块（含 ``from x import y``、相对 import、
+       ``__import__``/``importlib`` 动态导入）；
+    3. 缺少 Operation ABI 的三要素：``Input`` / ``Output`` 类定义、
+       ``async def execute(call, services)``；
+    4. 模块级出现了函数/类定义与赋值以外的语句（如顶层 ``print``、
+       顶层调用），防在校验期 import 时产生副作用。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        raise ArtifactError("code", f"语法错误：{exc.msg}（第 {exc.lineno} 行）") from exc
+
+    saw_input = False
+    saw_output = False
+    saw_execute = False
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _check_custom_import(node)
+        elif isinstance(node, ast.ClassDef):
+            if node.name == "Input":
+                saw_input = True
+            elif node.name == "Output":
+                saw_output = True
+        elif isinstance(node, ast.AsyncFunctionDef):
+            if node.name == "execute" and len(node.args.args) == 2:
+                saw_execute = True
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            # 模块级常量（TITLE/SUMMARY 等）允许。
+            continue
+        else:
+            # 顶层 print(...)、顶层调用、条件/循环等：import 时立即执行，拒绝。
+            raise ArtifactError(
+                "code",
+                "模块级只允许 import、类定义、函数定义与赋值；"
+                f"第 {getattr(node, 'lineno', '?')} 行是可执行语句",
+            )
+    if not (saw_input and saw_output and saw_execute):
+        missing = [
+            name
+            for name, ok in (
+                ("Input 类", saw_input),
+                ("Output 类", saw_output),
+                ("execute 函数", saw_execute),
+            )
+            if not ok
+        ]
+        raise ArtifactError("code", f"缺少 Operation ABI 必备结构：{missing}")
+
+
+def _check_custom_import(node: ast.Import | ast.ImportFrom) -> None:
+    if isinstance(node, ast.Import):
+        modules = [alias.name for alias in node.names]
+    else:
+        # 相对 import（level > 0）一律拒绝：目标不可静态判定。
+        if node.level > 0:
+            raise ArtifactError("code", "不允许相对 import")
+        modules = [node.module or ""]
+    for module in modules:
+        root = module.split(".")[0]
+        if root not in CUSTOM_IMPORT_WHITELIST:
+            raise ArtifactError("code", f"不允许 import {module}（白名单外的模块）")
 
 
 _OPERATION_TEMPLATE = '''\

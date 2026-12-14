@@ -4,7 +4,7 @@
     {
       "key": "requirements",
       "order": 1,
-      "skillSection": "### 1. 弄清需求 → 停止点 ①",
+      "skillSection": "## 节点 1 需求",
       "tools": [],
       "branchTools": {
         "skill": [],
@@ -16,7 +16,7 @@
     {
       "key": "spec",
       "order": 2,
-      "skillSection": "### 2. 起草 Spec → 停止点 ②",
+      "skillSection": "## 节点 2 Spec → 停止点 ②",
       "tools": [
         "author_template"
       ],
@@ -32,8 +32,7 @@
     {
       "key": "generation",
       "order": 3,
-      "skillSection": "### 3. 生成与校验",
-      "templateSection": "### 3. 渲染确认",
+      "skillSection": "## 节点 3 生成与校验",
       "tools": [
         "create_draft",
         "author_skill",
@@ -64,8 +63,7 @@
     {
       "key": "review",
       "order": 4,
-      "skillSection": "### 4. 安装 → 停止点 ③",
-      "templateSection": "### 4. 保存模板并创建 Agent → 停止点 ③ ④",
+      "skillSection": "## 节点 4 上线 → 停止点 ③（模板产物：③ ④）",
       "tools": [
         "install_package",
         "save_template",
@@ -88,7 +86,7 @@
     {
       "key": "testing",
       "order": 5,
-      "skillSection": "## 环境测试（三种产物共用）",
+      "skillSection": "## 节点 5 环境测试",
       "tools": [
         "read_trace",
         "update_template",
@@ -116,7 +114,7 @@
     {
       "key": "delivery",
       "order": 6,
-      "skillSection": "## 交付（三种产物共用）",
+      "skillSection": "## 节点 6 交付",
       "tools": [],
       "branchTools": {
         "skill": [],

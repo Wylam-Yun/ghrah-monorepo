@@ -3,7 +3,7 @@ schema_version: '2'
 identity:
   namespace: local
   name: ability_creator
-  version: 0.5.0
+  version: 0.7.0
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
@@ -11,14 +11,14 @@ members:
   name: ability_creator
   member: local.ability_creator.author_operation
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
     bind: true
   data:
     title: Author Operation
-    description: 按固定配方生成 operations/<key>.py。只能选已有配方（normalize_text：去掉首尾空白并合并内部空白），不能自定义代码。返回成员全名，供 Agent Template 引用。
+    description: 在草稿里生成 operations/<key>.py。recipe 填固定配方（normalize_text）或 custom；custom 时必须提供 code 函数体，要求 Input/Output 模型与 async execute(call, services) 三要素，import 限白名单（ghrah/pydantic/纯计算标准库），模块级不允许可执行语句。返回成员全名，供 Agent Template 引用。
     input_schema:
       additionalProperties: false
       properties:
@@ -32,7 +32,7 @@ members:
           minLength: 1
           type: string
         recipe:
-          description: 固定配方标识；当前可用：normalize_text
+          description: 配方标识：normalize_text 或 custom
           type: string
         title:
           description: 工具展示名
@@ -44,6 +44,13 @@ members:
           maxLength: 512
           minLength: 1
           type: string
+        code:
+          anyOf:
+          - maxLength: 65536
+            type: string
+          - type: 'null'
+          default: null
+          description: custom 配方的函数体源码；recipe 为 custom 时必填。须含 Input/Output 类与 async def execute(call, services)，import 限白名单，模块级只允许 import/类/函数/赋值
         tags:
           description: 标签
           items:
@@ -85,12 +92,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/author_operation.py
+    path: local/ability_creator/0.7.0/operations/author_operation.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_skill
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -165,12 +172,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/author_skill.py
+    path: local/ability_creator/0.7.0/operations/author_skill.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.author_template
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -247,12 +254,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/author_template.py
+    path: local/ability_creator/0.7.0/operations/author_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.build_package
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -300,12 +307,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/build_package.py
+    path: local/ability_creator/0.7.0/operations/build_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.create_draft
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -372,12 +379,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/create_draft.py
+    path: local/ability_creator/0.7.0/operations/create_draft.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.install_package
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -437,12 +444,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/install_package.py
+    path: local/ability_creator/0.7.0/operations/install_package.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.instantiate_agent
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -524,12 +531,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/instantiate_agent.py
+    path: local/ability_creator/0.7.0/operations/instantiate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.mount_member
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -588,12 +595,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/mount_member.py
+    path: local/ability_creator/0.7.0/operations/mount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.read_trace
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -665,12 +672,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/read_trace.py
+    path: local/ability_creator/0.7.0/operations/read_trace.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.recreate_agent
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -742,12 +749,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/recreate_agent.py
+    path: local/ability_creator/0.7.0/operations/recreate_agent.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.save_template
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -798,12 +805,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/save_template.py
+    path: local/ability_creator/0.7.0/operations/save_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.unmount_member
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -858,12 +865,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/unmount_member.py
+    path: local/ability_creator/0.7.0/operations/unmount_member.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.update_template
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -958,12 +965,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/update_template.py
+    path: local/ability_creator/0.7.0/operations/update_template.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.validate_artifact
   type: operation
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -1024,12 +1031,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.5.0/operations/validate_artifact.py
+    path: local/ability_creator/0.7.0/operations/validate_artifact.py
 - namespace: local
   name: ability_creator
   member: local.ability_creator.ability-creation-workflow
   type: skill
-  version: 0.5.0
+  version: 0.7.0
   ability_type: external
   axes:
     visible: true
@@ -1040,7 +1047,7 @@ members:
     tags:
     - ability_creator
     - workflow
-    path: local/ability_creator/0.5.0/skills/ability-creation-workflow/SKILL.md
+    path: local/ability_creator/0.7.0/skills/ability-creation-workflow/SKILL.md
     media_type: text/markdown
     assets: {}
     references: {}

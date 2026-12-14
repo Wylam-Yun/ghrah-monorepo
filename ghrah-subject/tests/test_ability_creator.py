@@ -299,6 +299,80 @@ def test_operation_is_rendered_from_a_fixed_recipe_only() -> None:
         render_operation_module({**OPERATION_SPEC, "key": "execute_tool"})
 
 
+# ───────────────────────── custom 配方路径 ─────────────────────────
+#
+# 背景（2026-12-14，用户）：固定配方把 Operation 的能力上限钉死在开发者预写的模板上，
+# 真机第一撞墙（「打开 Google 网址」）即暴露。放开函数体，护栏换位：AST 静态检查
+# （语法/import 白名单/三要素/模块级无可执行语句）+ 审阅页完整展示 + HITL 安装闸门；
+# 执行隔离沙箱另立项。
+
+
+_CUSTOM_CODE = """
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1)
+
+
+class Output(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str
+
+
+async def execute(call: object, services: object) -> object:
+    args = Input.model_validate(call.arguments)  # type: ignore[attr-defined]
+    domain = args.url.split("://", 1)[-1].split("/", 1)[0]
+    return Output(domain=domain)
+"""
+
+
+def test_custom_operation_renders_and_passes_static_checks() -> None:
+    """custom 路径：合法函数体渲染成模块，AST 检查全过。"""
+    spec = {**OPERATION_SPEC, "recipe": "custom", "code": _CUSTOM_CODE}
+    source = render_operation_module(spec)
+    assert "from pydantic import" in source
+    assert "async def execute" in source
+    # 元信息头由本模块渲染，custom 标签进 TAGS。
+    assert '''"custom"''' in source
+    # 三要素保留在渲染产物里。
+    assert "class Input" in source and "class Output" in source
+
+
+@pytest.mark.parametrize(
+    ("label", "code"),
+    [
+        ("语法错误", "def ("),
+        ("import 白名单外", "import os"),
+        ("import 白名单外 from", "from subprocess import run"),
+        ("相对 import", "from . import x"),
+        ("缺 Input", _CUSTOM_CODE.replace("class Input(BaseModel):", "class InputX(BaseModel):")),
+        (
+            "缺 Output",
+            _CUSTOM_CODE.replace("class Output(BaseModel):", "class OutputX(BaseModel):"),
+        ),
+        ("缺 execute", _CUSTOM_CODE.replace("async def execute", "async def execute_x")),
+        ("模块级可执行语句", _CUSTOM_CODE + "\nprint('boom')\n"),
+    ],
+)
+def test_custom_operation_static_checks_reject_bad_code(label: str, code: str) -> None:
+    """AST 静态检查的负向用例：语法、import、三要素、模块级语句。"""
+    spec = {**OPERATION_SPEC, "recipe": "custom", "code": code}
+    with pytest.raises(ArtifactError) as caught:
+        render_operation_module(spec)
+    assert caught.value.path == "code", label
+
+
+def test_custom_operation_requires_code() -> None:
+    """custom 路径不给 code：在 code 字段上被拒，不是 recipe。"""
+    with pytest.raises(ArtifactError) as caught:
+        render_operation_module({**OPERATION_SPEC, "recipe": "custom"})
+    assert caught.value.path == "code"
+
+
 def test_generated_operation_runs_and_normalizes_text() -> None:
     source = render_operation_module(OPERATION_SPEC)
     namespace: dict[str, Any] = {}
@@ -603,13 +677,18 @@ def test_workflow_skill_builds_before_it_validates() -> None:
 
     服务层的校验检查的是包索引，索引由构建生成。端到端测试用的是正确顺序，所以
     技能文本写反时测试照样全绿——这条断言把两者钉在一起。
+
+    2026-12-14 起 SKILL.md 按六节点组织：Skill/Operation 的生成工具链在
+    「## 节点 3 生成与校验」的各产物卡里，每卡一张表、build 行先于 validate 行。
     """
     text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
         encoding="utf-8"
     )
-    for section in ("## 做 Skill", "## 做 Operation"):
-        start = text.index(section)
-        end = text.index("### 4. 安装", start)
+    for card in ("### Skill 卡", "### Operation 卡"):
+        # 节点 3 里的卡；同一标题在节点 2 也出现，取节点 3 那个（最后一个）。
+        # 卡的正文边界：卡标题行的行尾之后到下一个标题行（## 或 ###）为止。
+        start = text.rindex(card, 0, text.index("## 节点 4"))
+        end = text.index("\n##", start)
         steps = text[start:end]
         build_rows = [
             line
@@ -621,10 +700,10 @@ def test_workflow_skill_builds_before_it_validates() -> None:
             for line in steps.splitlines()
             if line.startswith("|") and "`validate_artifact`" in line
         ]
-        assert len(build_rows) == 1, section
-        assert len(validate_rows) == 1, section
+        assert len(build_rows) == 1, card
+        assert len(validate_rows) == 1, card
         assert steps.index(build_rows[0]) < steps.index(validate_rows[0]), (
-            f"{section}: 技能要求先校验后构建，但校验依赖构建生成的索引"
+            f"{card}: 技能要求先校验后构建，但校验依赖构建生成的索引"
         )
 
 
@@ -980,7 +1059,7 @@ def test_workflow_skill_drafts_cases_as_test_case_blocks() -> None:
     assert "页面不自动判通过或失败" in text
     assert "通过 / 失败 / 无法判定" not in text
     # 用户让它帮忙分析时仍可用 read_trace 读轨迹（一致性门禁也要求这个小节提到它）。
-    assert "read_trace" in text.split("## 环境测试（三种产物共用）")[1].split("## 交付")[0]
+    assert "read_trace" in text.split("## 节点 5 环境测试")[1].split("## 节点 6 交付")[0]
 
 
 # ───────────────────────── 渲染与保存认同一套规则 ─────────────────────────
@@ -1065,14 +1144,18 @@ async def test_a_correctly_written_member_passes_both_render_and_the_store(
 
 
 def test_workflow_skill_explains_how_to_write_a_member_reference() -> None:
-    """技能里要写清成员引用的六个字段，以及「store_accepts 不过是自己的写法问题」。"""
+    """技能里要写清成员引用的六个字段，以及「store_accepts 不过是自己的写法问题」。
+
+    2026-12-14 起 SKILL.md 按六节点组织：成员引用的字段表移到附录 A，
+    起始标记从「成员引用有六个字段」改为「成员引用的六字段」。
+    """
     text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
         encoding="utf-8"
     )
     for field in ("namespace", "name", "member", "type", "version", "ability_type"):
         assert (
             f"`{field}`"
-            in text.split("一个外部 Skill 成员的完整例子")[0].split("成员引用有六个字段")[-1]
+            in text.split("一个外部 Skill 成员的完整例子")[0].split("成员引用的六字段")[-1]
         )
     assert "不能填 `skill`" in text  # ability_type 的典型错法被点名
     assert "store_accepts" in text
