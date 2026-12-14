@@ -21,7 +21,8 @@ PERMISSIONS: dict[str, object] = {"require_hitl": True}
 TITLE = "Mount Member"
 SUMMARY = (
     "把一个成员（Operation 或 Skill）挂载到一个已有 Agent 上，不重启、不换 agent_id、"
-    "对话历史不丢，下一轮就能用。给业务 Agent 加能力用它，不要用 recreate_agent。"
+    "对话历史不丢，下一轮就能用。给运行中的 Agent 单独加一个成员用它；"
+    "要按模板新修订整体重建时才用 recreate_agent。"
     "agent_id 填目标 Agent 的 id；member 填成员全名（install_package 或 author_* 返回的）；"
     "version 填成员所属包的版本。bind 省略表示绑定进模型上下文（下一轮直接能调），"
     "传 false 表示只可见、Agent 要用 search_tools 才能发现。"
@@ -93,10 +94,9 @@ async def execute(call: Any, services: Any) -> Any:
         reason = _reason(receipt if isinstance(receipt, dict) else {})
         code = str(receipt.get("error") or "") if isinstance(receipt, dict) else ""
         if code == BUSY:
-            # 忙不是真失败：带上机器可读的码，让调用方知道该重试而不是改走重建。
+            # 忙不是真失败：带上机器可读的码，让调用方知道该重试而不是换路子。
             return failure(
-                "目标 Agent 正在处理消息，暂时不能挂载。等它这一轮结束后用同样的参数再调一次，"
-                "不要改用 recreate_agent。",
+                "目标 Agent 正在处理消息，暂时不能挂载。等它这一轮结束后用同样的参数再调一次。",
                 code=BUSY,
                 retry=True,
             )

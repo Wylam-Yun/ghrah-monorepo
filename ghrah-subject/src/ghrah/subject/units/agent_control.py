@@ -27,6 +27,7 @@ from ghrah.protocol.agent_control import (
     AgentOriginView,
     AgentPresentationView,
     AgentPromptSummary,
+    AgentRebuildRequest,
     AgentRuntimeView,
     AgentSpecificationSummary,
     AgentSpecPatch,
@@ -62,6 +63,12 @@ _COMMAND_STATUS: dict[str, tuple[str, int]] = {
     "agent_name_exists": ("agent_name_exists", 409),
     "agent_busy": ("agent_busy", 409),
     "agent_not_found": ("not_found", 404),
+    "agent_name_mismatch": ("invalid_change", 409),
+    "agent_rebuild_failed": ("agent_rebuild_failed", 503),
+    "agent_rebuild_timeout": ("agent_rebuild_timeout", 503),
+    "template_not_found": ("not_found", 404),
+    "template_archived": ("invalid_change", 409),
+    "template_store_unavailable": ("agent_runtime_unavailable", 503),
     "project_not_active": ("project_not_active", 409),
     "agent_terminate_failed": ("agent_terminate_failed", 503),
     "agent_stop_failed": ("agent_stop_failed", 503),
@@ -426,6 +433,47 @@ def build_agent_control_router(
         )
 
     router.add_api_route("/projects/{project_id}/agents", _create, methods=["POST"])
+
+    async def _rebuild(
+        project_id: str,
+        agent_id: str,
+        request: Request,
+        _: None = Depends(_ensure_enabled),
+    ) -> dict[str, Any]:
+        await _project(request, project_id)
+        try:
+            change = AgentRebuildRequest.model_validate(await _body(request))
+        except ValidationError as error:
+            raise AbilityApiError(
+                "invalid_request",
+                "重建请求不合法",
+                detail={"errors": error.errors(include_url=False)},
+            ) from error
+        result = await projects.handle_command(
+            "project_rebuild_agent",
+            {
+                "project_id": project_id,
+                "expected_version": change.expected_revision,
+                "agent_id": agent_id,
+                "agent": {
+                    "name": change.name,
+                    "template_id": change.template_id,
+                    "revision": change.revision,
+                    "desired_state": change.desired_state,
+                    "initial_bindings": change.initial_bindings,
+                },
+            },
+        )
+        await _fail_command(result, project_id=project_id, agent_id=agent_id, kept=True)
+        project = await project_store.get(project_id)
+        agent = await _find(project, agent_id)
+        runtimes = await _runtimes(project_id)
+        view = await _admin(project, agent, runtimes.get(agent_id))
+        return view.model_dump(mode="json")
+
+    router.add_api_route(
+        "/projects/{project_id}/agents/{agent_id}/rebuild", _rebuild, methods=["POST"]
+    )
 
     async def _patch(
         project_id: str,

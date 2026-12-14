@@ -1427,14 +1427,14 @@ async def test_update_template_revision_conflict_is_passed_back() -> None:
     assert "revision" in str(result.data.get("error"))
 
 
-async def test_recreate_agent_dispatches_remove_before_add() -> None:
+async def test_recreate_agent_dispatches_in_place_rebuild() -> None:
+    """recreate_agent 走原位重建：保 agent_id，不再先删后建。"""
     module = _load_operation("recreate_agent")
     port = _Port(
         {
-            "project_remove_agent": {"success": True, "data": {}},
-            "project_add_agent": {
+            "project_rebuild_agent": {
                 "success": True,
-                "data": {"agent_id": "agent-new", "agent_name": "ppt"},
+                "data": {"agent_id": "agent-old", "agent_name": "ppt"},
             },
         }
     )
@@ -1443,47 +1443,30 @@ async def test_recreate_agent_dispatches_remove_before_add() -> None:
         _op_services(port),
     )
     assert result.outcome.value == "success"
-    assert [command for command, _ in port.calls] == ["project_remove_agent", "project_add_agent"]
-    remove_payload = port.calls[0][1]
-    assert remove_payload["project_id"] == "proj-1"  # 受信身份
-    assert remove_payload["agent_id"] == "agent-old"
-    add_payload = port.calls[1][1]
-    assert add_payload["agent"]["name"] == "ppt"
-    assert add_payload["agent"]["template_id"] == "tpl-1"
-    assert add_payload["agent"]["revision"] == 2
-    assert add_payload["agent"]["desired_state"] == "running"
-    assert result.data["agent_id"] == "agent-new"
-    assert result.data["removed_old"] is True
+    assert [command for command, _ in port.calls] == ["project_rebuild_agent"]
+    payload = port.calls[0][1]
+    assert payload["project_id"] == "proj-1"  # 受信身份
+    assert payload["agent_id"] == "agent-old"
+    agent = payload["agent"]
+    assert agent["name"] == "ppt"
+    assert agent["template_id"] == "tpl-1"
+    assert agent["revision"] == 2
+    assert agent["desired_state"] == "running"
+    assert result.data["agent_id"] == "agent-old"  # 不换号
+    assert result.data["rebuilt"] is True
 
 
-async def test_recreate_agent_stops_when_remove_fails() -> None:
-    """删旧失败就不许建新——宁可不动，不留「旧的没了新的没来」。"""
+async def test_recreate_agent_reports_rebuild_failure() -> None:
+    """重建失败如实回报：不会出现「旧的没了、新的没来」的中间态。"""
     module = _load_operation("recreate_agent")
-    port = _Port({"project_remove_agent": {"success": False, "error": "agent_busy"}})
+    port = _Port({"project_rebuild_agent": {"success": False, "error": "agent_busy"}})
     result = await module.execute(
         _op_call({"agent_id": "a", "name": "n", "template_id": "t", "revision": 1}),
         _op_services(port),
     )
     assert result.outcome.value == "failure"
-    assert len(port.calls) == 1  # 没有第二次 dispatch
-
-
-async def test_recreate_agent_admits_half_done_state_when_add_fails() -> None:
-    """建失败要如实回报：旧 Agent 已删这件事不能隐瞒。"""
-    module = _load_operation("recreate_agent")
-    port = _Port(
-        {
-            "project_remove_agent": {"success": True, "data": {}},
-            "project_add_agent": {"success": False, "error": "agent_name_exists"},
-        }
-    )
-    result = await module.execute(
-        _op_call({"agent_id": "a", "name": "n", "template_id": "t", "revision": 1}),
-        _op_services(port),
-    )
-    assert result.outcome.value == "failure"
-    assert result.data.get("removed_old") is True
-    assert "agent_name_exists" in str(result.data.get("error"))
+    assert "agent_busy" in str(result.data.get("error"))
+    assert len(port.calls) == 1
 
 
 # ───────────────────────── agent_template_update 宿主命令 ─────────────────────────
@@ -2175,7 +2158,7 @@ async def test_mount_member_reports_the_status_the_host_returned(
 
 
 async def test_mount_member_busy_is_retryable_not_a_real_failure() -> None:
-    """Agent 正忙：告诉调用方重试，不要让它改走 recreate_agent 把对话丢了。"""
+    """Agent 正忙：告诉调用方重试，忙不是失败。"""
     module = _load_operation("mount_member")
     port = _Port({"agent_mount_member": {"success": False, "error": "agent_busy"}})
 
@@ -2187,7 +2170,7 @@ async def test_mount_member_busy_is_retryable_not_a_real_failure() -> None:
     assert result.outcome.value == "failure"
     assert result.data["code"] == "agent_busy"
     assert result.data["retry"] is True
-    assert "recreate_agent" in result.data["error"]
+    assert "再调一次" in result.data["error"]
 
 
 async def test_mount_member_reports_why_the_host_rejected_it() -> None:

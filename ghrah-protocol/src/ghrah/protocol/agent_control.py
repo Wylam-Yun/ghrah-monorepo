@@ -168,6 +168,21 @@ class AgentCreateRequest(TreeModel):
     initial_bindings: list[str] | None = None
 
 
+class AgentRebuildRequest(TreeModel):
+    """按模板修订原位重建 Agent；agent_id 不变，session 与 Room 关系保留。
+
+    与「删旧 + 建新」相对：这是 ``project_rebuild_agent`` 的 REST 请求体。
+    ``name`` 必须与现有 Agent 的名字一致（rebuild 不改名）。
+    """
+
+    expected_revision: int = Field(ge=0)
+    name: str = Field(min_length=1)
+    template_id: str = Field(min_length=1)
+    revision: int = Field(ge=1)
+    desired_state: Literal["running", "stopped"] = "running"
+    initial_bindings: list[str] | None = None
+
+
 class AgentSpecPatch(TreeModel):
     """修改记录的展示字段；配置由 Core 快照承载，不可经此改写。"""
 

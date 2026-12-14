@@ -1055,7 +1055,7 @@ async def test_builder_tool_reports_busy_without_mounting(harness: _Harness):
     assert result.outcome.value == "failure"
     assert result.data["code"] == "agent_busy"
     assert result.data["retry"] is True
-    assert "recreate_agent" in result.data["error"]
+    assert "再调一次" in result.data["error"]
     assert "op_b" not in harness.agent.get_abilities()
 
 

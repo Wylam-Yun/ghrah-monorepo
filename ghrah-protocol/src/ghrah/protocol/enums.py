@@ -169,6 +169,8 @@ class CommandType(StrEnum):
     PROJECT_RESTORE = "project_restore"
     PROJECT_DELETE = "project_delete"
     PROJECT_ADD_AGENT = "project_add_agent"
+    # 按模板修订原位重建（保留 agent_id，与 remove+add 的换号重建相对）。
+    PROJECT_REBUILD_AGENT = "project_rebuild_agent"
     AGENT_ENTITY = "agent_entity"
     AGENT_ENTITY_CREATE = "agent_entity_create"
     AGENT_ENTITY_LIST = "agent_entity_list"
