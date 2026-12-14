@@ -2513,6 +2513,7 @@ onMounted(loadLocalState);
                   :project-id="projectId"
                   :turn="traceDisplay.turn"
                   :detail="traceDisplay"
+                  :agent-display-name="testTarget?.agentName"
                 />
                 <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
               </section>

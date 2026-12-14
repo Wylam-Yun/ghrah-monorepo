@@ -33,7 +33,11 @@ vi.mock("@/components/chat/chat-panel.vue", () => ({
   default: { name: "ChatPanel", template: "<div class='chat-stub' />" },
 }));
 vi.mock("@/components/room/turn-card.vue", () => ({
-  default: { name: "TurnCard", template: "<div class='turn-card-stub' />" },
+  default: {
+    name: "TurnCard",
+    props: ["agentDisplayName"],
+    template: "<div class='turn-card-stub'>{{ agentDisplayName }}</div>",
+  },
 }));
 vi.mock("./workshop-api", () => ({
   BUILDER_AGENT_NAME: "ability-builder",
@@ -1992,6 +1996,56 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     expect(resent.some((text) => text.includes("确认创建") && text.includes("我的私厨"))).toBe(
       true,
     );
+  });
+
+  it("环境测试右栏用被测 Agent 的显示名而不是裸 id", async () => {
+    setActivePinia(createPinia());
+    const created = {
+      agent_id: "d2ab346aa3774a4782f7a4605ef6a15a",
+      agent_name: "咖啡老师",
+    };
+    const current = templateTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      specConfirmed: true,
+      reviewActionRequested: true,
+      agentName: "咖啡老师",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    storeTasks([current], "cur-1");
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: created.agent_id, name: created.agent_name },
+    ] as never);
+    useActionChainsStore().setChain(CHAIN, [
+      textNode("n1", TEMPLATE_SPEC_TEXT, "2026-01-01T00:00:05Z"),
+      templateToolNode("n2", 1, "author_template", { template: TEMPLATE_SPEC }),
+      templateToolNode("n3", 2, "save_template", { template_id: "tpl-1", revision: 1 }),
+      templateToolNode("n4", 3, "instantiate_agent", created),
+    ] as never);
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockResolvedValue({
+      agent_id: created.agent_id,
+      items: [{ turn_id: "turn-coffee", status: "completed", injections: 0 }],
+    } as never);
+    vi.mocked(readAgentTurnDetail).mockResolvedValue({
+      turn: {
+        turn_id: "turn-coffee",
+        status: "completed",
+        agent_id: created.agent_id,
+        session_id: "sess-1",
+        branch_id: "br-1",
+      },
+      nodes: [],
+      stats: null,
+    } as never);
+    observerMock.roomSend.mockResolvedValue({ success: true });
+    const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    await flushPromises();
+    const stub = wrapper.find(".turn-card-stub");
+    expect(stub.exists()).toBe(true);
+    expect(stub.text()).toContain("咖啡老师");
+    expect(stub.text()).not.toContain(created.agent_id);
   });
 
   it("名字按模板标题预填，输入框带标签和说明", async () => {
