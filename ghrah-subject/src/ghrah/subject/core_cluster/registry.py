@@ -77,7 +77,7 @@ _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS: dict[str, frozenset[str]] = {
 # 命名空间是 local 而不是 ghrah：ghrah 命名空间只属于内置包，准入层不给该命名空间下的
 # 外部 Python 包登记后端，放在那里调用时会被拒。
 ABILITY_CREATOR_PACKAGE = "local.ability_creator"
-ABILITY_CREATOR_VERSION = "0.7.0"
+ABILITY_CREATOR_VERSION = "0.8.0"
 
 
 def _versioned_instance_id(package: str, version: str) -> str:
@@ -103,6 +103,7 @@ def _ability_creator_host_command_grants() -> dict[str, frozenset[str]]:
         "save_template": frozenset({"agent_template_create"}),
         "instantiate_agent": frozenset({CommandType.PROJECT_ADD_AGENT.value}),
         "read_trace": frozenset({"ability_creator_trace_read"}),
+        "room_inspect": frozenset({"ability_creator_room_inspect"}),
         "update_template": frozenset({"agent_template_update"}),
         "recreate_agent": frozenset(
             {CommandType.PROJECT_ADD_AGENT.value, CommandType.PROJECT_REMOVE_AGENT.value}

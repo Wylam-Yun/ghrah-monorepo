@@ -23,6 +23,8 @@ TITLE = "Read Trace"
 SUMMARY = (
     "读同一个项目里某个 Agent 的执行轨迹：不给 turn_id 时列出最近的轮次，"
     "给了 turn_id 时读那一轮的节点明细（调了哪些工具、返回值是什么、回复了什么）。"
+    "agent_id 可以填 32 位 agent_id，也可以直接填 Agent 名字（如 test-google-url），"
+    "名字会先解析成 id 再查；项目里没有这个名字会如实报错。"
     "判定测试用例时必须用它读被测 Agent 的轨迹逐条核对，读不到轨迹不能算通过。"
     "只读，不改变任何状态。"
 )
@@ -34,7 +36,10 @@ TIMEOUT_MS = 30_000
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    agent_id: str = Field(min_length=1, description="被测 Agent 的标识（创建结果里的 agent_id）")
+    agent_id: str = Field(
+        min_length=1,
+        description="被测 Agent 的标识：32 位 agent_id 或 Agent 名字均可（名字会先解析成 id）",
+    )
     turn_id: str | None = Field(
         default=None,
         description="轮次 id；给了就读该轮的节点明细，不给就列最近的轮次",

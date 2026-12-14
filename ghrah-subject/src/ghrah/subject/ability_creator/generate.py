@@ -302,7 +302,7 @@ CUSTOM_IMPORT_WHITELIST: frozenset[str] = frozenset(
 def validate_custom_code(code: str) -> None:
     """对 custom 函数体做 **AST 静态检查**：只解析，永不执行。
 
-    检查四类问题，任何一条命中即抛 :class:`ArtifactError`：
+    检查五类问题，任何一条命中即抛 :class:`ArtifactError`：
 
     1. 语法不可解析；
     2. import 了白名单外的模块（含 ``from x import y``、相对 import、
@@ -311,6 +311,11 @@ def validate_custom_code(code: str) -> None:
        ``async def execute(call, services)``；
     4. 模块级出现了函数/类定义与赋值以外的语句（如顶层 ``print``、
        顶层调用），防在校验期 import 时产生副作用。
+    5. ``execute`` 的返回值不是 ``ActionResult`` 信封（2026-12-14 真机
+       「生成 Google 链接」三用例全挂的教训：custom 函数体返回 ``Output``
+       模型，core 运行期信封检查才报 ``Operation must return
+       ActionResult``，校验期不拦等于把必挂的代码放进安装）。``Output``
+       模型是给校验期用的 schema，不是返回值。
     """
     try:
         tree = ast.parse(code)
@@ -332,6 +337,7 @@ def validate_custom_code(code: str) -> None:
             # 普通同步 def（辅助函数）与 async def 同样合法。
             if node.name == "execute" and len(node.args.args) == 2:
                 saw_execute = True
+                _check_execute_returns(node)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             # 模块级常量（TITLE/SUMMARY 等）允许。
             continue
@@ -367,6 +373,78 @@ def _check_custom_import(node: ast.Import | ast.ImportFrom) -> None:
         root = module.split(".")[0]
         if root not in CUSTOM_IMPORT_WHITELIST and module not in CUSTOM_IMPORT_WHITELIST:
             raise ArtifactError("code", f"不允许 import {module}（白名单外的模块）")
+
+
+#: 返回值被允许的「直接信封构造」形式。core 的运行期信封检查
+#: （``provider.py`` 的 ``isinstance(result, ActionResult)``）只认这些；
+#: 其余写法（返回 ``Output`` 模型、返回裸 dict、不带 return 的隐式 None）
+#: 一律运行期必挂，所以在这里提前拦。
+_ACTIONRESULT_RETURNS = frozenset(
+    {"ActionResult", "ActionOutcome.SUCCESS", "ActionOutcome.FAILURE"}
+)
+
+
+def _check_execute_returns(func: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    """静态检查 ``execute`` 的 return：必须返回 ``ActionResult`` 信封。
+
+    合法形式：
+
+    - ``return ActionResult(ActionOutcome.SUCCESS, {...})``
+    - ``return ActionResult(ActionOutcome.FAILURE, {...})``
+    - 间接返回（``return self._helper(...)`` / ``result = ...; return result``）：
+      走不到 return 的尾表达式是 Name/Attribute/Call 且不是裸的 ``Output(...)``，
+      不误判——只拦「一眼必挂」的显式模型/字面量返回。
+    - 早退分支无 return（隐式 None）在 core 同样必挂，但静态判定分支
+      覆盖不可靠，不在此拦，交给运行期。
+
+    拦截形式（都是真机撞过的）：
+
+    - ``return Output(...)``：返回 pydantic 模型，不是 ActionResult；
+    - ``return {...}`` / ``return "..."`` / ``return None``：裸字面量；
+    - ``return`` 裸 return（返回 None）。
+    """
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Return):
+            continue
+        value = node.value
+        if value is None:  # 裸 return / 隐式 None：难判定，交给运行期。
+            continue
+        # Call：看被调名字。ActionResult(...) 合法；Output(...) / 其他构造不认。
+        if isinstance(value, ast.Call):
+            name = _dotted_name(value.func)
+            if name in ("ActionResult",):
+                continue
+            if name in ("Input", "Output"):
+                raise ArtifactError(
+                    "code",
+                    f"第 {node.lineno} 行返回了 {name}(...)：custom Operation 的 execute "
+                    "必须返回 ActionResult 信封（如 return ActionResult(ActionOutcome.SUCCESS, "
+                    "{...})），Input/Output 模型只用于参数校验和输出 schema，不是返回值。"
+                    f"（头部模板已 import ActionResult/ActionOutcome，直接用即可）",
+                )
+            # 其他 Call（如辅助函数）：不误拦，交给运行期。
+            continue
+        if isinstance(value, (ast.Dict, ast.Constant, ast.Tuple, ast.List)):
+            raise ArtifactError(
+                "code",
+                f"第 {node.lineno} 行返回了字面量：custom Operation 的 execute 必须返回 "
+                "ActionResult 信封（如 return ActionResult(ActionOutcome.SUCCESS, {...})），"
+                "不能直接返回 dict/常量。",
+            )
+        # Name/Attribute/IfExp/BinOp 等：可能合法（间接返回），不误拦。
+
+
+def _dotted_name(node: ast.expr) -> str:
+    """把 ``ast.Name``/``ast.Attribute`` 链还原成点分名（``ActionResult``、
+    ``ActionOutcome.SUCCESS`` 等）；其他表达式返回空串。"""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
 
 
 _OPERATION_TEMPLATE = '''\
