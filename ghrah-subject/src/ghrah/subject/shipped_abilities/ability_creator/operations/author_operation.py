@@ -17,7 +17,8 @@ TITLE = "Author Operation"
 SUMMARY = (
     "在草稿里生成 operations/<key>.py。recipe 填固定配方（normalize_text）或 custom；"
     "custom 时必须提供 code 函数体，要求 Input/Output 模型与 async execute(call, services) 三要素，"
-    "import 限白名单（ghrah/pydantic/纯计算标准库），模块级不允许可执行语句。"
+    "import 限白名单（ghrah/pydantic/纯计算标准库），模块级只允许 import/类/函数/赋值，"
+    "execute 必须返回 ActionResult(ActionOutcome.SUCCESS, {...}) 信封（不是 Output 模型）。"
     "返回成员全名，供 Agent Template 引用。"
 )
 TAGS = ["ability_creator", "operation"]
@@ -45,7 +46,8 @@ class Input(BaseModel):
         description=(
             "custom 配方的函数体源码；recipe 为 custom 时必填。"
             "须含 Input/Output 类与 async def execute(call, services)，"
-            "import 限白名单，模块级只允许 import/类/函数/赋值"
+            "import 限白名单，模块级只允许 import/类/函数/赋值，"
+            "execute 返回 ActionResult(ActionOutcome.SUCCESS, {...}) 信封"
         ),
     )
     tags: list[str] = Field(default_factory=list, max_length=16, description="标签")

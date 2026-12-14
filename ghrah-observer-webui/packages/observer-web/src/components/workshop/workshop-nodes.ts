@@ -37,7 +37,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "requirements",
     order: 1,
-    skillSection: "### 1. \u5f04\u6e05\u9700\u6c42 → \u505c\u6b62\u70b9 ①",
+    skillSection: "## \u8282\u70b9 1 \u9700\u6c42",
     tools: [],
     branchTools: { skill: [], operation: [], agent_template: [] },
     completion: "first-ghrah-spec-block",
@@ -45,7 +45,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "spec",
     order: 2,
-    skillSection: "### 2. \u8d77\u8349 Spec → \u505c\u6b62\u70b9 ②",
+    skillSection: "## \u8282\u70b9 2 Spec → \u505c\u6b62\u70b9 ②",
     tools: ["author_template"],
     branchTools: { skill: [], operation: [], agent_template: ["author_template"] },
     completion: "user-confirms-spec",
@@ -53,8 +53,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "generation",
     order: 3,
-    skillSection: "### 3. \u751f\u6210\u4e0e\u6821\u9a8c",
-    templateSection: "### 3. \u6e32\u67d3\u786e\u8ba4",
+    skillSection: "## \u8282\u70b9 3 \u751f\u6210\u4e0e\u6821\u9a8c",
     tools: [
       "create_draft",
       "author_skill",
@@ -73,9 +72,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "review",
     order: 4,
-    skillSection: "### 4. \u5b89\u88c5 → \u505c\u6b62\u70b9 ③",
-    templateSection:
-      "### 4. \u4fdd\u5b58\u6a21\u677f\u5e76\u521b\u5efa Agent → \u505c\u6b62\u70b9 ③ ④",
+    skillSection: "## \u8282\u70b9 4 \u4e0a\u7ebf → \u505c\u6b62\u70b9 ③（\u6a21\u677f\u4ea7\u7269\uff1a③ ④）",
     tools: ["install_package", "save_template", "instantiate_agent"],
     branchTools: {
       skill: ["install_package"],
@@ -87,19 +84,19 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
   {
     key: "testing",
     order: 5,
-    skillSection: "## \u73af\u5883\u6d4b\u8bd5（\u4e09\u79cd\u4ea7\u7269\u5171\u7528）",
-    tools: ["read_trace", "update_template", "recreate_agent"],
+    skillSection: "## \u8282\u70b9 5 \u73af\u5883\u6d4b\u8bd5",
+    tools: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
     branchTools: {
-      skill: ["read_trace", "update_template", "recreate_agent"],
-      operation: ["read_trace", "update_template", "recreate_agent"],
-      agent_template: ["read_trace", "update_template", "recreate_agent"],
+      skill: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
+      operation: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
+      agent_template: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
     },
     completion: "user-finishes-testing",
   },
   {
     key: "delivery",
     order: 6,
-    skillSection: "## \u4ea4\u4ed8（\u4e09\u79cd\u4ea7\u7269\u5171\u7528）",
+    skillSection: "## \u8282\u70b9 6 \u4ea4\u4ed8",
     tools: [],
     branchTools: { skill: [], operation: [], agent_template: [] },
     completion: "user-finishes-delivery",

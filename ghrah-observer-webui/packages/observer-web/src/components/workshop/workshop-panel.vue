@@ -450,18 +450,36 @@ async function ensureRoom() {
     if (existing) {
       roomId.value = existing.room_id;
     } else {
-      const created = await observer.createRoom(props.projectId, t("workshop.roomName"));
-      const room = (created?.data as { room?: RoomInfoPayload } | null)?.room;
-      if (!created?.success || !room)
-        throw new Error(created?.error || t("workshop.errors.roomFailed"));
-      const joined = await observer.joinRoom(
-        room.room_id,
-        current.agentId,
-        "agent",
-        current.agentName,
-      );
-      if (!joined?.success) throw new Error(joined?.error || t("workshop.errors.joinFailed"));
-      roomId.value = room.room_id;
+      // 找不到「构造 Agent 在内的房间」时先复用：把构造 Agent 加回最近的
+      // 旧工坊房间（重建构造 Agent 会掉出房间，每次新建一个房间只会越积越多，
+      // 历史对话也被切开）。没有可复用的才新建。
+      const stale = rooms
+        .roomsForProject(props.projectId)
+        .filter((room) => room.name === t("workshop.roomName"))
+        .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
+      if (stale) {
+        const rejoined = await observer.joinRoom(
+          stale.room_id,
+          current.agentId,
+          "agent",
+          current.agentName,
+        );
+        if (!rejoined?.success) throw new Error(rejoined?.error || t("workshop.errors.joinFailed"));
+        roomId.value = stale.room_id;
+      } else {
+        const created = await observer.createRoom(props.projectId, t("workshop.roomName"));
+        const room = (created?.data as { room?: RoomInfoPayload } | null)?.room;
+        if (!created?.success || !room)
+          throw new Error(created?.error || t("workshop.errors.roomFailed"));
+        const joined = await observer.joinRoom(
+          room.room_id,
+          current.agentId,
+          "agent",
+          current.agentName,
+        );
+        if (!joined?.success) throw new Error(joined?.error || t("workshop.errors.joinFailed"));
+        roomId.value = room.room_id;
+      }
     }
     await observer.loadTranscript(roomId.value);
   } catch (error) {
@@ -1357,6 +1375,16 @@ async function ensureTestAgent() {
         detail: t("workshop.testing.createAgentNotVisible"),
       });
       return;
+    }
+    // 把测试 Agent 拉进工坊房间：构造 Agent 用 room_inspect 查成员名单就能拿到
+    // 它的 agent_id（2026-12-14 真机：它没有任何工具能看见 Room，只能瞎猜）。
+    // join 是幂等的（已在房间直接成功），失败只降级为提示，不阻断测试流程。
+    if (roomId.value) {
+      try {
+        await observer.joinRoom(roomId.value, found.agentId, "agent", found.agentName);
+      } catch (error) {
+        console.warn("workshop: join test agent to room failed", error);
+      }
     }
     persistTask({ ...record, testAgent: found });
   } catch (error) {

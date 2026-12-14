@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -116,6 +117,7 @@ EXPECTED_OPERATIONS = {
     "recreate_agent",
     "mount_member",
     "unmount_member",
+    "room_inspect",
 }
 
 
@@ -346,15 +348,17 @@ async def execute(call: object, services: object) -> object:
         url = "https://www.google.com/search?q=" + _encode_query(query)
     else:
         url = "https://www.google.com"
-    return Output(url=url)
+    return ActionResult(ActionOutcome.SUCCESS, {"url": url})
 """
 
 
 def test_custom_operation_renders_and_passes_static_checks() -> None:
     """custom 路径：合法函数体渲染成模块，AST 检查全过。
 
-    覆盖真机「打开 Google 网址」撞墙的两个缺口：``from urllib.parse import``
-    （带子模块的白名单条目）与模块级普通同步 ``def`` 辅助函数。
+    覆盖真机「打开 Google 网址」撞墙的三个缺口：``from urllib.parse import``
+    （带子模块的白名单条目）、模块级普通同步 ``def`` 辅助函数、
+    ``execute`` 返回 ``ActionResult`` 信封（返回 ``Output`` 模型是运行期
+    必挂：core 信封检查报 ``Operation must return ActionResult``）。
     """
     spec = {**OPERATION_SPEC, "recipe": "custom", "code": _CUSTOM_CODE}
     source = render_operation_module(spec)
@@ -367,6 +371,8 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
     # 辅助函数与白名单子模块 import 原样保留。
     assert "from urllib.parse import urlencode" in source
     assert "def _encode_query" in source
+    # 信封返回保留。
+    assert "ActionResult(ActionOutcome.SUCCESS" in source
 
 
 @pytest.mark.parametrize(
@@ -393,14 +399,88 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
         ),
         ("缺 execute", _CUSTOM_CODE.replace("async def execute", "async def execute_x")),
         ("模块级可执行语句", _CUSTOM_CODE + "\nprint('boom')\n"),
+        (
+            # 2026-12-14 真机三用例全挂的写法：返回 Output 模型。
+            "返回 Output 模型",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})', "return Output(url=url)"
+            ),
+        ),
+        (
+            # 裸 dict 返回同样过不了 core 的运行期信封检查。
+            "返回裸 dict",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})', "return {'url': url}"
+            ),
+        ),
+        (
+            # 常量返回（如返回字符串）也是字面量。
+            "返回常量",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})', 'return "ok"'
+            ),
+        ),
+        (
+            # 中途分支返回 Output：任一 return 是模型返回都要拦。
+            "分支返回 Output 模型",
+            _CUSTOM_CODE.replace(
+                '    else:\n        url = "https://www.google.com"\n    return ActionResult(',
+                (
+                    '    else:\n        return Output(url="https://www.google.com")\n'
+                    "    return ActionResult("
+                ),
+            ),
+        ),
     ],
 )
 def test_custom_operation_static_checks_reject_bad_code(label: str, code: str) -> None:
-    """AST 静态检查的负向用例：语法、import、三要素、模块级语句。"""
+    """AST 静态检查的负向用例：语法、import、三要素、模块级语句、返回信封。"""
     spec = {**OPERATION_SPEC, "recipe": "custom", "code": code}
     with pytest.raises(ArtifactError) as caught:
         render_operation_module(spec)
     assert caught.value.path == "code", label
+
+
+@pytest.mark.parametrize(
+    ("label", "code"),
+    [
+        (
+            "间接返回（调用辅助函数）",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})',
+                "return _wrap(url)",
+            ).replace(
+                "async def execute",
+                (
+                    "def _wrap(u: str) -> ActionResult:\n"
+                    "    return ActionResult(ActionOutcome.SUCCESS, {'url': u})\n"
+                    "\n\nasync def execute"
+                ),
+            ),
+        ),
+        (
+            # 失败分支返回 FAILURE 信封：合法。
+            "返回 FAILURE 信封",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})',
+                'return ActionResult(ActionOutcome.FAILURE, {"error": "bad"})',
+            ),
+        ),
+        (
+            # 变量透传：return result（Name 节点），静态不误拦。
+            "变量透传返回",
+            _CUSTOM_CODE.replace(
+                'return ActionResult(ActionOutcome.SUCCESS, {"url": url})',
+                'result = ActionResult(ActionOutcome.SUCCESS, {"url": url})\n    return result',
+            ),
+        ),
+    ],
+)
+def test_custom_operation_return_check_allows_indirect_forms(label: str, code: str) -> None:
+    """返回信封检查不误伤间接返回、FAILURE 分支与变量透传。"""
+    spec = {**OPERATION_SPEC, "recipe": "custom", "code": code}
+    source = render_operation_module(spec)
+    assert "async def execute" in source, label
 
 
 def test_custom_operation_requires_code() -> None:
@@ -1513,6 +1593,8 @@ class _Turns:
 class _TraceFacade:
     def __init__(self) -> None:
         self.turns = _Turns()
+        # _resolve_agent_id 会先按名字换 id（agent-x 不是 32 位），给 agents 面。
+        self.agents = _AgentsListing([("agent-x", "0123456789abcdef0123456789abcdef")])
 
 
 class _TracePorts:
@@ -2191,3 +2273,237 @@ def test_mount_and_unmount_are_in_the_host_command_allow_list() -> None:
     ):
         grants = {key.split("/", 1)[1]: value for key, value in _HOST_COMMAND_GRANTS.items()}
         assert grants[tool] == frozenset({command}), tool
+
+
+# ───────────────────────── room_inspect 与按名字解析 agent_id ─────────────────────────
+#
+# 背景（2026-12-14 真机）：用户让构造 Agent 看「room 成员下的 testagent」，
+# 它没有查房间的工具、拿名字当 agent_id 查轨迹、空列表还不报错。这三个
+# 缺口分别由 room_inspect、名字解析和「查不到如实报错」补齐。
+
+
+class _AgentsListing:
+    """CoreFacade.agents.list()：返回项目里的 Agent（名字 + 32 位 id）。"""
+
+    class _Item:
+        def __init__(self, name: str, agent_id: str) -> None:
+            self.name = name
+            self.agent_id = agent_id
+
+    def __init__(self, agents: list[tuple[str, str]]) -> None:
+        self._items = [self._Item(name, agent_id) for name, agent_id in agents]
+
+    async def list(self) -> _AgentsListing:
+        return self
+
+    @property
+    def items(self) -> list[_AgentsListing._Item]:
+        return self._items
+
+
+class _RoomsManager:
+    """RoomManager 的最小替身：只实现 handle_command(room_get_members)。"""
+
+    def __init__(self, members: list[dict[str, Any]]) -> None:
+        self._members = members
+        self.commands: list[tuple[str, dict[str, Any]]] = []
+
+    async def handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.commands.append((command, payload))
+        if command != "room_get_members":
+            return {"success": False, "data": None, "error": f"unknown: {command}"}
+        return {"success": True, "data": {"members": self._members, "count": len(self._members)}}
+
+
+class _ContextWithRooms(_ContextWithCore):
+    def __init__(self, store: TemplateStore, core_ports: Any, rooms: Any) -> None:
+        super().__init__(store, core_ports)
+        self._rooms = rooms
+
+    def get(self, name: str) -> Any:
+        if name == "room_manager":
+            return self._rooms
+        return super().get(name)
+
+
+class _CorePortsForListing:
+    """带 agents.list 的 Core 端口替身（既有 _CorePorts 只支持 config）。"""
+
+    def __init__(self, agents: list[tuple[str, str]]) -> None:
+        self._facade = SimpleNamespace(agents=_AgentsListing(agents))
+
+    def for_project(self, project_id: str) -> SimpleNamespace:
+        assert project_id, "project_id required"
+        return self._facade
+
+
+_BUILDER_ID = "36ba5d00ecae4cdeb58b301f2ba0b929"
+_TEST_ID = "66b63566d97e4245a12689bf794d6876"
+
+
+@pytest.fixture
+async def unit_with_rooms(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager]]:
+    config = SimpleNamespace(
+        ability=SimpleNamespace(install_root=str(tmp_path / "ability")),
+        persistence=SimpleNamespace(db_path=str(tmp_path / "data" / "subject.db")),
+    )
+    store = TemplateStore(config.persistence.db_path)
+    await store.start()
+    rooms = _RoomsManager(
+        [
+            {
+                "subject": _BUILDER_ID,
+                "subject_type": "agent",
+                "subject_name": "ability-builder",
+            },
+            {
+                "subject": _TEST_ID,
+                "subject_type": "agent",
+                "subject_name": "test-google-url",
+            },
+        ]
+    )
+    ports = _CorePortsForListing([("ability-builder", _BUILDER_ID), ("test-google-url", _TEST_ID)])
+    try:
+        creator = AbilityCreatorUnit(config)
+        await creator.init(_ContextWithRooms(store, ports, rooms))
+        yield creator, CommandContext(CommandSource.CORE, "req-1", None, None), store, rooms
+    finally:
+        await store.stop()
+
+
+async def test_room_inspect_returns_members_with_agent_ids(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """room_inspect：转发 room_get_members，agent 成员补上 agent_id。"""
+    creator, ctx, _, rooms = unit_with_rooms
+    receipt = await creator.handle_command(
+        "ability_creator_room_inspect",
+        {"room_id": "room-1", "caller_project_id": "proj-1"},
+        ctx,
+    )
+    assert receipt["success"], receipt
+    data = receipt["data"]
+    assert data["count"] == 2
+    by_name = {m["subject_name"]: m for m in data["members"]}
+    assert by_name["ability-builder"]["agent_id"] == _BUILDER_ID
+    assert by_name["test-google-url"]["agent_id"] == _TEST_ID
+    # 转发给 RoomManager 的是现成命令，不是自造逻辑。
+    assert rooms.commands[0][0] == "room_get_members"
+
+
+async def test_room_inspect_resolves_name_only_members(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """成员表里存的是名字（非 32 位 id）时也能补上 agent_id。"""
+    creator, ctx, _, _rooms = unit_with_rooms
+    # 前端 joinRoom 传 agent_id，但名字进表也是既有形状；两条路都要兜住。
+    creator._rooms = _RoomsManager(
+        [{"subject": "testagent", "subject_type": "agent", "subject_name": "testagent"}]
+    )
+    creator._core_ports = _CorePortsForListing([("testagent", "fe78877ba73644469fdf51a1797213ea")])
+    receipt = await creator.handle_command(
+        "ability_creator_room_inspect",
+        {"room_id": "room-1", "caller_project_id": "proj-1"},
+        ctx,
+    )
+    assert receipt["success"], receipt
+    member = receipt["data"]["members"][0]
+    assert member["agent_id"] == "fe78877ba73644469fdf51a1797213ea"
+
+
+async def test_room_inspect_requires_room_id(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """room_id 缺席：失败回执带 code，不静默。"""
+    creator, ctx, _, _rooms = unit_with_rooms
+    receipt = await creator.handle_command(
+        "ability_creator_room_inspect", {"caller_project_id": "proj-1"}, ctx
+    )
+    assert receipt["success"] is False
+    assert receipt["code"] == "room_inspect_failed"
+
+
+async def test_room_inspect_reports_room_manager_failure(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """RoomManager 读不到房间：错误原样透传，不伪装成空名单。"""
+    creator, ctx, _, _rooms = unit_with_rooms
+    creator._rooms = _RoomsManager([])
+    creator._rooms.handle_command = AsyncMock(
+        return_value={"success": False, "data": None, "error": "room not found: room-x"}
+    )
+    receipt = await creator.handle_command(
+        "ability_creator_room_inspect",
+        {"room_id": "room-x", "caller_project_id": "proj-1"},
+        ctx,
+    )
+    assert receipt["success"] is False
+    assert "room not found" in receipt["error"]
+    assert receipt["code"] == "room_inspect_failed"
+
+
+async def test_resolve_agent_id_accepts_32_hex_directly(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """32 位十六进制直接放行，不去查 agents 列表。"""
+    creator, _, _, _rooms = unit_with_rooms
+    resolved = await creator._resolve_agent_id("proj-1", _TEST_ID)
+    assert resolved == _TEST_ID
+
+
+async def test_resolve_agent_id_translates_name_to_id(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """名字（testagent）解析成 32 位 id：read_trace 拿名字也能查。"""
+    creator, _, _, _rooms = unit_with_rooms
+    resolved = await creator._resolve_agent_id("proj-1", "test-google-url")
+    assert resolved == _TEST_ID
+
+
+async def test_resolve_agent_id_reports_unknown_name(
+    unit_with_rooms: tuple[AbilityCreatorUnit, CommandContext, TemplateStore, _RoomsManager],
+) -> None:
+    """项目里没有这个名字：抛 CreatorError（agent_not_found），不返回空列表。
+
+    2026-12-14 真机：拿 testagent 名字当 id 查轨迹，turns=[] 还全绿，
+    构造 Agent 被骗去猜「用例还没发」。查不到必须如实报错。
+    """
+    creator, _, _, _rooms = unit_with_rooms
+    with pytest.raises(CreatorError) as caught:
+        await creator._resolve_agent_id("proj-1", "no-such-agent")
+    assert caught.value.code == "agent_not_found"
+    assert "no-such-agent" in caught.value.message
+
+
+async def test_room_inspect_operation_forwards_and_unwraps() -> None:
+    """包内 room_inspect.py：参数转发 + 回执解包（Operation 文件只做转发）。"""
+    module = _load_operation("room_inspect")
+    port = _Port(
+        {
+            "ability_creator_room_inspect": {
+                "success": True,
+                "data": {
+                    "room_id": "room-1",
+                    "members": [
+                        {"subject": _TEST_ID, "subject_type": "agent", "agent_id": _TEST_ID}
+                    ],
+                    "count": 1,
+                },
+            }
+        }
+    )
+    result = await module.execute(_op_call({"room_id": "room-1"}), _op_services(port))
+    assert result.outcome.value == "success"
+    assert result.data["room_id"] == "room-1"
+    assert result.data["count"] == 1
+
+
+async def test_room_inspect_is_in_the_host_command_allow_list() -> None:
+    """room_inspect 只允许派发 ability_creator_room_inspect 一个宿主命令。"""
+    from ghrah.subject.core_cluster.registry import _HOST_COMMAND_GRANTS
+
+    grants = {key.split("/", 1)[1]: value for key, value in _HOST_COMMAND_GRANTS.items()}
+    assert grants["room_inspect"] == frozenset({"ability_creator_room_inspect"})

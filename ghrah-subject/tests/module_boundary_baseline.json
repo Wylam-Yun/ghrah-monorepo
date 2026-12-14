@@ -43,6 +43,7 @@
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/install_package.py::ghrah.types.results": 1,
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/instantiate_agent.py::ghrah.types.results": 1,
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/read_trace.py::ghrah.types.results": 1,
+    "src/ghrah/subject/shipped_abilities/ability_creator/operations/room_inspect.py::ghrah.types.results": 1,
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/recreate_agent.py::ghrah.types.results": 1,
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/save_template.py::ghrah.types.results": 1,
     "src/ghrah/subject/shipped_abilities/ability_creator/operations/update_template.py::ghrah.types.results": 1,

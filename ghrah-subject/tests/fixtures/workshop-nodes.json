@@ -89,22 +89,26 @@
       "skillSection": "## 节点 5 环境测试",
       "tools": [
         "read_trace",
+        "room_inspect",
         "update_template",
         "recreate_agent"
       ],
       "branchTools": {
         "skill": [
           "read_trace",
+          "room_inspect",
           "update_template",
           "recreate_agent"
         ],
         "operation": [
           "read_trace",
+          "room_inspect",
           "update_template",
           "recreate_agent"
         ],
         "agent_template": [
           "read_trace",
+          "room_inspect",
           "update_template",
           "recreate_agent"
         ]

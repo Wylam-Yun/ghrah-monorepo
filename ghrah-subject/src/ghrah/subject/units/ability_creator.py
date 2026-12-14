@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from ghrah.subject.runtime.service_keys import (
     CORE_PORT_SERVICE,
     OBSERVER_ENDPOINT,
     PROJECT_MANAGER,
+    ROOM_MANAGER,
     TEMPLATE_STORE,
 )
 from ghrah.subject.template_store.service import AgentTemplateService
@@ -56,6 +58,7 @@ ABILITY_CREATOR_COMMANDS: frozenset[str] = frozenset(
         "ability_creator_package_build",
         "ability_creator_package_install",
         "ability_creator_trace_read",
+        "ability_creator_room_inspect",
         "agent_template_create",
         "agent_template_update",
     }
@@ -83,6 +86,11 @@ def _fail(message: str, code: str) -> dict[str, Any]:
     return {"success": False, "data": None, "error": message, "code": code}
 
 
+#: 稳定 agent_id 的形状：32 位十六进制。名字（testagent、test-google-url）
+#: 一律不匹配，走按名字解析。
+_AGENT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
 def _endpoint_names(config: Any) -> list[str]:
     """实例里已登记的模型端点名（原样，区分大小写）。"""
     path = getattr(config, "agentconf_db_path", None)
@@ -105,6 +113,7 @@ class AbilityCreatorUnit(SubjectUnit):
         self._catalog: Any | None = None
         self._core_ports: Any | None = None
         self._projects: Any | None = None
+        self._rooms: Any | None = None
         install_root = getattr(getattr(config, "ability", None), "install_root", None)
         data_dir = Path(getattr(getattr(config, "persistence", None), "db_path", "")).parent
         self._draft_root = data_dir / "ability-creator" if data_dir.name else Path()
@@ -142,6 +151,10 @@ class AbilityCreatorUnit(SubjectUnit):
         self._catalog = ctx.get(CORE_CATALOG_SERVICE.name)
         self._core_ports = ctx.get(CORE_PORT_SERVICE.name)
         self._projects = ctx.get(PROJECT_MANAGER.name)
+        # ROOM_MANAGER 不进 requires（自组装流水线里本单元排在 room 单元之前，
+        # 硬依赖会卡住整条装配线）：初始化时顺手取，取不到留 None，用的时候
+        # 再从上下文取一次。
+        self._rooms = ctx.get(ROOM_MANAGER.name)
         self._service = CreatorService(draft_root=self._draft_root, install_root=self._install_root)
         endpoint = ctx.get(OBSERVER_ENDPOINT.name)
         if endpoint is not None:
@@ -159,6 +172,7 @@ class AbilityCreatorUnit(SubjectUnit):
         self._templates = None
         self._catalog = None
         self._core_ports = None
+        self._rooms = None
         self._ctx = None
 
     async def _endpoint_of(self, project_id: str, agent_id: str) -> str | None:
@@ -192,6 +206,8 @@ class AbilityCreatorUnit(SubjectUnit):
             return await self._update_template(payload)
         if command == "ability_creator_trace_read":
             return await self._read_trace(payload)
+        if command == "ability_creator_room_inspect":
+            return await self._room_inspect(payload)
         if command not in _DRAFT_COMMANDS:
             return _fail(f"unknown command: {command}", "unknown_command")
         handlers: dict[str, Any] = {
@@ -363,8 +379,8 @@ class AbilityCreatorUnit(SubjectUnit):
         if self._core_ports is None or self._projects is None:
             return _fail("ability creator has not been initialized", "not_initialized")
         project_id = str(payload.get("caller_project_id") or "")
-        agent_id = str(payload.get("agent_id") or "")
-        if not project_id or not agent_id:
+        agent_ref = str(payload.get("agent_id") or "")
+        if not project_id or not agent_ref:
             return _fail("agent_id 必填", "trace_read_failed")
         try:
             limit = int(payload.get("limit") or 5)
@@ -386,6 +402,13 @@ class AbilityCreatorUnit(SubjectUnit):
             if callable(remember):
                 remember(project_id, locator)
             port = self._core_ports.for_project(project_id)
+            # 名字（非 32 位 id）先解析成稳定 id；换不到如实报错——空列表会把
+            # 「Agent 不存在」伪装成「没有轨迹」（2026-12-14 真机教训）。
+            # 解析放在端口构造之后：按名字换 id 走同一个项目端口。
+            try:
+                agent_id = await self._resolve_agent_id(project_id, agent_ref)
+            except CreatorError as error:
+                return _fail(error.message, "trace_read_failed")
             turn_id = payload.get("turn_id")
             if turn_id is None:
                 view = await port.turns.list(agent_id=agent_id, limit=limit)
@@ -399,6 +422,96 @@ class AbilityCreatorUnit(SubjectUnit):
         except Exception as error:  # noqa: BLE001 - 读轨迹是诊断面，任何失败都如实回报
             logger.warning("ability creator: 读取轨迹失败", exc_info=True)
             return _fail(str(error), "trace_read_failed")
+
+    async def _resolve_agent_id(self, project_id: str, agent_ref: str) -> str:
+        """把调用方给的 Agent 标识解析成轨迹库认的稳定 agent_id。
+
+        轨迹库按 32 位 agent_id 存储；构造 Agent 手里通常只有名字（如
+        ``test-google-url`` 或 ``testagent``）。名字不是 32 位十六进制时，
+        经 Core 的 agents 列表按名字换 id；换不到时如实抛错——返回空列表
+        会把「Agent 不存在」伪装成「没有轨迹」，构造 Agent 就被骗了
+        （2026-12-14 真机：拿 ``testagent`` 名字当 id 查，turns 为空还全绿）。
+
+        Raises:
+            CreatorError: 名字在项目里找不到对应 Agent。
+        """
+        ref = agent_ref.strip()
+        if _AGENT_ID_PATTERN.fullmatch(ref):
+            return ref
+        if self._core_ports is None:
+            raise CreatorError("agent_not_found", f"项目里没有名为 {ref!r} 的 Agent")
+        try:
+            facade = self._core_ports.for_project(project_id)
+            listing = await facade.agents.list()
+        except Exception as error:  # noqa: BLE001 - 解析失败按找不到处理
+            logger.warning("ability creator: 列项目 Agent 失败", exc_info=True)
+            raise CreatorError(
+                "agent_not_found", f"按名字 {ref!r} 解析 Agent 失败: {error}"
+            ) from error
+        for item in getattr(listing, "items", []) or []:
+            if getattr(item, "name", "") == ref:
+                agent_id = getattr(item, "agent_id", "")
+                if agent_id:
+                    return str(agent_id)
+        raise CreatorError(
+            "agent_not_found",
+            f"项目里没有名为 {ref!r} 的 Agent。先核对名字（大小写、前缀），或用 32 位 agent_id。",
+        )
+
+    async def _room_inspect(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """给构造 Agent 的「看房间」读面：列房间成员，把名字换成 agent_id。
+
+        构造 Agent 此前没有任何工具能看见 Room（12-14 真机：用户说「room
+        成员下不是有 testagent 吗」，它既进不了房也没有成员名单可查）。
+        这里转发 RoomManager 现成的 ``room_get_members``，再把每个 agent
+        成员补上项目里的 agent_id——构造 Agent 拿到的是「名字 + id」对，
+        read_trace 直接可用，不用再猜。
+
+        只读；``room_id`` 必填，项目身份仍取受信的 ``caller_project_id``。
+        """
+        if self._core_ports is None:
+            return _fail("ability creator has not been initialized", "not_initialized")
+        # room_manager 是软依赖：本单元启动早于 room 单元，init 时可能还没就位。
+        rooms = self._rooms
+        if rooms is None and self._ctx is not None:
+            rooms = self._ctx.get(ROOM_MANAGER.name)
+            self._rooms = rooms
+        if rooms is None:
+            return _fail("房间服务尚未就位，请稍后重试", "room_inspect_failed")
+        project_id = str(payload.get("caller_project_id") or "")
+        room_id = str(payload.get("room_id") or "")
+        if not project_id or not room_id:
+            return _fail("room_id 必填", "room_inspect_failed")
+        receipt = await rooms.handle_command(
+            "room_get_members", {"room_id": room_id, "project_id": project_id}
+        )
+        if not isinstance(receipt, dict) or not receipt.get("success"):
+            error = receipt.get("error") if isinstance(receipt, dict) else None
+            return _fail(f"读取房间成员失败: {error or room_id}", "room_inspect_failed")
+        members = (receipt.get("data") or {}).get("members") or []
+        # 名字 → agent_id 对照表：一次拉齐，供下面补 id。
+        id_by_name: dict[str, str] = {}
+        try:
+            facade = self._core_ports.for_project(project_id)
+            listing = await facade.agents.list()
+            for item in getattr(listing, "items", []) or []:
+                name = getattr(item, "name", "")
+                agent_id = getattr(item, "agent_id", "")
+                if name and agent_id:
+                    id_by_name[str(name)] = str(agent_id)
+        except Exception:  # noqa: BLE001 - 名单换不到 id 时只回名字，不整单失败
+            logger.warning("ability creator: 列项目 Agent 失败（room_inspect）", exc_info=True)
+        resolved: list[dict[str, Any]] = []
+        for member in members:
+            row = dict(member)
+            if row.get("subject_type") == "agent":
+                subject = str(row.get("subject") or "")
+                if _AGENT_ID_PATTERN.fullmatch(subject):
+                    row["agent_id"] = subject
+                else:
+                    row["agent_id"] = id_by_name.get(subject, "")
+            resolved.append(row)
+        return _ok({"room_id": room_id, "members": resolved, "count": len(resolved)})
 
 
 #: 节点文本截断阈值（字符数）；超过即截断并在节点上打 ``truncated`` 标记。
