@@ -31,21 +31,7 @@ from pathlib import Path
 import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
-_PROMPT_SOURCE = _ROOT / "src/ghrah/subject/shipped_abilities/builder_template.py"
-
-
-def _builder_system_prompt() -> str:
-    """从出厂数据模块取 System Prompt 全文（不走文件读，走真实常量）。"""
-    import re
-
-    source = _PROMPT_SOURCE.read_text(encoding="utf-8")
-    match = re.search(
-        r'BUILDER_SYSTEM_PROMPT = """\\\n(.*?)"""\n',
-        source,
-        re.DOTALL,
-    )
-    assert match, "builder_template.py 里找不到 BUILDER_SYSTEM_PROMPT 三引号常量"
-    return match.group(1)
+_PROMPT_SOURCE = _ROOT / "src/ghrah/subject/shipped_abilities/builder_prompt.md"
 
 
 _FIXTURE_PATH = _ROOT / "tests/fixtures/workshop-nodes.json"
@@ -55,7 +41,7 @@ _EXPECTED_KEYS = ["requirements", "spec", "generation", "review", "testing", "de
 
 @pytest.fixture(scope="module")
 def skill_text() -> str:
-    return _builder_system_prompt()
+    return _PROMPT_SOURCE.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")

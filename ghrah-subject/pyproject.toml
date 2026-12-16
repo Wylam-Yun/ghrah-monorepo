@@ -42,6 +42,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ghrah"]
+artifacts = ["src/ghrah/subject/shipped_abilities/builder_prompt.md"]
 
 [dependency-groups]
 dev = [
