@@ -70,12 +70,35 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _default_llm_endpoint() -> str | None:
+    """agentconf 端点目录里第一个 LLM 端点名（agentconf 不可用时 None）。
+
+    模板端点出厂留空会被装配层拒绝（``model.endpoint_name is required``），
+    平台没有实例级默认端点兜底；ensure 时写入目录里的第一个 LLM 端点，
+    与旧前端「端点目录取第一个」的决策等价，用户建 Agent 前仍可改模板。
+    """
+    from agentconf import AgentsConfig
+
+    from ghrah.subject.config import SubjectConfig
+
+    db_path = SubjectConfig.from_env().agentconf_db_path
+    try:
+        cfg = AgentsConfig(db_path) if db_path else AgentsConfig()
+        rows = cfg.list_model_endpoints(model_type="llm")
+        return rows[0].name if rows else None
+    except Exception:  # noqa: BLE001 — 端点目录读不到不阻断种入
+        logger.warning("builder template: agentconf 端点目录不可读，模板端点留空")
+        return None
+
+
 async def ensure_builder_template(service: AgentTemplateService) -> None:
     """启动期把构造模板的出厂拷贝种入模板库（纯种入，不覆盖既有修订）。
 
     出厂数据在 ``shipped_abilities/builder_template.py``；库里有该身份的
     未归档最新版时视为已出生，什么都不做——出生后模板归实例所有，源码
-    升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。种入失败记诊断
+    升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。种入时把
+    ``model.endpoint_name`` 补成 agentconf 目录里的第一个 LLM 端点
+    （装配层要求端点必填，且平台无默认端点兜底）。种入失败记诊断
     错误并继续启动，不阻断 Subject。
     """
     from ghrah.subject.shipped_abilities.builder_template import (
@@ -91,11 +114,21 @@ async def ensure_builder_template(service: AgentTemplateService) -> None:
         )
         if listing:
             return
-        record = await service.create(builder_template_create_payload())
+        payload = builder_template_create_payload()
+        endpoint = _default_llm_endpoint()
+        if endpoint:
+            payload["model"] = {"endpoint_name": endpoint}
+        else:
+            logger.warning(
+                "builder template: agentconf 无 LLM 端点，模板端点留空"
+                "（建 Agent 前需先在「模型与 MCP」配置端点）"
+            )
+        record = await service.create(payload)
         logger.info(
-            "builder template seeded (%s, revision %s)",
+            "builder template seeded (%s, revision %s, endpoint=%s)",
             record.template_id,
             record.revision,
+            endpoint,
         )
     except Exception:  # noqa: BLE001 — 种入失败不阻断模板管理面
         logger.exception("builder template seed failed")

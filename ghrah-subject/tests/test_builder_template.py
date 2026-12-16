@@ -38,8 +38,11 @@ async def test_seed_creates_builder_template(service: AgentTemplateService) -> N
     config = rows[0].config()
     assert config.prompt.system_prompt == BUILDER_SYSTEM_PROMPT
     assert len(config.available_members) == len(BUILDER_MEMBERS)
-    # 端点出厂留空：由实例在建 Agent 时决策，不写死在模板里。
-    assert config.model.endpoint_name is None
+    # 端点由 ensure 补：agentconf 目录里有 LLM 端点就写入（装配层要求必填，
+    # 平台无默认端点兜底）；测试环境无 agentconf 端点时保持留空。
+    from ghrah.subject.units.agent_template_control import _default_llm_endpoint
+
+    assert config.model.endpoint_name == _default_llm_endpoint()
     # 控制成员必在（缺一 Agent 无法收尾轮次）。
     members = {m.member for m in config.available_members}
     assert "ghrah.core.conversation" in members
