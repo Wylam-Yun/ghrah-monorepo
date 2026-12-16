@@ -286,9 +286,24 @@ class AgentCheckEngine:
         raise QualityBudgetExceededError(f"轮次超预算（上限 {budget.max_turns}）")
 
     async def _generate(self, messages: list[ChatMessage]) -> Any:
-        """调用一次模型，把非本模块异常统一成引擎失败。"""
+        """调用一次模型，把非本模块异常统一成引擎失败。
+
+        优先走流式：网关对非流式长生成有 ~60s 等待上限，质检轮次必超；
+        适配器未实现 stream 时回退非流式。
+        """
 
         try:
+            stream = getattr(self._llm, "stream", None)
+            if stream is not None:
+                final = None
+                try:
+                    async for event in stream(messages):
+                        if event.response is not None:
+                            final = event.response
+                except NotImplementedError:
+                    final = None  # 适配器声明不支持流式，回退非流式
+                if final is not None:
+                    return final
             return await self._llm.generate(messages)
         except QualityCheckError:
             raise

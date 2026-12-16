@@ -411,3 +411,180 @@ class TestVideoBlockProjection:
         result = fmt._format_messages([ChatMessage.user(text_or_blocks=[video])])
         assert isinstance(result[0]["content"], str)
         assert "视频附件" in result[0]["content"]
+
+
+class FakeChunkStream:
+    """chat.completions 流式假句柄：吐 dict 形状的分块，记录关闭。"""
+
+    def __init__(self, chunks: list[dict[str, Any]], error: Exception | None = None) -> None:
+        self.chunks = chunks
+        self.error = error
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+        if self.error:
+            raise self.error
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _stream_chunks() -> list[dict[str, Any]]:
+    return [
+        {
+            "model": "glm-5.3",
+            "choices": [
+                {"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": None}
+            ],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [{"index": 0, "delta": {"content": "Hel"}, "finish_reason": None}],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": None}],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"name": "read", "arguments": ""},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '{"path":'}}
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{"index": 0, "function": {"arguments": '"x"}'}}]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        },
+        {
+            "model": "glm-5.3",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 7,
+                "total_tokens": 27,
+                "prompt_tokens_details": {"cached_tokens": 5},
+            },
+        },
+    ]
+
+
+def _stream_format(chunks: list[dict[str, Any]], error: Exception | None = None):
+    fmt = OpenAIFormat(model="glm-5.3")
+    stream = FakeChunkStream(chunks, error)
+    fmt._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=stream)))
+    )
+    return fmt, stream
+
+
+class TestOpenAIFormatStream:
+    async def test_stream_deltas_and_complete_final_response(self) -> None:
+        fmt, stream = _stream_format(_stream_chunks())
+        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+
+        assert fmt._client.chat.completions.create.call_args.kwargs["stream"] is True
+        assert stream.closed
+
+        assert isinstance(events[0].block, ReasoningBlock)
+        assert isinstance(events[1].block, TextBlock)
+        assert isinstance(events[2].block, TextBlock)
+        chunk_blocks = [e.block for e in events if isinstance(e.block, type(events[3].block))]
+        assert "".join(b.arguments_chunk for b in chunk_blocks) == '{"path":"x"}'
+
+        final = events[-1].response
+        assert final is not None
+        assert final.text == "Hello"
+        assert final.reasoning == "think"
+        assert final.tool_calls[0].id == "call_1"
+        assert final.tool_calls[0].name == "read"
+        assert final.tool_calls[0].arguments == {"path": "x"}
+        assert final.token_usage is not None
+        assert final.token_usage.input_tokens == 20
+        assert final.token_usage.output_tokens == 7
+        assert final.token_usage.cache_read_tokens == 5
+        assert final.response_metadata["finish_reason"] == "tool_calls"
+
+    async def test_stream_plain_text_without_tools(self) -> None:
+        chunks = [
+            {"model": "m", "choices": [{"delta": {"content": "pong"}, "finish_reason": None}]},
+            {"model": "m", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {
+                "model": "m",
+                "choices": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ]
+        fmt, stream = _stream_format(chunks)
+        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+        final = events[-1].response
+        assert final is not None
+        assert final.text == "pong"
+        assert final.tool_calls == []
+        assert final.token_usage is not None
+        assert final.token_usage.total_tokens == 2
+        assert stream.closed
+
+    async def test_stream_empty_content_yields_blank_text(self) -> None:
+        chunks = [{"model": "m", "choices": [{"delta": {}, "finish_reason": "stop"}]}]
+        fmt, stream = _stream_format(chunks)
+        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+        final = events[-1].response
+        assert final is not None
+        assert final.text == ""
+        assert stream.closed
+
+    async def test_stream_transport_error_raises_llm_error_and_closes(self) -> None:
+        fmt, stream = _stream_format([], error=RuntimeError("transport"))
+        from ghrah.llm.errors import LLMError
+
+        with pytest.raises(LLMError):
+            _ = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+        assert stream.closed
+
+    async def test_stream_cancelled_propagates_and_closes(self) -> None:
+        import asyncio as _asyncio
+
+        fmt, stream = _stream_format([], error=_asyncio.CancelledError())
+        with pytest.raises(_asyncio.CancelledError):
+            _ = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+        assert stream.closed

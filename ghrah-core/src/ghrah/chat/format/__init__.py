@@ -153,7 +153,10 @@ class ChatFormat(ABC):
         """已知 SDK 参数直接传入，其余厂商扩展通过 extra_body 无损传递。"""
         params = dict(self._extra_params if extra_params is None else extra_params)
         params.update(explicit)
-        if params.get("stream"):
+        # chat.completions 流式由 OpenAIFormat.stream 原生支持（stream=True 是
+        # 它传入的显式参数）；守卫只拦「调用方经 extra_params 偷渡流式」走
+        # 非流式 generate 的错用。Responses 适配器不传 stream，守卫保持原语义。
+        if params.get("stream") and "stream" not in explicit:
             raise ValueError("stream=True is unsupported by this adapter; use Responses.stream")
         accepted = inspect.signature(create).parameters
         # 接受任意关键字参数的包装调用方自行处理字段；显式 SDK 签名按字段分流。
