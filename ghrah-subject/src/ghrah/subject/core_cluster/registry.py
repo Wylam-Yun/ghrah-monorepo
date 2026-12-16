@@ -76,8 +76,8 @@ _PROJECT_AGENT_MANAGE_HOST_COMMAND_GRANTS: dict[str, frozenset[str]] = {
 # ability_creator：包全名与版本号（与 shipped_abilities/ability_creator/ability.yaml 一致）。
 # 命名空间是 local 而不是 ghrah：ghrah 命名空间只属于内置包，准入层不给该命名空间下的
 # 外部 Python 包登记后端，放在那里调用时会被拒。
-ABILITY_CREATOR_PACKAGE = "local.ability_creator"
-ABILITY_CREATOR_VERSION = "0.10.0"
+ABILITY_CREATOR_PACKAGE = "ghrah.ability_creator"
+ABILITY_CREATOR_VERSION = "0.11.0"
 
 
 def _versioned_instance_id(package: str, version: str) -> str:

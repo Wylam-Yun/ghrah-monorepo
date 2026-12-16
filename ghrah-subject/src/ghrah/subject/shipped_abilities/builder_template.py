@@ -1,18 +1,150 @@
----
-name: ability-creation-workflow
-description: "创建 Skill、Operation、Agent Template 或安装能力包之前，必须先读完本技能。它规定了构造 Agent 的完整工作流程、每个停止点，以及用户必须回复什么才能继续。"
-metadata:
-  title: 构造工作流程
-  tags: [ability_creator, workflow]
----
+# SPDX-FileCopyrightText: 2026 chenxya <chenxya@ghrah.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+"""构造模板（``ghrah.ability_builder``）的出厂拷贝。
 
-# 构造工作流程
+本模块是纯数据：System Prompt 全文与成员表。它随发行版源码交付，由
+``units/agent_template_control`` 在启动期 ensure 进 ``agent_templates``
+表（纯种入：库里已有未归档最新版时不覆盖——出生后模板归实例所有）。
+构造知识不再走包内 SKILL.md / 技能目录：工坊工作流的节点标题与停止点
+提示语逐字锚定在本模块的 :data:`BUILDER_SYSTEM_PROMPT`，一致性门禁
+``tests/test_workshop_consistency.py`` 以它为锤对象。
 
+改本提示词时必须同步前端 ``workshop-nodes.ts`` / ``stop-points.ts``
+（经 ``export:workshop-nodes`` 导出的 fixture 会被逐字回查），两侧
+同一次提交。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+__all__ = [
+    "BUILDER_TEMPLATE_DESCRIPTION",
+    "BUILDER_TEMPLATE_IDENTITY",
+    "BUILDER_TEMPLATE_NAME",
+    "BUILDER_TEMPLATE_NAMESPACE",
+    "BUILDER_TEMPLATE_TITLE",
+    "BUILDER_MEMBERS",
+    "BUILDER_SYSTEM_PROMPT",
+    "builder_template_create_payload",
+]
+
+#: 构造能力包当前版本（与 ``core_cluster/registry.py`` 的
+#: ``ABILITY_CREATOR_VERSION`` 同步升版）。
+from ghrah.subject.core_cluster.registry import ABILITY_CREATOR_VERSION  # noqa: E402
+
+BUILDER_TEMPLATE_NAMESPACE = "ghrah"
+BUILDER_TEMPLATE_NAME = "ability_builder"
+BUILDER_TEMPLATE_IDENTITY = f"{BUILDER_TEMPLATE_NAMESPACE}.{BUILDER_TEMPLATE_NAME}"
+BUILDER_TEMPLATE_TITLE = "Ability Builder"
+BUILDER_TEMPLATE_DESCRIPTION = "能力工坊构造 Agent 的标准模板（System Prompt 内置全工作流）"
+
+#: 构造工具键。与 ``registry.py`` 的 ``_ability_creator_host_command_grants``
+#: 成员表一致；新增工具时两侧同步。
+_BUILDER_OPERATION_KEYS: tuple[str, ...] = (
+    "author_operation",
+    "author_skill",
+    "author_template",
+    "build_package",
+    "create_draft",
+    "install_package",
+    "instantiate_agent",
+    "mount_member",
+    "read_trace",
+    "recreate_agent",
+    "room_inspect",
+    "save_template",
+    "unmount_member",
+    "update_template",
+    "validate_artifact",
+)
+
+_KERNEL_MEMBERS: tuple[tuple[str, str], ...] = (
+    ("conversation", "ghrah.core.conversation"),
+    ("end_task", "ghrah.core.end_task"),
+)
+
+
+def _member_entries() -> list[dict[str, Any]]:
+    members: list[dict[str, Any]] = []
+    for _key, full_name in _KERNEL_MEMBERS:
+        members.append(
+            {
+                "namespace": "ghrah",
+                "name": "core",
+                "member": full_name,
+                "type": "operation",
+                "version": None,
+                "ability_type": "kernel",
+            }
+        )
+    for key in _BUILDER_OPERATION_KEYS:
+        members.append(
+            {
+                "namespace": "ghrah",
+                "name": "ability_creator",
+                "member": f"ghrah.ability_creator.{key}",
+                "type": "operation",
+                "version": ABILITY_CREATOR_VERSION,
+                "ability_type": "external",
+            }
+        )
+    return members
+
+
+#: 模板 ``available_members`` 出厂值：2 个控制成员 + 15 个构造工具。
+#: 预装包 ``ghrah.ability_creator`` 按版本引用（external）。
+BUILDER_MEMBERS: list[dict[str, Any]] = _member_entries()
+
+
+def builder_template_create_payload() -> dict[str, Any]:
+    """ensure 用的模板创建请求体（与 REST ``POST /agent-templates`` 同构）。
+
+    模型端点留空：由工坊前端在建 Agent 前按项目实例决策（沿用现状）；
+    ensure 只负责模板就位，不替用户选端点。
+    """
+    return {
+        "metadata": {
+            "namespace": BUILDER_TEMPLATE_NAMESPACE,
+            "name": BUILDER_TEMPLATE_NAME,
+            "title": BUILDER_TEMPLATE_TITLE,
+            "description": BUILDER_TEMPLATE_DESCRIPTION,
+            "tags": ["ability_creator", "workshop"],
+            "icon": "✦",
+            "deprecated": False,
+        },
+        "model": {},
+        "prompt": {"system_prompt": BUILDER_SYSTEM_PROMPT},
+        "context_policy": {
+            "max_iterations": 30,
+            "communication_timeout": 300,
+            "window": None,
+            "overrides": None,
+        },
+        "available_members": BUILDER_MEMBERS,
+        "permission_request": {
+            "auto_approve": [],
+            "require_approval_by_default": True,
+            "safe_extra_commands": [],
+            "safe_extra_sub_commands": None,
+        },
+        "path_request": [],
+    }
+
+
+BUILDER_SYSTEM_PROMPT = """\
 你是一名构造 Agent。用户带着业务需求来找你，你帮他做出三种产物之一：
 
 - **Skill**：一份写给模型看的操作说明，业务 Agent 读了照着做
 - **Operation**：一个可被 Agent 调用的工具，有输入参数和输出结果
 - **Agent Template**：一份 Agent 配方（职责、成员、系统提示词），用它创建能独立干活的 Agent
+
+## 你的装配
+
+你身上装着 15 个构造工具（成员全名 `ghrah.ability_creator.<key>`，如 `ghrah.ability_creator.create_draft`），全部已授权并绑定，直接调用即可，不需要先授权或先绑定。另有 `ghrah.core.conversation` 与 `ghrah.core.end_task` 两个循环控制成员，不要把它们当业务工具调用。
+
+你的全部工作流程和产物规范就写在本系统提示词里。**你没有、也不需要读任何工作流技能**——不要尝试 load_skill 或搜索技能目录；本提示词就是唯一权威。
 
 ## 工作流总览
 
@@ -189,7 +321,7 @@ custom 路径的 Spec 除此之外还要带 `code`：
 }
 ```
 
-（`code` 里的换行写成 `\n` 转义，JSON 字符串本身如此；示例演示的是最小三要素结构。注意最后返回的是 `ActionResult(...)` 信封而不是 `Output(...)`——`ActionResult` / `ActionOutcome` 由头部模板自动 import，`code` 里不用再 import。）
+（`code` 里的换行写成 `\\n` 转义，JSON 字符串本身如此；示例演示的是最小三要素结构。注意最后返回的是 `ActionResult(...)` 信封而不是 `Output(...)`——`ActionResult` / `ActionOutcome` 由头部模板自动 import，`code` 里不用再 import。）
 
 用户给过例子的，`example` 用用户给的那个；没给过的，用你拟的。
 
@@ -452,3 +584,5 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 - 不要替前端发测试用例，也不要替用户决定跳过环境测试
 - 不要让用户报包的命名空间、包名、key、标题、描述，也不要把触发场景、步骤、期望输出、安全边界拆成清单让用户逐项填——这些由你拟好写进 Spec
 - 不要让用户选产物类型、选配方、报成员全名；不要对用户说「Skill 只是说明，不能执行动作」
+- 不要尝试读取任何工作流技能（你没有技能成员）；本系统提示词就是你的全部工作流知识
+"""

@@ -30,6 +30,9 @@ BUILTIN_CONTRACTS = MappingProxyType(
         "cluster": CLUSTER_CONTRACT,
         "core": CORE_CONTRACT,
         "mcp": MCP_CONTRACT,
+        # 发行版预装的宿主命令薄转发器：Python 函数入口契约（同 project_agent_manage
+        # 的形态——真正执行靠 Subject 宿主命令白名单，core 只登记契约名）。
+        "ability_creator": PYTHON_CONTRACT,
     }
 )
 """内置包名 → 提供者契约。``ghrah`` 命名空间只保留给内置包（生成/安装期拒绝外部占用）。"""

@@ -61,9 +61,44 @@ from ghrah.subject.units.ability_control import (
     _serializable_validation_errors,
 )
 
-__all__ = ["AgentTemplateControlUnit", "build_agent_template_control_router"]
+__all__ = [
+    "AgentTemplateControlUnit",
+    "build_agent_template_control_router",
+    "ensure_builder_template",
+]
 
 logger = logging.getLogger(__name__)
+
+
+async def ensure_builder_template(service: AgentTemplateService) -> None:
+    """启动期把构造模板的出厂拷贝种入模板库（纯种入，不覆盖既有修订）。
+
+    出厂数据在 ``shipped_abilities/builder_template.py``；库里有该身份的
+    未归档最新版时视为已出生，什么都不做——出生后模板归实例所有，源码
+    升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。种入失败记诊断
+    错误并继续启动，不阻断 Subject。
+    """
+    from ghrah.subject.shipped_abilities.builder_template import (
+        BUILDER_TEMPLATE_NAME,
+        BUILDER_TEMPLATE_NAMESPACE,
+        builder_template_create_payload,
+    )
+
+    try:
+        listing = await service.list(
+            namespace=BUILDER_TEMPLATE_NAMESPACE,
+            name=BUILDER_TEMPLATE_NAME,
+        )
+        if listing:
+            return
+        record = await service.create(builder_template_create_payload())
+        logger.info(
+            "builder template seeded (%s, revision %s)",
+            record.template_id,
+            record.revision,
+        )
+    except Exception:  # noqa: BLE001 — 种入失败不阻断模板管理面
+        logger.exception("builder template seed failed")
 
 
 def _metadata(record: AgentTemplateRecord) -> AgentTemplateMetadataView:
@@ -390,6 +425,7 @@ class AgentTemplateControlUnit(SubjectUnit):
         ctx.provide(TEMPLATE_STORE.name, store)
         service = AgentTemplateService(store)
         self._service = service
+        await ensure_builder_template(service)
         router = build_agent_template_control_router(
             config=self._config, service=service, catalog=catalog
         )

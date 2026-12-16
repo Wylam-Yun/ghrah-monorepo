@@ -463,15 +463,6 @@ export default {
       joinFailed: "Failed to add the builder agent to the room.",
       projectVersion: "Project version is unavailable.",
       agentNameRequired: "Enter the new agent name first.",
-      noEndpoint:
-        "No LLM endpoint is configured in this instance, so the builder agent cannot be created. Add one under Models & MCP first, then retry.",
-    },
-    builderEndpoint: {
-      existing: "Builder endpoint: {endpoint} (from the existing builder template).",
-      fromAgent:
-        "Builder endpoint: {endpoint} — copied from the template model configuration agent {agent} was created with.",
-      single: "Builder endpoint: {endpoint} — the only LLM endpoint configured in this instance.",
-      first: "Builder endpoint: {endpoint} — the first of {count} configured LLM endpoints.",
     },
     spec: {
       title: "Spec document",

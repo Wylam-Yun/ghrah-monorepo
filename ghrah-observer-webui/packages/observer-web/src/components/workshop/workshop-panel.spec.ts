@@ -53,6 +53,10 @@ vi.mock("@/components/room/turn-card.vue", () => ({
 }));
 vi.mock("./workshop-api", () => ({
   BUILDER_AGENT_NAME: "ability-builder",
+  BUILDER_TEMPLATE_NAMESPACE: "ghrah",
+  BUILDER_TEMPLATE_NAME: "ability_builder",
+  fetchBuilderTemplate: vi.fn(),
+  createProjectAgent: vi.fn(),
   readDraftFile: vi.fn(),
   writeDraftFile: vi.fn(),
   registerTestTarget: vi.fn(),

@@ -439,15 +439,6 @@ export default {
       joinFailed: "把构造 Agent 加入 Room 失败。",
       projectVersion: "项目版本号不可用。",
       agentNameRequired: "先填写新 Agent 的名字。",
-      noEndpoint:
-        "实例里还没有配置任何 LLM 模型端点，无法创建构造 Agent。请先去「模型与 MCP」添加一个模型端点，再重试。",
-    },
-    builderEndpoint: {
-      existing: "构造 Agent 模型端点：{endpoint}（来自既有构造模板）。",
-      fromAgent:
-        "构造 Agent 模型端点：{endpoint}——复制自 Agent「{agent}」创建时所用模板的模型配置。",
-      single: "构造 Agent 模型端点：{endpoint}——实例里唯一已配置的 LLM 端点。",
-      first: "构造 Agent 模型端点：{endpoint}——已配置 {count} 个 LLM 端点，取了第一个。",
     },
     spec: {
       title: "Spec 文档",

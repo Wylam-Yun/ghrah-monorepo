@@ -101,7 +101,22 @@ CONTROL_MEMBERS = [
     },
 ]
 
-#: 包里应当有的工具；名字变了这里必须跟着变，SKILL.md 同理。
+#: 构造知识已从包内 SKILL.md 迁入构造模板出厂 System Prompt
+#: （shipped_abilities/builder_template.py）。工作流文本断言一律锤它。
+PROMPT_SOURCE = PACKAGE.parent / "builder_template.py"
+
+
+def _builder_prompt() -> str:
+    """取 BUILDER_SYSTEM_PROMPT 常量全文（真实常量，非文件快照）。"""
+    import re as _re
+
+    source = PROMPT_SOURCE.read_text(encoding="utf-8")
+    match = _re.search(r'BUILDER_SYSTEM_PROMPT = """\\\n(.*?)"""\n', source, _re.DOTALL)
+    assert match, "builder_template.py 缺 BUILDER_SYSTEM_PROMPT 常量"
+    return match.group(1)
+
+
+#: 包里应当有的工具；名字变了这里必须跟着变，System Prompt 同理。
 EXPECTED_OPERATIONS = {
     "create_draft",
     "author_skill",
@@ -129,11 +144,15 @@ def _definition() -> dict[str, Any]:
 
 
 def test_package_builds_and_index_is_current() -> None:
-    """严格构建通过，且磁盘上的 members 与声明一致（幂等）。"""
-    check(PACKAGE)
+    """严格构建通过，且磁盘上的 members 与声明一致（幂等）。
+
+    包内置化为 ``ghrah.`` 命名空间：必须按预装通道（``shipped=True``）校验，
+    与 ShippedAbilityUnit 的安装形态一致。
+    """
+    check(PACKAGE, shipped=True)
     definition = _definition()
     assert definition["identity"] == {
-        "namespace": "local",
+        "namespace": "ghrah",
         "name": "ability_creator",
         "version": ABILITY_CREATOR_VERSION,
     }
@@ -163,12 +182,13 @@ def test_every_tool_is_admitted_by_the_runtime_backend_layer() -> None:
         assert admission.contract == PYTHON_CONTRACT
 
 
-def test_package_declares_every_tool_and_the_workflow_skill() -> None:
+def test_package_declares_every_tool_and_no_workflow_skill() -> None:
+    """包瘦身为纯工具集：工作流知识迁入 System Prompt 后不再有 skill 成员。"""
     members = _definition()["members"]
     operations = {m["member"].rsplit(".", 1)[-1] for m in members if m["type"] == "operation"}
     skills = {m["member"].rsplit(".", 1)[-1] for m in members if m["type"] == "skill"}
     assert operations == EXPECTED_OPERATIONS
-    assert skills == {"ability-creation-workflow"}
+    assert skills == set()
 
 
 def test_every_operation_passes_the_install_time_abi_precheck() -> None:
@@ -198,24 +218,20 @@ def test_state_changing_tools_require_human_approval(tool: str) -> None:
     )
 
 
-def test_workflow_skill_states_the_stop_points() -> None:
-    """SKILL.md 必须写清四个停止点和用户要回复的话。"""
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+def test_workflow_prompt_states_the_stop_points() -> None:
+    """构造 System Prompt 必须写清四个停止点和用户要回复的话。"""
+    text = _builder_prompt()
     for reply in ("确认 Spec", "确认安装", "确认保存", "确认创建"):
         assert reply in text
     for tool in EXPECTED_OPERATIONS:
         assert f"`{tool}`" in text
-    frontmatter = text.split("---\n", 2)[1]
-    assert "必须先读完本技能" in frontmatter
+    # 迁移后的身份声明：无技能成员，提示词即唯一权威
+    assert "你没有、也不需要读任何工作流技能" in text
 
 
 def test_skill_text_matches_real_tool_parameters() -> None:
-    """SKILL.md 里点名的参数必须是工具真实接受的参数。"""
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    """System Prompt 里点名的参数必须是工具真实接受的参数。"""
+    text = _builder_prompt()
     operations = PACKAGE / "operations"
     sys.path.insert(0, str(operations))
     try:
@@ -233,7 +249,7 @@ def test_skill_text_matches_real_tool_parameters() -> None:
                 if f"`{name}`" in text
             }
             missing = set(module.Input.model_json_schema().get("required", [])) - documented
-            assert not missing, f"{tool} 的必填参数未写进 SKILL.md: {missing}"
+            assert not missing, f"{tool} 的必填参数未写进 System Prompt: {missing}"
     finally:
         sys.path.remove(str(operations))
 
@@ -536,7 +552,7 @@ def test_allowlist_covers_every_tool_under_the_versioned_instance_id() -> None:
     for tool in EXPECTED_OPERATIONS:
         assert f"{versioned}/{tool}" in ours
         assert ours[f"{versioned}/{tool}"]
-    assert _HOST_COMMAND_GRANTS["local-ability_creator/instantiate_agent"] == {"project_add_agent"}
+    assert _HOST_COMMAND_GRANTS["ghrah-ability_creator/instantiate_agent"] == {"project_add_agent"}
 
 
 def test_existing_package_allowlist_is_untouched() -> None:
@@ -798,9 +814,7 @@ def test_workflow_skill_builds_before_it_validates() -> None:
     2026-12-14 起 SKILL.md 按六节点组织：Skill/Operation 的生成工具链在
     「## 节点 3 生成与校验」的各产物卡里，每卡一张表、build 行先于 validate 行。
     """
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = _builder_prompt()
     for card in ("### Skill 卡", "### Operation 卡"):
         # 节点 3 里的卡；同一标题在节点 2 也出现，取节点 3 那个（最后一个）。
         # 卡的正文边界：卡标题行的行尾之后到下一个标题行（## 或 ###）为止。
@@ -1089,9 +1103,7 @@ def test_workflow_skill_no_longer_makes_the_user_supply_endpoint_or_version() ->
 
     此前两次 bug 都是「代码对了、写给模型看的说明没改」，这条把两者钉在一起。
     """
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = _builder_prompt()
     # 不许再出现「让用户报」的指令
     for banned in (
         "不知道就问用户",
@@ -1099,7 +1111,7 @@ def test_workflow_skill_no_longer_makes_the_user_supply_endpoint_or_version() ->
         "不要替用户决定模型端点",
         "项目当前的版本号（`expected_revision`）",
     ):
-        assert banned not in text, f"技能文本仍在让用户提供：{banned!r}"
+        assert banned not in text, f"提示词文本仍在让用户提供：{banned!r}"
     # 要明确写出新的默认行为
     assert "模型端点不用问" in text
     assert "项目版本号不用问" in text
@@ -1116,9 +1128,7 @@ def test_workflow_skill_has_the_builder_draft_the_spec() -> None:
     构造 Agent 回了一整页要用户填的表（触发场景、步骤、期望输出、安全边界、
     包名、key）。用户要的是直接看到一版 Spec 再改。
     """
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = _builder_prompt()
     # 不许再出现「让用户填」的指令
     for banned in (
         "请补充上面缺的信息，补齐后我起草 Spec",
@@ -1126,7 +1136,7 @@ def test_workflow_skill_has_the_builder_draft_the_spec() -> None:
         "它不是程序，不能执行动作",
         "没选就问一句",
     ):
-        assert banned not in text, f"技能文本仍在让用户逐项提供：{banned!r}"
+        assert banned not in text, f"提示词文本仍在让用户逐项提供：{banned!r}"
     # 要明确写出新的默认行为
     assert "你负责起草，用户负责审阅" in text
     assert "Skill 的步骤里可以调用工具" in text
@@ -1147,9 +1157,7 @@ def test_workflow_skill_drafts_cases_as_test_case_blocks() -> None:
     这里用前端 ``parseTestCaseBlocks`` 的同一段正则去解析 SKILL.md 里的示例，
     保证「工作流教的写法」和「前端能导入的格式」是同一个，而不是各说各的。
     """
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = _builder_prompt()
     # 与前端 workshop-state.ts 的 parseTestCaseBlocks 保持同一写法。
     pattern = re.compile(r"```test-case[^\S\r\n]*\r?\n([\s\S]*?)```")
     blocks = [
@@ -1266,9 +1274,7 @@ def test_workflow_skill_explains_how_to_write_a_member_reference() -> None:
     2026-12-14 起 SKILL.md 按六节点组织：成员引用的字段表移到附录 A，
     起始标记从「成员引用有六个字段」改为「成员引用的六字段」。
     """
-    text = (PACKAGE / "skills" / "ability-creation-workflow" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = _builder_prompt()
     for field in ("namespace", "name", "member", "type", "version", "ability_type"):
         assert (
             f"`{field}`"

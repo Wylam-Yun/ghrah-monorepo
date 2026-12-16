@@ -58,6 +58,10 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# 出厂 System Prompt 全文：三引号常量里的中文长行不可断行（断行即改内容）。
+"src/ghrah/subject/shipped_abilities/builder_template.py" = ["E501"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

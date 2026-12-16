@@ -1,17 +1,17 @@
 format: ghrah.ability-definition
 schema_version: '2'
 identity:
-  namespace: local
+  namespace: ghrah
   name: ability_creator
-  version: 0.10.0
+  version: 0.11.0
 title: Ability Creator
 description: 构造 Agent 用的工具集：按用户确认的 Spec 生成 Skill、Operation 与 Agent Template，校验、构建、安装并登记，最后用模板创建业务 Agent。
 members:
-- namespace: local
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.author_operation
+  member: ghrah.ability_creator.author_operation
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -92,12 +92,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/author_operation.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/author_operation.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.author_skill
+  member: ghrah.ability_creator.author_skill
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -172,12 +172,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/author_skill.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/author_skill.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.author_template
+  member: ghrah.ability_creator.author_template
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -254,12 +254,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/author_template.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/author_template.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.build_package
+  member: ghrah.ability_creator.build_package
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -307,12 +307,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/build_package.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/build_package.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.create_draft
+  member: ghrah.ability_creator.create_draft
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -379,12 +379,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/create_draft.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/create_draft.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.install_package
+  member: ghrah.ability_creator.install_package
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -444,12 +444,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/install_package.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/install_package.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.instantiate_agent
+  member: ghrah.ability_creator.instantiate_agent
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -531,12 +531,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/instantiate_agent.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/instantiate_agent.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.mount_member
+  member: ghrah.ability_creator.mount_member
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -595,12 +595,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/mount_member.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/mount_member.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.read_trace
+  member: ghrah.ability_creator.read_trace
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -672,12 +672,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/read_trace.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/read_trace.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.recreate_agent
+  member: ghrah.ability_creator.recreate_agent
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -749,12 +749,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/recreate_agent.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/recreate_agent.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.room_inspect
+  member: ghrah.ability_creator.room_inspect
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -803,12 +803,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/room_inspect.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/room_inspect.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.save_template
+  member: ghrah.ability_creator.save_template
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -859,12 +859,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/save_template.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/save_template.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.unmount_member
+  member: ghrah.ability_creator.unmount_member
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -919,12 +919,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/unmount_member.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/unmount_member.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.update_template
+  member: ghrah.ability_creator.update_template
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -1019,12 +1019,12 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/update_template.py
-- namespace: local
+    path: ghrah/ability_creator/0.11.0/operations/update_template.py
+- namespace: ghrah
   name: ability_creator
-  member: local.ability_creator.validate_artifact
+  member: ghrah.ability_creator.validate_artifact
   type: operation
-  version: 0.10.0
+  version: 0.11.0
   ability_type: external
   axes:
     visible: true
@@ -1085,24 +1085,4 @@ members:
       on_revoke: drain
       retry: never
     expose: true
-    path: local/ability_creator/0.10.0/operations/validate_artifact.py
-- namespace: local
-  name: ability_creator
-  member: local.ability_creator.ability-creation-workflow
-  type: skill
-  version: 0.10.0
-  ability_type: external
-  axes:
-    visible: true
-    bind: true
-  data:
-    title: 构造工作流程
-    description: 创建 Skill、Operation、Agent Template 或安装能力包之前，必须先读完本技能。它规定了构造 Agent 的完整工作流程、每个停止点，以及用户必须回复什么才能继续。
-    tags:
-    - ability_creator
-    - workflow
-    path: local/ability_creator/0.10.0/skills/ability-creation-workflow/SKILL.md
-    media_type: text/markdown
-    assets: {}
-    references: {}
-    scripts: {}
+    path: ghrah/ability_creator/0.11.0/operations/validate_artifact.py

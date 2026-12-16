@@ -58,10 +58,9 @@ import {
   agentBundleExportPath,
   agentTemplatesApi,
   BUILDER_AGENT_NAME,
-  BuilderEndpointMissingError,
   createProjectAgent,
   downloadWorkshopExport,
-  ensureBuilderTemplate,
+  fetchBuilderTemplate,
   listAgentTurns,
   listProjectAgents,
   packageExportPath,
@@ -69,7 +68,6 @@ import {
   readDraftFile,
   registerTestTarget,
   writeDraftFile,
-  type BuilderModelResolution,
 } from "./workshop-api";
 import {
   WORKSHOP_NODE_KEYS,
@@ -235,8 +233,6 @@ watch(cases, persistCaseBook, { deep: true });
 const downloadBusy = ref(false);
 const actionError = ref("");
 const createConfirmationSent = ref(false);
-/** 构造 Agent 实际使用的模型端点说明（创建结果透明化，会话内保留）。 */
-const builderEndpointNote = ref("");
 
 const builder = computed(() =>
   agents.agentsForProject(props.projectId).find((agent) => agent.agentName === BUILDER_AGENT_NAME),
@@ -666,50 +662,25 @@ async function ensureRoom() {
   }
 }
 
-function endpointNoteText(endpointName: string, resolution: BuilderModelResolution | null): string {
-  if (!resolution) return t("workshop.builderEndpoint.existing", { endpoint: endpointName });
-  if (resolution.source === "existing-agent") {
-    return t("workshop.builderEndpoint.fromAgent", {
-      endpoint: resolution.endpointName,
-      agent: resolution.agentName ?? "",
-    });
-  }
-  if (resolution.source === "single-endpoint") {
-    return t("workshop.builderEndpoint.single", { endpoint: resolution.endpointName });
-  }
-  return t("workshop.builderEndpoint.first", {
-    endpoint: resolution.endpointName,
-    count: resolution.endpointCount ?? 0,
-  });
-}
-
 async function createBuilder() {
   if (creatingBuilder.value) return;
   creatingBuilder.value = true;
   builderError.value = "";
   try {
-    const ensured = await ensureBuilderTemplate(props.projectId);
-    const endpointName = ensured.template.model.endpoint_name ?? "";
-    if (endpointName)
-      builderEndpointNote.value = endpointNoteText(endpointName, ensured.modelResolution);
+    const template = await fetchBuilderTemplate();
     const version = project.value?.version;
     if (version === undefined) throw new Error(t("workshop.errors.projectVersion"));
     await createProjectAgent({
       projectId: props.projectId,
       expectedRevision: version,
       name: BUILDER_AGENT_NAME,
-      templateId: ensured.template.template_id,
-      revision: ensured.template.revision,
+      templateId: template.template_id,
+      revision: template.revision,
       initialBindings: null,
     });
     await observer.listAgents(props.projectId);
   } catch (error) {
-    builderError.value =
-      error instanceof BuilderEndpointMissingError
-        ? t("workshop.errors.noEndpoint")
-        : error instanceof Error
-          ? error.message
-          : String(error);
+    builderError.value = error instanceof Error ? error.message : String(error);
   } finally {
     creatingBuilder.value = false;
   }
@@ -2723,9 +2694,6 @@ onMounted(loadLocalState);
       </p>
       <p v-if="actionError && panelView === 'flow'" class="workshop-error" role="alert">
         {{ actionError }}
-      </p>
-      <p v-if="builderEndpointNote" class="workshop-endpoint-note" role="note">
-        {{ builderEndpointNote }}
       </p>
 
       <template v-if="panelView === 'flow'">
