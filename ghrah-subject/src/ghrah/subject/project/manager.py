@@ -1074,8 +1074,11 @@ class ProjectManager:
                 ) from error
             except Exception as error:  # noqa: BLE001
                 raise StableError("agent_rebuild_failed", str(error)) from error
-            if not result.get("success"):
-                raise StableError("agent_rebuild_failed", str(result.get("error")))
+            # 传输层两种回执形态：port_transport 返回 AgentStartView（成功回执，
+            # 失败抛错，已被上面的 except 折成 StableError）；进程内 registry 句柄
+            # 返回 {success, error} dict。view 模型本身即成功，无 success 字段。
+            if not isinstance(result, dict):
+                result = {"success": True}
 
             # 记录事实跟进：origin 指向新修订；失败只告警（审计字段允许陈旧，
             # 不作为重建结果的一致性边界）。

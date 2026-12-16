@@ -36,6 +36,15 @@ AGENT_NAME = "builder"
 TEMPLATE_ID = "tpl-1"
 
 
+class _ViewReceipt:
+    """模拟 ``AgentStartView``：pydantic 模型，无 ``success``/``get``。"""
+
+    agent_id = "agent-1"
+    name = "builder"
+    recovery_mode = "created"
+    incarnation_id = "inc-1"
+
+
 class _FakeHandle:
     """假句柄：实现 rebuild 路径用到的 ``update_assembly`` 与运行态读取。"""
 
@@ -310,6 +319,33 @@ async def test_rebuild_agent_moves_reference_count_across_templates(
     origin = store.record.agents[0].origin
     assert origin is not None
     assert (origin.template_id, origin.revision) == (template_b.template_id, 1)
+
+
+async def test_rebuild_agent_accepts_start_view_receipt(
+    real_templates: TemplateStore,
+) -> None:
+    """port_transport 回执是 AgentStartView 模型（失败抛错而非 success=False）。
+
+    真机走 websocket transport 时 ``update_assembly`` 返回 view 对象；假句柄
+    默认返回 dict。本用例钉住 manager 对两种形态都认：view 即成功回执。
+    """
+    template = await real_templates.create(_template_config("view"))
+    await real_templates.increment_reference(template.template_id, 1)
+    record = _record(origin_revision=1, template_id=template.template_id)
+    manager, store, handle = _manager(
+        record, template_store=real_templates, update_result=_ViewReceipt()
+    )
+
+    result = await manager.handle_command(
+        "project_rebuild_agent",
+        _rebuild_payload(record, revision=1, template_id=template.template_id),
+    )
+
+    assert result["success"] is True, result
+    assert handle.update_calls, "update_assembly should have been called"
+    origin = store.record.agents[0].origin
+    assert origin is not None
+    assert origin.revision == 1
 
 
 async def test_rebuild_agent_desired_state_stopped_stops_assembly_and_persists_status(
