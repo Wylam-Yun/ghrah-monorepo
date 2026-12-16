@@ -28,6 +28,8 @@ function mountInput(
   overrides: {
     members?: RoomMember[];
     disabled?: boolean;
+    selectedTargets?: readonly string[];
+    hideTargetMenu?: boolean;
     attachmentDeps?: import("@/composables/useAttachments").AttachmentDeps;
   } = {},
 ) {
@@ -36,6 +38,10 @@ function mountInput(
       members: overrides.members ?? DEFAULT_MEMBERS,
       disabled: overrides.disabled ?? false,
       projectId: "p1",
+      ...(overrides.selectedTargets ? { selectedTargets: overrides.selectedTargets } : {}),
+      ...(overrides.hideTargetMenu !== undefined
+        ? { hideTargetMenu: overrides.hideTargetMenu }
+        : {}),
       ...(overrides.attachmentDeps ? { attachmentDeps: overrides.attachmentDeps } : {}),
     },
   });
@@ -200,6 +206,95 @@ describe("MessageInput", () => {
     const wrapper = mountInput({ members: memberList([]) });
     expect(wrapper.find(".chat-target-trigger").exists()).toBe(false);
     expect(wrapper.find('button[aria-label="Add attachment"]').exists()).toBe(true);
+  });
+
+  describe("受控 targets", () => {
+    it("受控模式发送后不重置：保留调用方选择", async () => {
+      const wrapper = mountInput({ selectedTargets: ["backend"] });
+      expect(targetButton(wrapper).text()).toContain("@backend");
+      await wrapper.find("textarea").setValue("hi builder");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["backend"], "hi builder", []]);
+      // 发送后仍显示外部传入的选择，没有跌回第一个 agent。
+      expect(targetButton(wrapper).text()).toContain("@backend");
+    });
+
+    it("受控模式目标变更 emit update:selectedTargets", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend"] });
+      await openTargets(wrapper);
+      await toggleOption(wrapper, "backend");
+      const updates = wrapper.emitted("update:selectedTargets");
+      expect(updates!.at(-1)).toEqual([["frontend", "backend"]]);
+      // 外部状态未回写前，组件仍按外部 prop 显示（单源事实）。
+      expect(targetButton(wrapper).text()).toContain("@frontend");
+    });
+
+    it("受控模式 members 变化时不裁剪、不膨胀，也不主动改写父组件目标", async () => {
+      const wrapper = mountInput({ selectedTargets: ["frontend", "backend"] });
+      await wrapper.setProps({
+        members: memberList(["backend", "fresh-agent"]),
+      });
+      // 目标所有权在父组件：frontend 失效也不由子组件偷偷裁掉，fresh-agent 更不自动带出。
+      expect(wrapper.emitted("update:selectedTargets")).toBeUndefined();
+    });
+
+    it("受控模式目标全部失效时也不回退到第一个 agent", async () => {
+      const wrapper = mountInput({
+        members: memberList(["testagent"]),
+        selectedTargets: ["ability-builder"],
+      });
+      await wrapper.find("textarea").setValue("hi");
+      await wrapper.find("form").trigger("submit");
+      // builder 不在房间：直接拒发，绝不改投先加入的 testagent。
+      expect(wrapper.emitted("send")).toBeUndefined();
+      expect(wrapper.emitted("update:selectedTargets")).toBeUndefined();
+    });
+
+    it("受控目标不随成员加入顺序漂移", async () => {
+      const wrapper = mountInput({
+        members: memberList(["testagent"]),
+        selectedTargets: ["ability-builder"],
+      });
+      await wrapper.setProps({ members: memberList(["testagent", "ability-builder"]) });
+      // testagent 先加入也不能把受控目标抢成第一个成员；子组件不发任何改写请求。
+      expect(wrapper.emitted("update:selectedTargets")).toBeUndefined();
+      await wrapper.find("textarea").setValue("hello builder");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["ability-builder"], "hello builder", []]);
+    });
+
+    it("hideTargetMenu 隐藏目标菜单，发送目标仍按受控值", async () => {
+      const wrapper = mountInput({
+        selectedTargets: ["backend"],
+        hideTargetMenu: true,
+      });
+      expect(wrapper.find(".chat-target-trigger").exists()).toBe(false);
+      await wrapper.find("textarea").setValue("direct");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["backend"], "direct", []]);
+    });
+
+    it("受控模式 @mention 合并进本次发送目标，但不回写后续消息目标", async () => {
+      const wrapper = mountInput({
+        members: memberList(["ability-builder", "testagent"]),
+        selectedTargets: ["ability-builder"],
+      });
+      await wrapper.find("textarea").setValue("@testagent 你好");
+      await wrapper.find("form").trigger("submit");
+      expect(wrapper.emitted("send")![0]).toEqual([["ability-builder", "testagent"], "你好", []]);
+      // @mention 只影响这一条消息；父组件的受控目标仍是构造 Agent，后续消息不污染。
+      expect(wrapper.emitted("update:selectedTargets")).toBeUndefined();
+    });
+
+    it("受控模式清空/全选动作也走 update 请求", async () => {
+      const wrapper = mountInput({ selectedTargets: ["backend"] });
+      await openTargets(wrapper);
+      await wrapper.findAll(".chat-target-action")[0].trigger("click");
+      const updates = wrapper.emitted("update:selectedTargets");
+      expect(updates!.at(-1)).toEqual([["frontend", "backend"]]);
+      await wrapper.findAll(".chat-target-action")[1].trigger("click");
+      expect(wrapper.emitted("update:selectedTargets")!.at(-1)).toEqual([["frontend"]]);
+    });
   });
 
   it("renders member names but emits stable IDs for targets and mentions", async () => {

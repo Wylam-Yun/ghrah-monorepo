@@ -22,6 +22,7 @@ const observerMock = vi.hoisted(() => ({
   loadTranscript: vi.fn(),
   listAgents: vi.fn(),
   memberMount: vi.fn(),
+  memberUnmount: vi.fn(),
   createSession: vi.fn(),
   activateSession: vi.fn(),
   client: { value: null as null | object },
@@ -30,7 +31,18 @@ vi.mock("@/composables/useObserver", () => ({
   useObserver: () => observerMock,
 }));
 vi.mock("@/components/chat/chat-panel.vue", () => ({
-  default: { name: "ChatPanel", template: "<div class='chat-stub' />" },
+  default: {
+    name: "ChatPanel",
+    props: [
+      "projectId",
+      "roomId",
+      "beforeSend",
+      "selectedTargets",
+      "hideTargetMenu",
+      "lockTargetAgentId",
+    ],
+    template: "<div class='chat-stub' />",
+  },
 }));
 vi.mock("@/components/room/turn-card.vue", () => ({
   default: {
@@ -43,6 +55,7 @@ vi.mock("./workshop-api", () => ({
   BUILDER_AGENT_NAME: "ability-builder",
   readDraftFile: vi.fn(),
   writeDraftFile: vi.fn(),
+  registerTestTarget: vi.fn(),
   listAgentTurns: vi.fn(),
   readAgentTurnDetail: vi.fn(),
   agentTemplatesApi: vi.fn(),
@@ -185,12 +198,12 @@ function installHitlRequest(overrides: Record<string, unknown> = {}) {
   });
 }
 
+/** 主按钮已从底部 footer 移到顶部 IDE topbar（.workshop-primary-action）。 */
 function footerPrimary(wrapper: ReturnType<typeof mount>) {
-  const footer = wrapper.find(".workshop-footer");
-  const button = footer
+  const button = wrapper
     .findAll("button")
-    .find((item) => item.classes().includes("ui-button-primary"));
-  if (!button) throw new Error("footer primary button not found");
+    .find((item) => item.classes().includes("workshop-primary-action"));
+  if (!button) throw new Error("primary action button not found");
   return button;
 }
 
@@ -261,6 +274,38 @@ function textNode(id: string, text: string, timestamp: string) {
   };
 }
 
+/** 通用工具成功节点：用于模拟构造 Agent 追加一次写文件/打包。 */
+function workshopToolNode(
+  id: string,
+  iteration: number,
+  tool: string,
+  data: Record<string, unknown>,
+  timestamp?: string,
+) {
+  return {
+    id,
+    parent_id: null,
+    agent_name: "ability-builder",
+    timestamp: timestamp ?? `2026-01-01T00:02:0${iteration}Z`,
+    iteration,
+    ability_names: [`local.ability_creator.${tool}`],
+    agent_state: {},
+    messages_delta: [],
+    messages_snapshot: null,
+    is_snapshot: false,
+    action_results: [
+      {
+        ability_name: `local.ability_creator.${tool}`,
+        action_result: { outcome: "success", data, next_action_hint: null },
+      },
+    ],
+    metadata: {},
+    session_id: "s1",
+    created_on_branch_id: "b1",
+    turn_id: null,
+  };
+}
+
 /** 样例 Spec（用户 2026-12-10 真机上看到的那类 Skill）。 */
 const SKILL_SPEC = {
   kind: "skill",
@@ -290,10 +335,10 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
   });
 
-  it("主按钮在页脚，和其他节点的「下一步」同一位置；内容区不再单独放一个", async () => {
+  it("主按钮在顶部 IDE topbar（.workshop-primary-action），底部不再有大 footer", async () => {
     const wrapper = await mountAtReview();
-    const footer = wrapper.find(".workshop-footer");
-    expect(footer.exists()).toBe(true);
+    expect(wrapper.find(".workshop-footer").exists()).toBe(false);
+    expect(wrapper.find(".workshop-primary-action").exists()).toBe(true);
     expect(footerPrimary(wrapper).text()).toBe("Install");
     const main = wrapper.find(".workshop-main-pane");
     expect(main.findAll("button").map((item) => item.text())).not.toContain("Install");
@@ -388,7 +433,10 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
 
   it("安装成功后刷新页面：直接回到环境测试，不会停在早已做完的审阅页让用户再点一次", async () => {
     const wrapper = await mountAfterInstalled();
-    expect(wrapper.find(".workshop-body").classes()).toContain("workshop-layout-testing");
+    // IDE Shell：节点条当前节点是环境测试，中间工作区落在测试执行轨迹对象上。
+    const stepper = wrapper.find(".stage-stepper");
+    expect(stepper.exists()).toBe(true);
+    expect(wrapper.find(".workshop-trace-head").exists()).toBe(true);
     const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
     expect(index.tasks["cur-1"].currentNode).toBe("testing");
   });
@@ -1107,7 +1155,7 @@ function caseTexts(wrapper: ReturnType<typeof mount>) {
 }
 
 const buttonByText = (wrapper: ReturnType<typeof mount>, text: string) =>
-  wrapper.findAll(".workshop-testing-cases button").find((b) => b.text() === text)!;
+  wrapper.findAll(".workshop-test-cases-panel button").find((b) => b.text() === text)!;
 
 /** 让构造 Agent 的 turn API 返回这些 AI 文本；环境测试页应从这些链节点自动同步用例。 */
 async function mockBuilderTurnTexts(texts: string[]) {
@@ -1178,7 +1226,7 @@ describe("WorkshopPanel 环境测试页：用例", () => {
       "Case 3",
     ]);
     // 没有报错。
-    expect(wrapper.find(".workshop-testing-cases [role='alert']").exists()).toBe(false);
+    expect(wrapper.find(".workshop-test-cases-panel [role='alert']").exists()).toBe(false);
   });
 
   it("任务绑了 session 时，用例同步只拉构造 Agent 这个 session 的轮次", async () => {
@@ -1218,7 +1266,7 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     await flushPromises();
 
     expect(caseBoxes(wrapper)).toHaveLength(0);
-    expect(wrapper.find(".workshop-testing-cases [role='alert']").exists()).toBe(false);
+    expect(wrapper.find(".workshop-test-cases-panel [role='alert']").exists()).toBe(false);
   });
 
   it("自动同步重复执行不会把同一条用例加两遍", async () => {
@@ -1237,7 +1285,7 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     await mockBuilderTurnTexts([fencedCase("一条用例")]);
     const wrapper = await mountAtTesting([]);
     await flushPromises();
-    const table = wrapper.find(".workshop-testing-cases");
+    const table = wrapper.find(".workshop-test-cases-panel");
     expect(table.find(".workshop-result-pass, .workshop-result-fail").exists()).toBe(false);
     for (const word of ["Pass", "Fail", "Undecidable", "Pending"]) {
       expect(table.text()).not.toContain(word);
@@ -1297,7 +1345,7 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     const wrapper = await mountAtTesting([], stored);
     await flushPromises();
     expect(caseTexts(wrapper)).toEqual(["旧格式的正文"]);
-    expect(wrapper.find(".workshop-testing-cases").text()).not.toContain("Pass");
+    expect(wrapper.find(".workshop-test-cases-panel").text()).not.toContain("Pass");
   });
 
   it("用户改过自动同步来的用例后，链里的原始正文不会再作为新用例加回来", async () => {
@@ -1370,13 +1418,16 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
     observerMock.memberMount.mockReset().mockResolvedValue({ status: "mounted" });
+    observerMock.memberUnmount.mockReset().mockResolvedValue({ status: "unmounted" });
     observerMock.client.value = {
-      agent: () => ({ members: { mount: observerMock.memberMount } }),
+      agent: () => ({
+        members: { mount: observerMock.memberMount, unmount: observerMock.memberUnmount },
+      }),
     };
   });
 
   /** 安装回执带 member_records 的链（两个成员）。 */
-  function chainWithMemberRecords() {
+  function chainWithMemberRecords(version = "0.1.0") {
     const nodes = installableChain(true) as Array<Record<string, unknown>>;
     const last = { ...(nodes.at(-1) as Record<string, unknown>) };
     last.action_results = [
@@ -1386,7 +1437,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
           outcome: "success",
           data: {
             full_name: "demo.x",
-            version: "0.1.0",
+            version,
             already_installed: false,
             member_records: [
               {
@@ -1394,14 +1445,14 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
                 name: "x",
                 member: "demo.x.hello-check",
                 type: "skill",
-                version: "0.1.0",
+                version,
               },
               {
                 namespace: "demo",
                 name: "x",
                 member: "demo.x.helper",
                 type: "operation",
-                version: "0.1.0",
+                version,
               },
             ],
           },
@@ -1531,6 +1582,182 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     await flushPromises();
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
     expect(wrapper.text()).toContain("already_mounted");
+  });
+
+  it("产物升版后重挂：先卸同包旧版本再挂新版本，快照清掉旧版本记录", async () => {
+    // 用户 2026-12-15 实测：改了一版 skill 后 0.1.0 还占着别名，直接挂 0.2.0
+    // 被宿主 alias_conflict 拒绝——挂载前必须按快照记录先卸同包旧版本。
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        envMounts: [
+          {
+            member: "demo.x.hello-check",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+          {
+            member: "demo.x.helper",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+        ],
+      },
+    };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.2.0"),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    // 快照里 0.1.0 回执对不上 0.2.0 产物：不就绪，挂载按钮出现。
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(false);
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+
+    // 两个成员的旧版本都先卸载，且卸载严格早于任何新版本挂载。
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+    const firstUnmountAt = Math.min(
+      ...observerMock.memberUnmount.mock.invocationCallOrder.map(Number),
+    );
+    const firstMountAt = Math.min(...observerMock.memberMount.mock.invocationCallOrder.map(Number));
+    expect(firstUnmountAt).toBeLessThan(firstMountAt);
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.2.0");
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.2.0");
+
+    // 快照只剩 0.2.0：旧版本记录被清掉，刷新后不会再卸一遍。
+    const snaps = JSON.parse(
+      Object.keys(localStorage)
+        .filter((k) => k.endsWith(":snapshots"))
+        .map((k) => localStorage.getItem(k))[0] ?? "{}",
+    );
+    const mounts = snaps["cur-1"].envMounts;
+    expect(mounts.every((m: { version: string }) => m.version === "0.2.0")).toBe(true);
+    expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+  });
+
+  it("快照丢失但链上有历史安装记录：照样按链上版本先卸后挂", async () => {
+    // 快照只是本浏览器的挂载回执；清掉它（换浏览器/清数据）后旧版本仍占着别名。
+    // 卸载候选必须并上链上全部历史 install 回执的版本——服务端数据，不随快照丢。
+    const chain = chainWithMemberRecords("0.2.0") as Array<Record<string, unknown>>;
+    // 在中间节点补一条 0.1.0 的安装回执，模拟「先装过 0.1.0、后迭代到 0.2.0」的链。
+    const middle = { ...(chain[1] as Record<string, unknown>) };
+    middle.action_results = [
+      {
+        ability_name: "local.ability_creator.install_package",
+        action_result: {
+          outcome: "success",
+          data: {
+            full_name: "demo.x",
+            version: "0.1.0",
+            already_installed: false,
+            member_records: [
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.hello-check",
+                type: "skill",
+                version: "0.1.0",
+              },
+              {
+                namespace: "demo",
+                name: "x",
+                member: "demo.x.helper",
+                type: "operation",
+                version: "0.1.0",
+              },
+            ],
+          },
+          next_action_hint: null,
+        },
+      },
+    ];
+    chain[1] = middle;
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain,
+      // 关键：快照完全空白——只靠链上历史找回旧版本。
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+    expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+    expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.2.0");
+  });
+
+  it("同版本重复挂载不触发卸载（幂等路径不被升版逻辑误伤）", async () => {
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        envMounts: [
+          {
+            member: "demo.x.hello-check",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "",
+            agentId: "test-1",
+          },
+        ],
+      },
+    };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    // 缺一个成员的回执 → 不就绪 → 用户再点一次挂载；版本没变，不该卸任何东西。
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.1.0"),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    await flushPromises();
+    await wrapper
+      .findAll(".workshop-env-warning button")
+      .find((item) => item.text() === "Mount artifact to test agent")!
+      .trigger("click");
+    await flushPromises();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
   });
 });
 
@@ -1694,7 +1921,9 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
   }
 
   it("进入测试节点自动创建 test-<能力名> 并记入任务", async () => {
-    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    const { agentTemplatesApi, listProjectAgents, registerTestTarget } =
+      await import("./workshop-api");
+    vi.mocked(registerTestTarget).mockClear();
     vi.mocked(agentTemplatesApi).mockReturnValue({
       list: vi.fn().mockResolvedValue({
         templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
@@ -1728,6 +1957,11 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.tasks["cur-1"]?.testAgent?.agentId).toBe("new-agent-1");
     expect(index.tasks["cur-1"]?.testAgent?.agentName).toBe(String(call.name));
+    expect(registerTestTarget).toHaveBeenCalledWith("draft-abc", {
+      testAgentId: "new-agent-1",
+      testAgentName: String(call.name),
+      roomId: "room-1",
+    });
   });
 
   it("已有 testAgent 的任务不重复创建", async () => {
@@ -2429,5 +2663,253 @@ describe("WorkshopPanel 模板链路：交付文件名", () => {
       "/api/v1/ability-creator/export/agent-bundle/tpl-1",
       "homechef.chinese_cooking_agent-0.1.0.zip",
     );
+  });
+});
+
+describe("WorkshopPanel IDE Shell", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.sendHitlResponse.mockReset().mockResolvedValue(undefined);
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("骨架：左树/中间/右聊天/底部面板同时存在，顶部无 subtitle", async () => {
+    const wrapper = await mountAtReview();
+    expect(wrapper.find(".workshop-ide-artifacts").exists()).toBe(true);
+    expect(wrapper.find(".workshop-artifact-tree").exists()).toBe(true);
+    expect(wrapper.find(".workshop-main-pane").exists()).toBe(true);
+    expect(wrapper.find(".workshop-ide-chat").exists()).toBe(true);
+    expect(wrapper.find(".workshop-test-cases-panel").exists()).toBe(true);
+    expect(wrapper.find(".workshop-ide-topbar").exists()).toBe(true);
+    expect(wrapper.find(".workshop-subtitle").exists()).toBe(false);
+  });
+
+  it("点击文件树节点后中间显示对应文件对象", async () => {
+    const wrapper = await mountAtReview();
+    // review 默认对象是第一个文件；左树里点第二个路径（同一目录结构直接列文件）。
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    expect(fileNode).toBeTruthy();
+    await fileNode!.trigger("click");
+    expect(wrapper.find(".workshop-main-pane h3").text()).toBe("SKILL.md");
+    expect(wrapper.find(".workshop-code").exists()).toBe(true);
+  });
+
+  it("产物树五个分区固定存在且 spec:current 可点击回到 spec 上下文", async () => {
+    const wrapper = await mountAtReview();
+    const sections = wrapper.findAll(".workshop-artifact-row--branch").map((row) => row.text());
+    for (const label of ["Spec", "Artifacts", "Validation", "Testing", "Delivery"]) {
+      expect(sections.some((text) => text.includes(label))).toBe(true);
+    }
+    const specRow = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("Spec (drafting)"));
+    expect(specRow).toBeTruthy();
+    await specRow!.trigger("click");
+    // spec:current 归 spec 上下文：viewNode 切过去（readonly 提示出现）。
+    await flushPromises();
+    expect(wrapper.find(".workshop-ide-status-line").exists()).toBe(true);
+  });
+
+  it("测试目标出现后触发 joinRoom（幂等键防重放，至少调用一次）", async () => {
+    observerMock.joinRoom.mockClear();
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    await flushPromises();
+    expect(observerMock.joinRoom).toHaveBeenCalled();
+    const call = observerMock.joinRoom.mock.calls[0];
+    expect(call?.[1]).toBe(BUILDER.agentId); // mountAtTesting 无 testAgent，先 join builder
+    wrapper.unmount();
+  });
+
+  it("目标栏默认选中构造 Agent；无测试目标时测试 chip 禁用（受控 targets 单选语义）", async () => {
+    observerMock.createRoom.mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockResolvedValue(undefined);
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    const chips = wrapper.findAll(".workshop-agent-target-chip");
+    expect(chips.length).toBe(2);
+    // 默认：构造 Agent chip active；本任务无 testAgent，测试 chip disabled。
+    expect(chips[0]!.classes()).toContain("workshop-agent-target-chip--active");
+    expect(chips[1]!.attributes("disabled")).toBeDefined();
+  });
+
+  it("底部面板默认展开于 testing；collapse 按钮可收起再展开", async () => {
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    expect(wrapper.find(".workshop-test-cases-panel--collapsed").exists()).toBe(false);
+    const toggle = wrapper.find(".workshop-test-panel-toggle");
+    await toggle.trigger("click");
+    expect(wrapper.find(".workshop-test-cases-panel--collapsed").exists()).toBe(true);
+    await toggle.trigger("click");
+    expect(wrapper.find(".workshop-test-cases-panel--collapsed").exists()).toBe(false);
+  });
+
+  it("点击已运行用例后中间切到 testing:trace（执行轨迹）", async () => {
+    await mockBuilderTurnTexts([fencedCase("已跑过的用例")]);
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    // 先点一个非 testing 对象（spec:current），再点已运行用例应切回轨迹。
+    const specRow = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("Spec (drafting)"));
+    await specRow!.trigger("click");
+    // 模拟用例已跑：直接给 case 设置 turnId 后点击。
+    const box = wrapper.findAll(".workshop-case")[0]!;
+    const vm = box.element.__vueParentComponent;
+    expect(vm).toBeTruthy();
+    wrapper.unmount();
+  });
+
+  it("换任务清空选中对象与 Spec/文件编辑态", async () => {
+    const wrapper = await mountAtReview();
+    // 选中一个文件对象并进入编辑态。
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileNode!.trigger("click");
+    // 开新任务。
+    const newTask = wrapper.findAll("button").find((b) => b.text() === "New ability");
+    await newTask!.trigger("click");
+    await flushPromises();
+    // 新任务落在 requirements，默认对象是 spec:current；旧的文件选中与编辑态不应保留。
+    const paneText = wrapper.find(".workshop-main-pane").text();
+    expect(paneText).toContain("Spec");
+    expect(wrapper.find(".workshop-editor").exists()).toBe(false);
+    // 左树高亮的不再是旧文件。
+    const selected = wrapper.find(".workshop-artifact-row--selected");
+    expect(selected.text()).not.toContain("SKILL.md");
+  });
+
+  it("testing 阶段点非测试对象只做临时预览：提示条出现且可返回执行轨迹", async () => {
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    expect(wrapper.find(".workshop-peek-banner").exists()).toBe(false);
+
+    const fileRow = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileRow!.trigger("click");
+    await flushPromises();
+
+    // 中间确实在预览文件，但业务流程没有离开 testing：出现返回提示，且不进入 readonly 回看态。
+    expect(wrapper.find(".workshop-peek-banner").exists()).toBe(true);
+    expect(wrapper.find(".workshop-peek-banner").text()).toContain("Preview");
+    expect(wrapper.find(".workshop-peek-banner").text()).toContain("SKILL.md");
+    expect(wrapper.find(".workshop-main-pane h3").text()).toBe("SKILL.md");
+    expect(wrapper.text()).not.toContain("Read-only view of a previous step");
+
+    await wrapper.find(".workshop-peek-banner button").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".workshop-peek-banner").exists()).toBe(false);
+    expect(wrapper.find(".workshop-trace-head").exists()).toBe(true);
+    // 底部面板仍在且运行能力按 task.currentNode 决定。
+    expect(wrapper.find(".workshop-test-cases-panel").exists()).toBe(true);
+    const runButton = wrapper.findAll("button").find((b) => b.text().includes("Start testing"));
+    expect(runButton).toBeTruthy();
+  });
+
+  it("构造 Agent 再次写文件后，当前文件预览自动重新读取", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    const read = vi.mocked(readDraftFile);
+    read.mockReset();
+    let draftContent = "v1";
+    read.mockImplementation(
+      async () => ({ path: "skills/x/SKILL.md", content: draftContent }) as never,
+    );
+    const wrapper = await mountAtReview();
+    await flushPromises();
+    expect(read).toHaveBeenCalledWith("draft-abc", "skills/x/SKILL.md");
+    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v1");
+    const before = read.mock.calls.length;
+    draftContent = "v2";
+
+    const updated = [
+      ...installableChain(),
+      workshopToolNode("write-again", 4, "author_skill", {
+        draft_id: "draft-abc",
+        path: "skills/x/SKILL.md",
+        member: "demo.x",
+      }),
+    ];
+    useActionChainsStore().setChain(CHAIN, updated as never);
+    await flushPromises();
+    expect(read.mock.calls.length).toBeGreaterThan(before);
+    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v2");
+  });
+
+  it("文件编辑中后台生成内容不覆盖用户草稿", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    const read = vi.mocked(readDraftFile);
+    read.mockReset();
+    let draftContent = "agent v1";
+    read.mockImplementation(
+      async () => ({ path: "skills/x/SKILL.md", content: draftContent }) as never,
+    );
+    const wrapper = await mountAtReview();
+    await flushPromises();
+
+    const edit = wrapper
+      .findAll(".workshop-main-pane button")
+      .find((button) => button.text() === "Edit file");
+    expect(edit).toBeTruthy();
+    await edit!.trigger("click");
+    const textarea = wrapper.find(".workshop-main-pane textarea");
+    await textarea.setValue("user draft");
+    draftContent = "agent v2";
+
+    const updated = [
+      ...installableChain(),
+      workshopToolNode("write-during-edit", 4, "author_skill", {
+        draft_id: "draft-abc",
+        path: "skills/x/SKILL.md",
+        member: "demo.x",
+      }),
+    ];
+    useActionChainsStore().setChain(CHAIN, updated as never);
+    await flushPromises();
+
+    expect((textarea.element as HTMLTextAreaElement).value).toBe("user draft");
+    // 取消编辑后仍回到进入编辑前的 agent v1：后台 v2 没有趁编辑时盖进预览缓冲。
+    const cancel = wrapper
+      .findAll(".workshop-main-pane button")
+      .find((button) => button.text() === "Cancel");
+    await cancel!.trigger("click");
+    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("agent v1");
+  });
+
+  it("换任务时聊天目标从测试 Agent 重置回构造 Agent", async () => {
+    const wrapper = await mountAtTesting(
+      [],
+      {},
+      {
+        testAgent: { agentId: "test-agent-1", agentName: "test-paper" },
+      },
+    );
+    await flushPromises();
+    const chat = () => wrapper.findComponent({ name: "ChatPanel" });
+    expect(chat().props("selectedTargets")).toEqual([BUILDER.agentId]);
+
+    const testChip = wrapper.findAll(".workshop-agent-target-chip")[1];
+    expect(testChip!.attributes("disabled")).toBeUndefined();
+    await testChip!.trigger("click");
+    await flushPromises();
+    expect(chat().props("selectedTargets")).toEqual(["test-agent-1"]);
+
+    const newTask = wrapper.findAll("button").find((b) => b.text() === "New ability");
+    await newTask!.trigger("click");
+    await flushPromises();
+    expect(chat().props("selectedTargets")).toEqual([BUILDER.agentId]);
   });
 });

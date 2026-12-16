@@ -27,6 +27,31 @@ import StageStepper from "@/components/ui/stage-stepper.vue";
 import type { StageStepperNode } from "@/components/ui/stage-stepper";
 import UiButton from "@/components/ui/button.vue";
 import UiTextField from "@/components/ui/text-field.vue";
+import WorkshopAgentTargetBar from "./workshop-agent-target-bar.vue";
+import WorkshopArtifactTree from "./workshop-artifact-tree.vue";
+import WorkshopColumnResizer from "./workshop-column-resizer.vue";
+import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
+import {
+  WORKSHOP_CHAT_WIDTH_MAX_REM,
+  WORKSHOP_CHAT_WIDTH_MIN_REM,
+  WORKSHOP_COLUMN_WIDTH_STEP_REM,
+  WORKSHOP_TREE_WIDTH_MAX_REM,
+  WORKSHOP_TREE_WIDTH_MIN_REM,
+  previewWorkshopChatWidth,
+  previewWorkshopTreeWidth,
+  resetWorkshopChatWidth,
+  resetWorkshopTreeWidth,
+  setWorkshopChatWidth,
+  setWorkshopTreeWidth,
+  workshopChatWidthRem,
+  workshopTreeWidthRem,
+} from "@/composables/useWorkshopColumnWidths";
+import {
+  buildWorkshopArtifactTree,
+  defaultArtifactForNode,
+  findArtifactNode,
+  type WorkshopArtifactNode,
+} from "./workshop-artifacts";
 import { useObserver } from "@/composables/useObserver";
 import { useMarkdown } from "@/composables/useMarkdown";
 import {
@@ -112,9 +137,15 @@ const builderError = ref("");
 const task = ref<WorkshopTaskRecord | null>(null);
 const snapshots = ref<WorkshopSnapshotMap>({});
 const viewNode = ref<WorkshopNodeKey>("requirements");
+/**
+ * 中间工作区正在显示的对象（产物树里的 id）。viewNode 仍管业务流程：
+ * readonlyView、主按钮语义和节点推进都看它；selectedArtifactId 只管中间看什么。
+ */
+const selectedArtifactId = ref("");
+/** 用户主动选过对象（点击树/用例）：默认对象解析不再抢回。 */
+const artifactUserPicked = ref(false);
 const editingSpec = ref(false);
 const specEditError = ref("");
-const selectedPath = ref("");
 const fileContent = ref("");
 const fileLoading = ref(false);
 const fileError = ref("");
@@ -157,7 +188,7 @@ watch(
   () =>
     [
       task.value?.taskId ?? null,
-      viewNode.value,
+      task.value?.currentNode ?? "",
       lastTestRoundId.value,
       task.value?.taskId ? (snapshots.value[task.value.taskId]?.caseBook?.updatedAt ?? null) : null,
     ] as const,
@@ -215,6 +246,37 @@ const roomTarget = computed(() =>
   roomId.value ? { projectId: props.projectId, roomId: roomId.value } : null,
 );
 
+/** 右侧 Room 聊天当前手动消息的收件人。页面程序化消息不读它，仍固定发给构造 Agent。 */
+const chatTargets = ref<string[]>([]);
+
+/** 右栏聊天视角聚焦：单选一个目标时只看与它相关的对话（它说的/@它的/人类广播）。
+ *  房间事实不变——这只是视角过滤，解决「切构造/测试目标时聊天记录一模一样」的困惑。 */
+const chatFocusAgentId = computed(() =>
+  chatTargets.value.length === 1 ? chatTargets.value[0] : undefined,
+);
+
+function resetChatTargetsToBuilder() {
+  chatTargets.value = builder.value?.agentId ? [builder.value.agentId] : [];
+}
+
+watch(
+  () => builder.value?.agentId ?? "",
+  (agentId, previousAgentId) => {
+    if (!agentId) {
+      chatTargets.value = [];
+      return;
+    }
+    if (chatTargets.value.length === 0 || previousAgentId !== agentId) {
+      chatTargets.value = [agentId];
+    }
+  },
+  { immediate: true },
+);
+
+function selectChatTarget(agentId: string) {
+  chatTargets.value = [agentId];
+}
+
 function storage(): Storage {
   return globalThis.localStorage;
 }
@@ -244,7 +306,7 @@ function loadLocalState() {
   snapshots.value = loadWorkshopSnapshots(storage(), props.projectId);
   const current = taskIndex.value.currentTaskId;
   task.value = current ? (taskIndex.value.tasks[current] ?? null) : null;
-  if (task.value) viewNode.value = task.value.currentNode;
+  if (task.value) navigateToNode(task.value.currentNode);
   // 刷新/重开页面后继续补齐已声明但还没建出来的新任务 session；旧任务没有
   // sessionName，不会被误补建（保持「旧任务不管」的决定）。
   for (const record of Object.values(taskIndex.value.tasks)) {
@@ -359,6 +421,20 @@ const derived = computed(() =>
   }),
 );
 
+/** 最近一次写文件/打包完成节点的稳定键：新成功结果出现时变化，驱动文件预览重新读草稿。 */
+const latestFileWriteKey = computed(() => {
+  const writeTools = new Set(["author_skill", "author_operation", "build_package"]);
+  for (let index = derived.value.taskNodes.length - 1; index >= 0; index -= 1) {
+    const node = derived.value.taskNodes[index];
+    const hit = node.action_results.find((item) => {
+      const tool = item.ability_name.split(".").at(-1) ?? item.ability_name;
+      return item.action_result?.outcome === "success" && writeTools.has(tool);
+    });
+    if (hit) return `${node.id}:${node.timestamp ?? ""}:${hit.ability_name}`;
+  }
+  return "";
+});
+
 const stepperNodes = computed<StageStepperNode[]>(() =>
   WORKSHOP_NODE_KEYS.map((key, index) => ({
     key,
@@ -400,12 +476,114 @@ const selectableNodeKeys = computed(() =>
 );
 const readonlyView = computed(() => viewNode.value !== task.value?.currentNode);
 
-function selectNode(key: string) {
-  if (WORKSHOP_NODE_KEYS.includes(key as WorkshopNodeKey)) viewNode.value = key as WorkshopNodeKey;
+/* ───────────────── IDE Shell：产物树与对象导航 ───────────────── */
+
+/** 左侧产物树：五个固定分区，阶段门控在构建时算进 selectable。 */
+const artifactTree = computed<WorkshopArtifactNode[]>(() =>
+  buildWorkshopArtifactTree({
+    files: derived.value.artifacts.files,
+    kind: task.value?.kind ?? "skill",
+    currentNode: task.value?.currentNode ?? "requirements",
+    furthestNode: task.value?.furthestNode ?? "requirements",
+  }),
+);
+
+/** 中间工作区当前对象；解析不到（含用户清空）时为 null。 */
+const selectedArtifact = computed<WorkshopArtifactNode | null>(() => {
+  const id = selectedArtifactId.value;
+  if (!id) return null;
+  const node = findArtifactNode(artifactTree.value, id);
+  // 树变了以后选中对象可能不存在（文件被重建）：当作没选，回落默认。
+  if (node && (node.selectable || node.id === "spec:current")) return node;
+  return null;
+});
+
+/** 文件对象的路径派生：selectedArtifact 是文件时才有值。 */
+const selectedPath = computed(() =>
+  selectedArtifact.value?.kind === "file" ? (selectedArtifact.value.path ?? "") : "",
+);
+
+/**
+ * 节点切换唯一入口：切 viewNode 并把中间对象重置到该节点默认对象。
+ * 调用点必须全部走这里（selectNode/startTask/saveSpecEdit/confirmSpec/goReview/
+ * reviewComplete watcher/finishTesting/clickNext/currentNode watcher），
+ * 否则任务推进后中间还停着旧对象。
+ */
+function navigateToNode(key: WorkshopNodeKey, options: { keepSelection?: boolean } = {}) {
+  viewNode.value = key;
+  if (options.keepSelection) return;
+  artifactUserPicked.value = false;
+  selectedArtifactId.value = defaultArtifactForNode(
+    key,
+    task.value?.kind ?? "skill",
+    derived.value.artifacts.files,
+  );
 }
 
-/** ChatPanel 的发送闸门：用户直接输入也必须等本任务 session 就位/激活，不能落进上一任务。 */
-async function prepareWorkshopChatSend(): Promise<void> {
+/**
+ * 用户点树：选中对象。校验/测试/交付叶子是阶段别名、Spec 文档归 requirements/spec 上下文，
+ * 这四类点击等于切到归属阶段（spec:current 是从后期阶段回到 spec 上下文的入口，见既有回归测试）；
+ * 文件/模板是纯产物——任何阶段都该能点开看，但点击不搬动业务流程，
+ * 对象不属于当前阶段时顶部给预览横幅和返回入口（与测试阶段既有的 peek 同一模式，泛化到全阶段）。
+ */
+function selectArtifact(node: WorkshopArtifactNode) {
+  if (!node.selectable) return;
+  selectedArtifactId.value = node.id;
+  artifactUserPicked.value = true;
+  const navigatesHome =
+    node.kind === "validation" ||
+    node.kind === "testing" ||
+    node.kind === "delivery" ||
+    node.kind === "spec";
+  if (navigatesHome && node.stage && selectableNodeKeys.value.includes(node.stage)) {
+    viewNode.value = node.stage;
+  }
+}
+
+/** 正在临时查看不属于当前阶段的对象（业务流程停在原处，中间只读预览）。 */
+const isPeekingArtifact = computed(
+  () => Boolean(selectedArtifact.value?.stage) && selectedArtifact.value?.stage !== viewNode.value,
+);
+
+/** 回到当前阶段的默认对象：返回入口的落点与阶段语义保持一致。 */
+function backToStageDefault() {
+  artifactUserPicked.value = false;
+  selectedArtifactId.value = defaultArtifactForNode(
+    viewNode.value,
+    task.value?.kind ?? "skill",
+    derived.value.artifacts.files,
+  );
+}
+
+/** 文件编辑仍只在 review 节点上下文且非 readonly 时出现（对象可展示，权限不放大）。 */
+const canEditFile = computed(
+  () =>
+    viewNode.value === "review" &&
+    !readonlyView.value &&
+    selectedArtifact.value?.kind === "file" &&
+    selectedArtifact.value.editable === true,
+);
+
+/** 底部面板回传的用例编辑：用例表仍是父组件所有，子组件只发事件。 */
+function updateCaseContent(id: string, content: string) {
+  const item = cases.value.find((entry) => entry.id === id);
+  if (item) item.content = content;
+}
+
+/** 底部面板收起/展开。 */
+function toggleTestPanel() {
+  testPanelCollapsed.value = !testPanelCollapsed.value;
+}
+
+function selectNode(key: string) {
+  if (WORKSHOP_NODE_KEYS.includes(key as WorkshopNodeKey)) navigateToNode(key as WorkshopNodeKey);
+}
+
+/** ChatPanel 的发送闸门：发给构造 Agent（或未显式定向、可能广播到它）时必须等本任务 session 就位/激活；只发测试 Agent 不受这个闸门影响。 */
+async function prepareWorkshopChatSend(targets: readonly string[] = []): Promise<void> {
+  const builderId = builder.value?.agentId;
+  const reachesBuilder = targets.length === 0 || (builderId ? targets.includes(builderId) : true);
+  if (!reachesBuilder) return;
   if (taskSessionPending(task.value)) {
     if (task.value) void ensureTaskSession(task.value);
     throw new Error(t("workshop.errors.sessionPending"));
@@ -737,6 +915,25 @@ function taskSessionPending(current: WorkshopTaskRecord | null): boolean {
 const kindPending = ref(false);
 
 /**
+ * 换任务时复位所有编辑态与选中对象：编辑中的 Spec/文件草稿、选中文件、
+ * 用例选中项和底部面板状态都不能把上一任务的内容带进新任务。
+ */
+function resetTaskEditingState() {
+  editingSpec.value = false;
+  specEditError.value = "";
+  editingFile.value = false;
+  fileDraft.value = "";
+  fileContent.value = "";
+  fileError.value = "";
+  fileLoading.value = false;
+  specForm.value = emptySpecForm();
+  selectedArtifactId.value = "";
+  artifactUserPicked.value = false;
+  selectedCaseId.value = "";
+  resetChatTargetsToBuilder();
+}
+
+/**
  * 开始一次新的构造。`kind` 省略表示用户没指定类型（「新建能力」入口），
  * 由构造 Agent 按需求判断。旧任务原样留在记录里，不会被覆盖。
  */
@@ -775,7 +972,9 @@ async function startTask(kind?: WorkshopArtifactKind) {
   persistTask(next);
   taskSnapshots();
   persistSnapshots();
-  viewNode.value = "requirements";
+  // 换任务清空编辑残留与上一任务的选中对象：不能把旧任务的文件或 Spec 视图带过来。
+  resetTaskEditingState();
+  navigateToNode("requirements");
   // 新任务重开停止点确认链路：上一任务的「确认创建」已发标记不能带过来，
   // 否则第二个 agent_template 任务永远等不到补发。
   createConfirmationSent.value = false;
@@ -917,7 +1116,7 @@ async function saveSpecEdit() {
     // 之后还想改走聊天自然语言，构造 Agent 会重起草。
     if (task.value) {
       persistTask(advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"));
-      viewNode.value = "generation";
+      navigateToNode("generation");
     }
   } catch (error) {
     specEditError.value = error instanceof Error ? error.message : String(error);
@@ -938,7 +1137,7 @@ async function confirmSpec() {
       ...advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"),
       specConfirmed: true,
     });
-    viewNode.value = "generation";
+    navigateToNode("generation");
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error);
   }
@@ -947,31 +1146,41 @@ async function confirmSpec() {
 function goReview() {
   if (!task.value || !derived.value.validation.passed) return;
   persistTask(advanceTaskNode(task.value, "review"));
-  viewNode.value = "review";
+  navigateToNode("review");
 }
 
+/** 文件对象出现时：用户没主动选过别的对象才补默认选中（原「自动选第一个文件」归并于此）。 */
 watch(
   () => [derived.value.artifacts.files.join("\n"), derived.value.artifacts.draftId],
   () => {
-    const first = derived.value.artifacts.files[0];
-    if (!selectedPath.value && first) selectedPath.value = first;
+    if (artifactUserPicked.value) return;
+    // review 默认对象在文件列表首次出现时才可解析（模板任务另有 agent-template 默认）。
+    if (task.value && task.value.kind !== "agent_template" && viewNode.value === "review") {
+      selectedArtifactId.value = defaultArtifactForNode(
+        "review",
+        task.value.kind,
+        derived.value.artifacts.files,
+      );
+    }
   },
   { immediate: true },
 );
 
+/** 文件内容加载：以选中 file 对象 + draftId 为前提；构造 Agent 再次写文件/打包后也重新读取。 */
 watch(
-  () => [selectedPath.value, derived.value.artifacts.draftId, viewNode.value],
-  async () => {
+  () => [selectedPath.value, derived.value.artifacts.draftId, latestFileWriteKey.value] as const,
+  async ([path, draftId]) => {
     fileError.value = "";
-    fileContent.value = "";
-    const path = selectedPath.value;
-    const draftId = derived.value.artifacts.draftId;
-    if (!path || !draftId || viewNode.value !== "review" || task.value?.kind === "agent_template")
+    if (!path || !draftId || task.value?.kind === "agent_template") {
+      fileContent.value = "";
       return;
+    }
+    // 正在手改时不用后台生成内容覆盖用户草稿；保存/取消后下次依赖变化仍会刷新。
+    if (editingFile.value) return;
     fileLoading.value = true;
     try {
       const result = await readDraftFile(draftId, path);
-      if (selectedPath.value === path) fileContent.value = result.content;
+      if (selectedPath.value === path && !editingFile.value) fileContent.value = result.content;
     } catch (error) {
       fileError.value = error instanceof Error ? error.message : String(error);
     } finally {
@@ -1285,7 +1494,7 @@ watch(
     // 这次安装已经完成，之后构造 Agent 再触发安装审批（例如调优重装）要用户亲自批。
     awaitedInstallDraftId.value = null;
     persistTask(advanceTaskNode(task.value, "testing"));
-    viewNode.value = "testing";
+    navigateToNode("testing");
   },
 );
 
@@ -1311,6 +1520,17 @@ const testTarget = computed<AgentTarget | null>(() => {
     ? { projectId: target.projectId, agentId: target.agentId, agentName: target.agentName }
     : null;
 });
+
+// 测试目标换人/消失时，聊天目标不能再停留在旧测试 Agent 上：回构造 Agent。
+// @mention 只是单条消息的临时收件人，不会写进 chatTargets，因此不会污染这里。
+watch(
+  () => testTarget.value?.agentId ?? "",
+  (agentId, previousAgentId) => {
+    if (agentId === previousAgentId) return;
+    const builderId = builder.value?.agentId;
+    if (chatTargets.value.some((id) => id !== builderId)) resetChatTargetsToBuilder();
+  },
+);
 
 /**
  * 每任务测试 Agent：进入环境测试节点时页面自动创建 `test-<能力名>`。
@@ -1377,16 +1597,6 @@ async function ensureTestAgent() {
       });
       return;
     }
-    // 把测试 Agent 拉进工坊房间：构造 Agent 用 room_inspect 查成员名单就能拿到
-    // 它的 agent_id（2026-12-14 真机：它没有任何工具能看见 Room，只能瞎猜）。
-    // join 是幂等的（已在房间直接成功），失败只降级为提示，不阻断测试流程。
-    if (roomId.value) {
-      try {
-        await observer.joinRoom(roomId.value, found.agentId, "agent", found.agentName);
-      } catch (error) {
-        console.warn("workshop: join test agent to room failed", error);
-      }
-    }
     // 登记被测对象到草稿：构造 Agent 的 read_trace 不填 agent_id 时由宿主
     // 代填这里记录的测试 Agent——不依赖浏览器，构造 Agent 不用猜名字。
     const draftId = derived.value.artifacts.draftId;
@@ -1411,14 +1621,63 @@ async function ensureTestAgent() {
   }
 }
 
-// 进入环境测试节点时自动创建本任务的测试 Agent（幂等：已创建直接返回）。
+// 任务实际推进到环境测试节点时自动创建本任务的测试 Agent（幂等：已创建直接返回）。
+// 这里不看 viewNode：IDE Shell 中用户可以在 testing 阶段临时查看文件/校验对象，底部测试面板仍需可用。
 watch(
-  () => viewNode.value,
+  () => task.value?.currentNode,
   (node) => {
     if (node === "testing") void ensureTestAgent();
   },
   { immediate: true },
 );
+
+/* ───────────────── 测试 Agent 入房（共享 Room 定向聊天的前提） ─────────────────
+   右侧要复用同一条 Room 消息流对测试 Agent 定向发话，测试 Agent 必须是 Room 成员。
+   后端 room_join 幂等，重复 join 安全；前端用 per-room/per-agent 记录避免每次
+   render 重放。失败清掉 key，状态变化后可重试；错误不打断测试主流程。 */
+const joinedTestAgents = new Set<string>();
+
+watch(
+  () => [roomId.value, testTarget.value?.agentId ?? null] as const,
+  ([currentRoomId, agentId]) => {
+    if (!currentRoomId || !agentId) return;
+    // Agent Template 任务的 createdAgent 就是测试目标，同样入房。
+    const key = `${currentRoomId}|${agentId}`;
+    if (joinedTestAgents.has(key)) return;
+    joinedTestAgents.add(key);
+    observer
+      .joinRoom(currentRoomId, agentId, "agent", testTarget.value?.agentName ?? "")
+      .catch(() => {
+        // join 失败：清 key 允许后续重试；目标栏显示不可用即可，不弹全局错误。
+        joinedTestAgents.delete(key);
+      });
+  },
+  { immediate: true },
+);
+
+/* ───────────────── 底部测试用例面板状态 ───────────────── */
+
+/** 面板收起/展开与高度：组件生命周期内保留（第一版不写 localStorage）。 */
+const testPanelCollapsed = ref(true);
+const testPanelHeightRem = ref(16);
+/** 进入 testing 节点自动展开一次（含刷新后直接落在 testing 的场景）；离开不强制收起。 */
+watch(
+  () => task.value?.currentNode,
+  (node, previous) => {
+    if (node === "testing" && previous !== "testing") testPanelCollapsed.value = false;
+  },
+  { immediate: true },
+);
+
+function onSelectTestCase(id: string) {
+  selectedCaseId.value = id;
+  // 点击已运行用例同时把中间切到执行轨迹；未运行用例不抢轨迹窗口。
+  const item = cases.value.find((entry) => entry.id === id);
+  if (item?.turnId) {
+    selectedArtifactId.value = "testing:trace";
+    artifactUserPicked.value = true;
+  }
+}
 
 /** 非模板产物（Skill/Operation）测的是"加载了该成员的测试 Agent"，
  * 不是产物本身——进入测试节点必须提示用户先让构造 Agent 准备环境。 */
@@ -1453,11 +1712,22 @@ function artifactMemberRecords(): Array<{ member: string; version: string }> {
 
 const prepareEnvBusy = ref(false);
 
+/** 成员全名的包段：ns.pkg.key → ns.pkg。别名冲突是按包发生的，不按成员。 */
+function packageOfMember(member: string): string {
+  const parts = member.split(".");
+  return parts.length >= 3 ? parts.slice(0, 2).join(".") : member;
+}
+
 /**
  * 准备测试环境：页面作为中控直接把本次产物的成员挂载到测试 Agent 上。
  * 不经构造 Agent 代挂——实体操作是用户自己的命令通道，点击按钮即授权，
  * 没有模型参与也就没有「它到底挂没挂」的确认问题。挂载是幂等的
  * （已挂过回 already_mounted），重复点击安全；agent_busy 时提示用户稍后再点。
+ *
+ * 产物升版迭代时先卸后挂：同一包别名在同一时刻只能被一个版本占用，
+ * 挂着 0.1.0 直接挂 0.2.0 会被宿主以 alias_conflict 拒绝。卸载对象的版本号
+ * 取自本页面自己的挂载回执快照——同一测试 Agent 的挂载本来就由这里发起，
+ * 它是唯一覆盖主路径的数据源（实体快照不暴露成员版本）。
  */
 async function prepareTestEnv() {
   if (prepareEnvBusy.value) return;
@@ -1476,7 +1746,59 @@ async function prepareTestEnv() {
   actionError.value = "";
   const results: WorkshopEnvMount[] = [];
   const failures: string[] = [];
+  const unmountedKeys = new Set<string>();
   try {
+    // 0. 升版迭代先卸后挂：同一包别名同一时刻只能被一个版本占用，挂着 0.1.0 直接挂
+    //    0.2.0 会被宿主以 alias_conflict 拒绝。卸载候选的版本号来自两个互不依赖的
+    //    数据源，取并集：
+    //    a) 本页面的挂载回执快照——覆盖「挂过但链上安装回执已被裁剪/失效」；
+    //    b) 构造链上全部历史 install_package 回执的 member_records——服务端数据，
+    //       覆盖快照丢失/换浏览器后旧版本仍占别名（实测复现过这个盲区）。
+    //    后端对错版本卸载是幂等 no-op（changed:false，已对运行实例实测），所以
+    //    候选宁宽勿漏：多卸一个没挂过的版本没有任何副作用。失败不中止——后续挂载
+    //    若因此撞上 alias_conflict，错误照样展示给用户，语义不变。
+    const incomingVersionByPackage = new Map<string, string>();
+    for (const item of members) {
+      incomingVersionByPackage.set(packageOfMember(item.member), item.version);
+    }
+    const candidateVersions = new Map<string, Set<string>>(); // member -> versions
+    const noteVersion = (member: string, version: string) => {
+      if (!incomingVersionByPackage.has(packageOfMember(member))) return;
+      const set = candidateVersions.get(member) ?? new Set<string>();
+      set.add(version);
+      candidateVersions.set(member, set);
+    };
+    for (const mount of envMounts.value) {
+      if (mount.agentId === target.agentId) noteVersion(mount.member, mount.version);
+    }
+    for (const event of derived.value.events) {
+      const records = (event.data as { member_records?: unknown }).member_records;
+      if (!Array.isArray(records)) continue;
+      for (const record of records) {
+        const row = record as { member?: unknown; version?: unknown };
+        if (typeof row.member === "string" && typeof row.version === "string") {
+          noteVersion(row.member, row.version);
+        }
+      }
+    }
+    const unmountPlan: Array<{ member: string; version: string }> = [];
+    for (const [member, versions] of candidateVersions) {
+      const incoming = incomingVersionByPackage.get(packageOfMember(member));
+      for (const version of versions) {
+        if (version !== incoming) unmountPlan.push({ member, version });
+      }
+    }
+    for (const old of unmountPlan) {
+      const key = `${old.member}@${old.version}`;
+      try {
+        await client
+          .agent(target.projectId, target.agentId)
+          .members.unmount(old.member, old.version);
+        unmountedKeys.add(key);
+      } catch {
+        // 卸载失败时挂载结果会如实反映（多半仍挂着旧版而冲突），不在这里放大错误面。
+      }
+    }
     for (const item of members) {
       try {
         const receipt = await client
@@ -1504,10 +1826,13 @@ async function prepareTestEnv() {
       }
     }
     // 按 member 去重写入快照：同成员的旧记录被本次覆盖，刷新页面后状态还在。
+    // 被卸载的旧版本记录一并清除，否则刷新后快照还声称旧版本挂着。
     const snap = taskSnapshots();
     if (snap) {
       const rest = snap.envMounts.filter(
-        (old) => !results.some((item) => item.member === old.member),
+        (old) =>
+          !results.some((item) => item.member === old.member) &&
+          !unmountedKeys.has(`${old.member}@${old.version}`),
       );
       snap.envMounts = [...rest, ...results];
       persistSnapshots();
@@ -1527,11 +1852,6 @@ const envMounts = computed(() => {
   const id = task.value?.taskId;
   return id ? (snapshots.value[id]?.envMounts ?? []) : [];
 });
-
-/** 成员全名去掉包前缀的短名，列表里给人看。 */
-function shortMemberName(member: string): string {
-  return member.split(".").at(-1) ?? member;
-}
 
 /** 环境是否就绪：每个待挂成员都有成功回执（mounted/already_mounted/mounted_unbound）。 */
 const envReady = computed(() => {
@@ -1612,7 +1932,7 @@ function stopCaseSync() {
 }
 
 async function syncCasesFromBuilderTurns() {
-  if (caseSyncInFlight || viewNode.value !== "testing") return;
+  if (caseSyncInFlight || task.value?.currentNode !== "testing") return;
   const target = builder.value;
   const taskId = task.value?.taskId ?? null;
   if (!target || !taskId) return;
@@ -1655,7 +1975,7 @@ async function syncCasesFromBuilderTurns() {
 watch(
   () =>
     [
-      viewNode.value,
+      task.value?.currentNode ?? "",
       builder.value?.agentId ?? "",
       task.value?.taskId ?? "",
       task.value?.sessionId ?? "",
@@ -1714,7 +2034,12 @@ function appendTestRoundSnapshot() {
 }
 
 /**
- * 把一条用例发给被测 Agent，等它跑完，记下对应的轮次。
+ * 把一条用例发到工坊房间并 @ 被测 Agent，等它跑完，记下对应的轮次。
+ *
+ * 走房间不走直发私聊：测试 Agent 本来就坐在工坊房间里，测试问答留在房间
+ * transcript 里，用户和构造 Agent 都看得见——「跟房间里成员的对话不在房间里」
+ * 是反直觉的（用户 2026-12-15 决定）。归属核验不受通道影响：房间触发的轮次
+ * 开场用户消息同样逐字保存原文（实测 metadata 带 room_ids，正文无 mention 污染）。
  *
  * 页面替用户发用例、替用户找回它对应的执行过程，但不替用户下「通过 / 失败」的结论：
  * 用户自己看右栏的执行过程判断（用户 2026-12-10 决定）。
@@ -1744,8 +2069,20 @@ async function runOneCase(
   //    客户端层超时/异常（ws 60s 硬上限早于 Core 通讯超时）不代表发送失败——
   //    轮次可能已在服务端正常执行，继续走归属核验，核验不上再报。
   let sendInconclusive = false;
+  if (!roomId.value) {
+    noteCaseNotRun(item, t("workshop.errors.noRoom"));
+    return;
+  }
   try {
-    const sent = await observer.sendMessage(target, item.content);
+    // 与构造对话同一条发送路径（observer.roomSend 封装）：回执一致、transcript 失效刷新，
+    // 测试问答实时出现在右栏房间视图里。clientSeq 没有对应的 pending 气泡——
+    // 测试用例不是用户手敲的消息，不进气泡队列，Date.now() 只是占位关联 id。
+    const sent = await observer.roomSend(
+      { projectId: target.projectId, roomId: roomId.value },
+      Date.now(),
+      item.content,
+      [target.agentId],
+    );
     if (!sent?.success) {
       noteCaseNotRun(
         item,
@@ -1799,7 +2136,7 @@ async function runOneCase(
     );
     return;
   }
-  // 4. 等归属轮次到终态（sendMessage 是 await_reply，通常第一轮取回已是终态）。
+  // 4. 等归属轮次到终态（房间发送回执只证明入库、不等回复，终态靠这段轮询等到）。
   while (!isTerminalTurnStatus(detail.turn.status) && Date.now() < deadline) {
     await sleep(CASE_POLL_INTERVAL_MS);
     try {
@@ -1812,6 +2149,9 @@ async function runOneCase(
   try {
     turnDetails.value = { ...turnDetails.value, [item.id]: detail };
     selectedCaseId.value = item.id;
+    // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
+    selectedArtifactId.value = "testing:trace";
+    artifactUserPicked.value = true;
   } catch {
     // 轮次已记下，右栏读不到详情时仍可重试。
   }
@@ -1820,8 +2160,21 @@ async function runOneCase(
 async function runTests() {
   const target = testTarget.value;
   if (!target || testingBusy.value) return;
-  testingBusy.value = true;
   testingError.value = "";
+  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。未就绪时自动先准备一次：
+  // 用户改完产物升版后不该被要求记得多点一个按钮；准备失败则宁可不跑也不测错的。
+  if (!envReady.value) {
+    await prepareTestEnv();
+    if (!envReady.value) {
+      testingError.value = t("workshop.testing.envBlockedRun");
+      return;
+    }
+  }
+  testingBusy.value = true;
+  // 右栏视角切到被测 Agent：测试问答以它为收件人，而聚焦过滤下构造视角里它们不可见——
+  // 用户点了「运行」就是要看测试过程，不该让右栏看起来什么都没发生。
+  // 发送目标随视角一起切合乎测试工作流语义；用户想跟构造说话可随时切回。
+  if (target.agentId) chatTargets.value = [target.agentId];
   // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
   const consumedTurnIds = new Set<string>();
   try {
@@ -2031,7 +2384,7 @@ function finishTesting() {
   // appendTestRoundSnapshot 按内容去重，不会重复记录同一轮。
   appendTestRoundSnapshot();
   persistTask(advanceTaskNode({ ...task.value, testingFinished: true }, "delivery"));
-  viewNode.value = "delivery";
+  navigateToNode("delivery");
 }
 
 const packageInfo = computed(() => {
@@ -2150,7 +2503,7 @@ async function clickNext() {
   if (key === "review") await confirmReviewAction();
   if (key === "requirements" && task.value) {
     persistTask(advanceTaskNode(task.value, "spec"));
-    viewNode.value = "spec";
+    navigateToNode("spec");
   } else if (key === "spec") await confirmSpec();
   else if (key === "generation") goReview();
   else if (key === "testing") finishTesting();
@@ -2315,7 +2668,8 @@ watch(
 watch(
   () => task.value?.currentNode,
   (node) => {
-    if (node) viewNode.value = node;
+    // 任务推进（构造 Agent 侧的自动推进）后中间不留在旧对象上。
+    if (node) navigateToNode(node);
   },
 );
 
@@ -2337,7 +2691,6 @@ onMounted(loadLocalState);
       <header class="workshop-head">
         <div>
           <h2>{{ t("workshop.title") }}</h2>
-          <p class="workshop-subtitle">{{ t("workshop.subtitle") }}</p>
         </div>
         <div class="workshop-type-picker" role="group" :aria-label="t('workshop.typeLabel')">
           <UiButton variant="primary" size="sm" @click="startTask()">
@@ -2385,188 +2738,87 @@ onMounted(loadLocalState);
         </div>
 
         <template v-else>
-          <StageStepper
-            :nodes="stepperNodes"
-            :selectable-keys="selectableNodeKeys"
-            :aria-label="t('workshop.progress')"
-            @select="selectNode"
-          />
+          <header class="workshop-ide-topbar">
+            <div class="workshop-ide-topbar-row">
+              <StageStepper
+                :nodes="stepperNodes"
+                :selectable-keys="selectableNodeKeys"
+                :aria-label="t('workshop.progress')"
+                compact
+                @select="selectNode"
+              />
+              <UiButton
+                v-if="nextLabel"
+                class="workshop-primary-action"
+                variant="primary"
+                size="sm"
+                :disabled="!nextEnabled"
+                @click="clickNext"
+              >
+                {{ nextLabel }}
+              </UiButton>
+            </div>
+            <p v-if="readonlyView" class="workshop-ide-status-line">
+              {{ t("workshop.readonlyPast") }}
+            </p>
+            <p
+              v-else-if="task.currentNode === 'testing' && skipWarning"
+              class="workshop-ide-status-line workshop-warning"
+            >
+              {{ t("workshop.testing.skipWarning") }}
+            </p>
+            <p
+              v-else-if="task.invalidateAfterNodeId && viewNode !== 'spec'"
+              class="workshop-ide-status-line workshop-warning"
+            >
+              {{ t("workshop.staleSnapshot") }}
+            </p>
+          </header>
 
-          <div class="workshop-body" :class="`workshop-layout-${viewNode}`">
-            <template v-if="viewNode === 'requirements'">
-              <div class="workshop-chat workshop-chat-full">
-                <ChatPanel
-                  v-if="roomId"
-                  :project-id="projectId"
-                  :room-id="roomId"
-                  :before-send="prepareWorkshopChatSend"
-                  :lock-target-agent-id="builder?.agentId"
+          <div class="workshop-ide-shell">
+            <div class="workshop-ide-main">
+              <WorkshopColumnResizer
+                side="tree"
+                :width="workshopTreeWidthRem"
+                :min="WORKSHOP_TREE_WIDTH_MIN_REM"
+                :max="WORKSHOP_TREE_WIDTH_MAX_REM"
+                :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
+                @preview="previewWorkshopTreeWidth"
+                @commit="setWorkshopTreeWidth"
+                @reset="resetWorkshopTreeWidth"
+              />
+              <WorkshopColumnResizer
+                side="chat"
+                :width="workshopChatWidthRem"
+                :min="WORKSHOP_CHAT_WIDTH_MIN_REM"
+                :max="WORKSHOP_CHAT_WIDTH_MAX_REM"
+                :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
+                @preview="previewWorkshopChatWidth"
+                @commit="setWorkshopChatWidth"
+                @reset="resetWorkshopChatWidth"
+              />
+              <aside class="workshop-ide-artifacts" :aria-label="t('workshop.ide.artifacts')">
+                <h3 class="workshop-ide-artifacts-title">{{ t("workshop.ide.artifacts") }}</h3>
+                <WorkshopArtifactTree
+                  :nodes="artifactTree"
+                  :selected-id="selectedArtifactId"
+                  @select="selectArtifact"
                 />
-              </div>
-            </template>
+              </aside>
 
-            <template v-else-if="viewNode === 'testing'">
-              <section class="workshop-testing-cases" :aria-label="t('workshop.testing.cases')">
-                <header class="workshop-section-head">
-                  <h3>{{ t("workshop.testing.cases") }}</h3>
-                  <UiButton size="xs" variant="secondary" @click="addCase">{{
-                    t("workshop.testing.addCase")
-                  }}</UiButton>
-                </header>
-                <div v-if="showEnvPrepareHint" class="workshop-env-warning" role="note">
-                  <div class="workshop-env-status">
-                    <p v-if="envReady" class="workshop-env-ready">
-                      {{ t("workshop.testing.envReady") }}
-                    </p>
-                    <p v-else>{{ t("workshop.testing.envWarning") }}</p>
-                    <ul v-if="envMounts.length > 0" class="workshop-env-mounts">
-                      <li
-                        v-for="mount in envMounts"
-                        :key="mount.member"
-                        :class="{ 'workshop-env-mount-error': mount.error !== '' }"
-                      >
-                        <code>{{ shortMemberName(mount.member) }}@{{ mount.version }}</code>
-                        <span v-if="mount.error">{{ mount.error }}</span>
-                        <span v-else>{{ mount.status }}</span>
-                      </li>
-                    </ul>
-                  </div>
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    :disabled="prepareEnvBusy"
-                    @click="prepareTestEnv"
-                  >
-                    {{
-                      prepareEnvBusy
-                        ? t("workshop.testing.preparingEnv")
-                        : t("workshop.testing.prepareEnv")
-                    }}
-                  </UiButton>
-                </div>
-                <div class="workshop-case-actions">
-                  <label class="workshop-upload">
-                    {{ t("workshop.testing.upload") }}
-                    <input
-                      type="file"
-                      accept=".md,.txt,.json,text/plain,application/json"
-                      @change="uploadCases"
-                    />
-                  </label>
-                </div>
-                <p class="workshop-format-hint">{{ t("workshop.testing.formatHint") }}</p>
-                <p v-if="testingError" class="workshop-error" role="alert">{{ testingError }}</p>
-                <div class="workshop-case-list">
-                  <!-- 一条用例一个框，框里就是用例正文（一段自然语言）。页面不判通过或失败。 -->
-                  <article
-                    v-for="(item, index) in cases"
-                    :key="item.id"
-                    class="workshop-case"
-                    :class="{
-                      selected: selectedCaseId === item.id,
-                      'workshop-case-ran': Boolean(item.turnId),
-                    }"
-                    @click="item.turnId && (selectedCaseId = item.id)"
-                  >
-                    <div class="workshop-case-head">
-                      <strong>{{ t("workshop.testing.caseLabel", { n: index + 1 }) }}</strong>
-                      <span v-if="item.turnId" class="workshop-case-view-run">
-                        {{ t("workshop.testing.viewRun") }}
-                      </span>
-                      <UiButton size="xs" variant="ghost" @click.stop="removeCase(item.id)"
-                        >×</UiButton
-                      >
-                    </div>
-                    <textarea
-                      v-model="item.content"
-                      rows="4"
-                      :placeholder="t('workshop.testing.input')"
-                      @click.stop
-                    />
-                  </article>
-                  <p v-if="cases.length === 0" class="workshop-muted">
-                    {{ t("workshop.testing.empty") }}
-                  </p>
-                </div>
-                <footer class="workshop-testing-actions">
-                  <UiButton
-                    variant="primary"
-                    :disabled="testingBusy || !testTarget || cases.length === 0"
-                    @click="runTests"
-                  >
-                    {{ testingBusy ? t("workshop.testing.running") : t("workshop.testing.run") }}
-                  </UiButton>
-                  <p class="workshop-muted">{{ t("workshop.testing.noJudgeHint") }}</p>
-                  <p v-if="testAgentCreating" class="workshop-muted">
-                    {{ t("workshop.testing.creatingAgent") }}
-                  </p>
-                  <p v-if="!testTarget && !testAgentCreating" class="workshop-warning">
-                    {{ t("workshop.testing.noTarget") }}
-                  </p>
-                </footer>
-              </section>
-              <div class="workshop-chat">
-                <ChatPanel
-                  v-if="roomId"
-                  :project-id="projectId"
-                  :room-id="roomId"
-                  :before-send="prepareWorkshopChatSend"
-                  :lock-target-agent-id="builder?.agentId"
-                />
-              </div>
-              <section class="workshop-trace" :aria-label="t('workshop.testing.trace')">
-                <header class="workshop-trace-head">
-                  <h3>{{ t("workshop.testing.trace") }}</h3>
-                  <span v-if="!tracePinnedToCase && traceDisplay" class="workshop-trace-live">{{
-                    t("workshop.testing.traceLive")
-                  }}</span>
-                  <span v-if="tracePinnedToCase && pinnedRanIndex >= 0" class="workshop-trace-nav">
-                    <UiButton
-                      size="xs"
-                      variant="ghost"
-                      :disabled="pinnedRanIndex === 0"
-                      :aria-label="t('workshop.testing.tracePrevCase')"
-                      @click="stepPinnedCase(-1)"
-                      >‹</UiButton
-                    >
-                    <span class="workshop-trace-nav-label">{{
-                      t("workshop.testing.traceCasePosition", {
-                        n: pinnedRanIndex + 1,
-                        total: ranCases.length,
-                      })
-                    }}</span>
-                    <UiButton
-                      size="xs"
-                      variant="ghost"
-                      :disabled="pinnedRanIndex >= ranCases.length - 1"
-                      :aria-label="t('workshop.testing.traceNextCase')"
-                      @click="stepPinnedCase(1)"
-                      >›</UiButton
-                    >
-                  </span>
-                  <UiButton
-                    v-if="tracePinnedToCase"
-                    size="xs"
-                    variant="ghost"
-                    @click="selectedCaseId = ''"
-                    >{{ t("workshop.testing.traceBackToLive") }}</UiButton
-                  >
-                </header>
-                <TurnCard
-                  v-if="traceDisplay && roomId"
-                  :room-id="roomId"
-                  :project-id="projectId"
-                  :turn="traceDisplay.turn"
-                  :detail="traceDisplay"
-                  :agent-display-name="testTarget?.agentName"
-                />
-                <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
-              </section>
-            </template>
-
-            <template v-else>
               <section class="workshop-main-pane">
-                <template v-if="viewNode === 'spec'">
+                <div v-if="isPeekingArtifact" class="workshop-peek-banner" role="status">
+                  <span class="workshop-peek-badge">{{ t("workshop.ide.previewBadge") }}</span>
+                  <span class="workshop-peek-label">{{
+                    selectedArtifact?.labelKey
+                      ? t(selectedArtifact.labelKey)
+                      : selectedArtifact?.label
+                  }}</span>
+                  <UiButton size="xs" variant="ghost" @click="backToStageDefault">
+                    {{ t("workshop.ide.backToTrace") }}
+                  </UiButton>
+                </div>
+                <template v-if="selectedArtifact?.kind === 'spec'">
                   <h3>{{ t("workshop.spec.title") }}</h3>
                   <p v-if="derived.spec.status === 'none'" class="workshop-muted">
                     {{ t("workshop.spec.empty") }}
@@ -2786,7 +3038,96 @@ onMounted(loadLocalState);
                   </template>
                 </template>
 
-                <template v-else-if="viewNode === 'generation'">
+                <template v-else-if="selectedArtifact?.kind === 'agent-template'">
+                  <h3>{{ t("workshop.review.title") }}</h3>
+                  <p v-if="hitlWaiting" class="workshop-warning">
+                    {{ t("workshop.review.waitingOtherHitl") }}
+                  </p>
+                  <div class="workshop-review-stage" data-testid="review-stage">
+                    <span class="workshop-review-stage-label">{{
+                      t(`workshop.review.stage.${reviewStage}`)
+                    }}</span>
+                    <UiButton
+                      v-if="!readonlyView && task.reviewActionRequested && reviewStage !== 'done'"
+                      variant="ghost"
+                      size="xs"
+                      @click="retryReviewAction"
+                      >{{ t("workshop.review.stage.retry") }}</UiButton
+                    >
+                  </div>
+                  <TemplatePreview v-if="reviewTemplateModel" :model="reviewTemplateModel" />
+                  <p v-else class="workshop-muted">{{ t("workshop.review.noTemplate") }}</p>
+                  <div
+                    v-if="!readonlyView && task.kind === 'agent_template'"
+                    class="workshop-review-action"
+                  >
+                    <label class="workshop-review-name">
+                      <span class="workshop-review-name-label">{{
+                        t("workshop.review.agentNameLabel")
+                      }}</span>
+                      <UiTextField
+                        ref="agentNameInput"
+                        v-model="agentName"
+                        :placeholder="t('workshop.review.agentName')"
+                        @input="
+                          agentNameDirty = true;
+                          agentNameError = '';
+                        "
+                      />
+                      <span class="workshop-review-name-hint">{{
+                        t("workshop.review.agentNameHint")
+                      }}</span>
+                      <span v-if="agentNameError" class="workshop-error" role="alert">{{
+                        agentNameError
+                      }}</span>
+                    </label>
+                  </div>
+                </template>
+
+                <template v-else-if="selectedArtifact?.kind === 'file'">
+                  <h3>{{ selectedArtifact.label }}</h3>
+                  <p v-if="fileLoading" class="workshop-muted">{{ t("common.loading") }}</p>
+                  <p v-if="fileError" class="workshop-error">{{ fileError }}</p>
+                  <div>
+                    <textarea
+                      v-if="editingFile"
+                      v-model="fileDraft"
+                      class="workshop-editor"
+                      rows="18"
+                      spellcheck="false"
+                    />
+                    <pre v-else class="workshop-code">{{ fileContent }}</pre>
+                  </div>
+                  <div v-if="canEditFile" class="workshop-inline-actions">
+                    <UiButton
+                      v-if="!editingFile"
+                      variant="secondary"
+                      size="sm"
+                      @click="beginEditFile"
+                      >{{ t("workshop.review.editFile") }}</UiButton
+                    >
+                    <template v-else>
+                      <UiButton variant="primary" size="sm" @click="saveFileEdit">{{
+                        t("workshop.review.saveFile")
+                      }}</UiButton>
+                      <UiButton variant="ghost" size="sm" @click="editingFile = false">{{
+                        t("common.cancel")
+                      }}</UiButton>
+                    </template>
+                    <UiButton
+                      v-if="task.invalidateAfterNodeId"
+                      variant="secondary"
+                      size="sm"
+                      @click="requestRevalidation"
+                      >{{ t("workshop.review.revalidate") }}</UiButton
+                    >
+                  </div>
+                  <p v-if="selectedArtifact.format === 'unknown'" class="workshop-muted">
+                    {{ t("workshop.ide.unknownFormat") }}
+                  </p>
+                </template>
+
+                <template v-else-if="selectedArtifact?.kind === 'validation'">
                   <h3>{{ t("workshop.generation.title") }}</h3>
                   <div v-if="derived.validation.passed" class="workshop-success">
                     {{ t("workshop.generation.passed") }}
@@ -2823,116 +3164,58 @@ onMounted(loadLocalState);
                   </section>
                 </template>
 
-                <template v-else-if="viewNode === 'review'">
-                  <h3>{{ t("workshop.review.title") }}</h3>
-                  <!-- Skill/Operation 的安装审批由页面替用户批准（见 awaitedInstallDraftId），
-                     这里只说明「正在安装」；模板分支和其他审批仍要用户亲自去审批条处理。 -->
-                  <p v-if="hitlWaiting" class="workshop-warning">
-                    {{
-                      task.kind === "agent_template"
-                        ? t("workshop.review.waitingOtherHitl")
-                        : t("workshop.review.installing")
-                    }}
-                  </p>
-                  <template v-if="task.kind === 'agent_template'">
-                    <div class="workshop-review-stage" data-testid="review-stage">
-                      <span class="workshop-review-stage-label">{{
-                        t(`workshop.review.stage.${reviewStage}`)
-                      }}</span>
+                <template v-else-if="selectedArtifact?.kind === 'testing'">
+                  <header class="workshop-trace-head">
+                    <span v-if="!tracePinnedToCase && traceDisplay" class="workshop-trace-live">{{
+                      t("workshop.testing.traceLive")
+                    }}</span>
+                    <span
+                      v-if="tracePinnedToCase && pinnedRanIndex >= 0"
+                      class="workshop-trace-nav"
+                    >
                       <UiButton
-                        v-if="!readonlyView && task.reviewActionRequested && reviewStage !== 'done'"
-                        variant="ghost"
                         size="xs"
-                        @click="retryReviewAction"
-                        >{{ t("workshop.review.stage.retry") }}</UiButton
+                        variant="ghost"
+                        :disabled="pinnedRanIndex === 0"
+                        :aria-label="t('workshop.testing.tracePrevCase')"
+                        @click="stepPinnedCase(-1)"
+                        >‹</UiButton
                       >
-                    </div>
-                    <TemplatePreview v-if="reviewTemplateModel" :model="reviewTemplateModel" />
-                    <p v-else class="workshop-muted">{{ t("workshop.review.noTemplate") }}</p>
-                  </template>
-                  <template v-else>
-                    <div class="workshop-file-browser">
-                      <aside class="workshop-file-tree">
-                        <button
-                          v-for="path in derived.artifacts.files"
-                          :key="path"
-                          type="button"
-                          :class="{ active: selectedPath === path }"
-                          @click="selectedPath = path"
-                        >
-                          {{ path }}
-                        </button>
-                        <p v-if="derived.artifacts.files.length === 0" class="workshop-muted">
-                          {{ t("workshop.review.noFiles") }}
-                        </p>
-                      </aside>
-                      <div class="workshop-file-content">
-                        <p v-if="fileLoading" class="workshop-muted">{{ t("common.loading") }}</p>
-                        <p v-if="fileError" class="workshop-error">{{ fileError }}</p>
-                        <textarea
-                          v-if="editingFile"
-                          v-model="fileDraft"
-                          class="workshop-editor"
-                          rows="18"
-                          spellcheck="false"
-                        />
-                        <pre v-else class="workshop-code">{{ fileContent }}</pre>
-                      </div>
-                    </div>
-                    <div v-if="!readonlyView && selectedPath" class="workshop-inline-actions">
+                      <span class="workshop-trace-nav-label">{{
+                        t("workshop.testing.traceCasePosition", {
+                          n: pinnedRanIndex + 1,
+                          total: ranCases.length,
+                        })
+                      }}</span>
                       <UiButton
-                        v-if="!editingFile"
-                        variant="secondary"
-                        size="sm"
-                        @click="beginEditFile"
-                        >{{ t("workshop.review.editFile") }}</UiButton
+                        size="xs"
+                        variant="ghost"
+                        :disabled="pinnedRanIndex >= ranCases.length - 1"
+                        :aria-label="t('workshop.testing.traceNextCase')"
+                        @click="stepPinnedCase(1)"
+                        >›</UiButton
                       >
-                      <template v-else>
-                        <UiButton variant="primary" size="sm" @click="saveFileEdit">{{
-                          t("workshop.review.saveFile")
-                        }}</UiButton>
-                        <UiButton variant="ghost" size="sm" @click="editingFile = false">{{
-                          t("common.cancel")
-                        }}</UiButton>
-                      </template>
-                      <UiButton
-                        v-if="task.invalidateAfterNodeId"
-                        variant="secondary"
-                        size="sm"
-                        @click="requestRevalidation"
-                        >{{ t("workshop.review.revalidate") }}</UiButton
-                      >
-                    </div>
-                  </template>
-                  <!-- 主按钮统一在页脚（和其他节点的「下一步」同一位置）；模板分支的名字输入框留在这里。 -->
-                  <div
-                    v-if="!readonlyView && task.kind === 'agent_template'"
-                    class="workshop-review-action"
-                  >
-                    <label class="workshop-review-name">
-                      <span class="workshop-review-name-label">{{
-                        t("workshop.review.agentNameLabel")
-                      }}</span>
-                      <UiTextField
-                        ref="agentNameInput"
-                        v-model="agentName"
-                        :placeholder="t('workshop.review.agentName')"
-                        @input="
-                          agentNameDirty = true;
-                          agentNameError = '';
-                        "
-                      />
-                      <span class="workshop-review-name-hint">{{
-                        t("workshop.review.agentNameHint")
-                      }}</span>
-                      <span v-if="agentNameError" class="workshop-error" role="alert">{{
-                        agentNameError
-                      }}</span>
-                    </label>
-                  </div>
+                    </span>
+                    <UiButton
+                      v-if="tracePinnedToCase"
+                      size="xs"
+                      variant="ghost"
+                      @click="selectedCaseId = ''"
+                      >{{ t("workshop.testing.traceBackToLive") }}</UiButton
+                    >
+                  </header>
+                  <TurnCard
+                    v-if="traceDisplay && roomId"
+                    :room-id="roomId"
+                    :project-id="projectId"
+                    :turn="traceDisplay.turn"
+                    :detail="traceDisplay"
+                    :agent-display-name="testTarget?.agentName"
+                  />
+                  <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
                 </template>
 
-                <template v-else-if="viewNode === 'delivery'">
+                <template v-else-if="selectedArtifact?.kind === 'delivery'">
                   <h3>{{ t("workshop.delivery.title") }}</h3>
                   <dl class="workshop-summary">
                     <div>
@@ -2973,41 +3256,60 @@ onMounted(loadLocalState);
                   </UiButton>
                   <p class="workshop-muted">{{ t("workshop.delivery.installedNote") }}</p>
                 </template>
+
+                <template v-else>
+                  <p class="workshop-muted">{{ t("workshop.ide.noSelection") }}</p>
+                </template>
               </section>
-              <div class="workshop-chat">
+
+              <aside class="workshop-ide-chat" :aria-label="t('workshop.roomName')">
+                <WorkshopAgentTargetBar
+                  :builder-agent-id="builder?.agentId ?? ''"
+                  :builder-agent-name="builder?.agentName ?? ''"
+                  :test-agent-id="testTarget?.agentId ?? ''"
+                  :test-agent-name="testTarget?.agentName ?? ''"
+                  :targets="chatTargets"
+                  @select="selectChatTarget"
+                />
                 <ChatPanel
                   v-if="roomId"
+                  class="workshop-ide-chat-panel"
                   :project-id="projectId"
                   :room-id="roomId"
                   :before-send="prepareWorkshopChatSend"
-                  :lock-target-agent-id="builder?.agentId"
+                  :selected-targets="chatTargets"
+                  :focus-agent-id="chatFocusAgentId"
+                  :hide-target-menu="true"
+                  @update:selected-targets="chatTargets = $event"
                 />
-              </div>
-            </template>
-          </div>
+              </aside>
+            </div>
 
-          <footer class="workshop-footer">
-            <div class="workshop-footer-status">
-              <span v-if="readonlyView">{{ t("workshop.readonlyPast") }}</span>
-              <span v-else-if="viewNode === 'testing' && skipWarning" class="workshop-warning">{{
-                t("workshop.testing.skipWarning")
-              }}</span>
-              <span v-else-if="task.invalidateAfterNodeId && viewNode !== 'spec'">{{
-                t("workshop.staleSnapshot")
-              }}</span>
-            </div>
-            <div class="workshop-footer-actions">
-              <UiButton
-                v-if="nextLabel"
-                variant="primary"
-                :disabled="!nextEnabled"
-                @click="clickNext"
-              >
-                {{ nextLabel }}
-              </UiButton>
-            </div>
-          </footer>
-          <p class="workshop-immutable">{{ t("workshop.immutableNote") }}</p>
+            <WorkshopTestCasesPanel
+              :collapsed="testPanelCollapsed"
+              :height-rem="testPanelHeightRem"
+              :cases="cases"
+              :selected-case-id="selectedCaseId"
+              :testing-busy="testingBusy"
+              :testing-error="testingError"
+              :test-target-available="Boolean(testTarget)"
+              :testing-active="task.currentNode === 'testing'"
+              :test-agent-creating="testAgentCreating"
+              :show-env-prepare-hint="showEnvPrepareHint"
+              :env-ready="envReady"
+              :env-mounts="envMounts"
+              :prepare-env-busy="prepareEnvBusy"
+              @toggle-collapse="toggleTestPanel"
+              @update-height="testPanelHeightRem = $event"
+              @update-case="updateCaseContent"
+              @select-case="onSelectTestCase"
+              @add-case="addCase"
+              @remove-case="removeCase"
+              @upload-cases="uploadCases"
+              @run-tests="runTests"
+              @prepare-env="prepareTestEnv"
+            />
+          </div>
         </template>
       </template>
 
@@ -3225,8 +3527,8 @@ onMounted(loadLocalState);
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  padding: var(--spacing-3);
-  gap: var(--spacing-3);
+  padding: var(--spacing-2) var(--spacing-3);
+  gap: var(--spacing-2);
   overflow: hidden;
 }
 
@@ -3239,31 +3541,26 @@ onMounted(loadLocalState);
 
 .workshop-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-3);
+  gap: var(--spacing-2);
+  flex-shrink: 0;
 }
 
-.workshop-head h2,
-.workshop-main-pane h3,
-.workshop-testing-cases h3,
-.workshop-trace h3 {
+.workshop-head h2 {
   margin: 0;
+  font-size: var(--font-ui-body);
+  font-weight: 600;
+  line-height: var(--leading-tight);
 }
 
-.workshop-subtitle,
-.workshop-muted,
-.workshop-format-hint,
-.workshop-immutable {
+.workshop-muted {
   color: var(--color-text-muted);
   font-size: var(--font-ui-note);
 }
 
 .workshop-type-picker,
-.workshop-inline-actions,
-.workshop-case-actions,
-.workshop-testing-actions,
-.workshop-footer-actions {
+.workshop-inline-actions {
   display: flex;
   align-items: center;
   gap: var(--spacing-2);
@@ -3280,53 +3577,6 @@ onMounted(loadLocalState);
 
 .workshop-warning {
   color: var(--color-warn);
-}
-
-.workshop-env-warning {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-2);
-  padding: var(--spacing-2);
-  border: 1px solid var(--color-warn);
-  border-radius: var(--radius-md);
-  color: var(--color-warn);
-  flex-wrap: wrap;
-}
-
-.workshop-env-status {
-  display: grid;
-  gap: var(--spacing-1);
-  min-width: 0;
-}
-
-.workshop-env-ready {
-  color: var(--color-success);
-}
-
-.workshop-env-mounts {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-1) var(--spacing-3);
-}
-
-.workshop-env-mounts li {
-  display: inline-flex;
-  gap: var(--spacing-1);
-  align-items: baseline;
-}
-
-.workshop-env-mount-error {
-  color: var(--color-danger);
-}
-
-.workshop-env-warning p {
-  margin: 0;
-  flex: 1;
-  min-width: 16rem;
 }
 
 .workshop-endpoint-note {
@@ -3348,7 +3598,7 @@ onMounted(loadLocalState);
 
 .workshop-spec-identity,
 .workshop-spec-lead {
-  margin: var(--spacing-1) 0 0;
+  margin: 0.25rem 0 0;
 }
 
 .workshop-spec-identity {
@@ -3457,7 +3707,7 @@ onMounted(loadLocalState);
 .workshop-spec-fields {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--spacing-1) var(--spacing-3);
+  gap: 0.25rem var(--spacing-3);
   margin: var(--spacing-3) 0 0;
 }
 
@@ -3477,12 +3727,12 @@ onMounted(loadLocalState);
 }
 
 .workshop-spec-example h4 {
-  margin: 0 0 var(--spacing-1);
+  margin: 0 0 0.25rem;
   font-weight: 600;
 }
 
 .workshop-spec-arrow {
-  margin: var(--spacing-1) 0;
+  margin: 0.25rem 0;
   color: var(--color-text-muted);
 }
 
@@ -3499,7 +3749,7 @@ onMounted(loadLocalState);
 
 .workshop-spec-form label {
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
   min-width: 0;
 }
 
@@ -3513,7 +3763,7 @@ onMounted(loadLocalState);
 }
 
 .workshop-spec-form .workshop-editor {
-  padding: var(--spacing-1) var(--spacing-2);
+  padding: 0.25rem var(--spacing-2);
 }
 
 .workshop-spec-body-editor {
@@ -3534,52 +3784,147 @@ onMounted(loadLocalState);
   color: var(--color-success);
 }
 
-.workshop-body {
+/* ───────── IDE Shell 布局 ─────────
+   顶栏（紧凑进度 + 主操作 + 状态行）+ 三栏主区（产物树 | 对象工作区 | 聊天）
+   + 底部测试用例面板。所有滚动区自己滚动，.workshop-panel 整体不溢出。 */
+.workshop-ide-shell {
   flex: 1;
   min-height: 0;
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-2);
+}
+
+.workshop-ide-topbar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: var(--spacing-2) var(--spacing-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+.workshop-ide-topbar-row {
+  display: flex;
+  align-items: center;
   gap: var(--spacing-3);
 }
 
-.workshop-layout-requirements {
-  grid-template-columns: 1fr;
+/* StageStepper 是多根 fragment 组件：根节点不继承本组件的 scoped 属性，
+ * 普通 scoped 选择器打不中它，必须 :deep() 穿透——否则 flex:1 不生效，
+ * 步骤条缩成内容宽度（350px），六个步骤挤成一团、标签互相叠字。 */
+.workshop-ide-topbar-row :deep(.stage-stepper) {
+  flex: 1;
+  min-width: 0;
 }
 
-.workshop-layout-spec,
-.workshop-layout-generation,
-.workshop-layout-review,
-.workshop-layout-delivery {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+.workshop-ide-status-line {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-ui-note);
 }
 
-.workshop-layout-testing {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+.workshop-ide-main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  position: relative;
+  /* 左树 | 中间弹性 | 右侧聊天。两列宽度优先取用户拖出来的偏好（--workshop-*-width，
+     挂在根元素上）；没有偏好时回落到容器级 fallback，fallback 随视口宽度响应式收窄，
+     且必须是【定值】——手柄位置的 calc 靠它推算列边缘，minmax 弹性区间会对不上。 */
+  --workshop-tree-width-fallback: 12.5rem;
+  --workshop-chat-width-fallback: 26rem;
+  grid-template-columns:
+    var(--workshop-tree-width, var(--workshop-tree-width-fallback)) minmax(0, 1fr)
+    var(--workshop-chat-width, var(--workshop-chat-width-fallback));
+  gap: var(--spacing-2);
 }
 
-.workshop-main-pane,
-.workshop-testing-cases,
-.workshop-trace,
-.workshop-chat {
+.workshop-ide-artifacts {
   min-height: 0;
   min-width: 0;
   overflow: auto;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
+  padding: var(--spacing-2);
 }
 
-.workshop-main-pane,
-.workshop-testing-cases,
-.workshop-trace {
+.workshop-ide-artifacts-title {
+  margin: 0 0 var(--spacing-2);
+  padding-inline: 0.25rem;
+  font-size: var(--font-ui-note);
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.workshop-ide-chat {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+.workshop-ide-chat-panel {
+  flex: 1;
+  min-height: 0;
+}
+
+.workshop-main-pane {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
   padding: var(--spacing-3);
 }
 
-.workshop-chat {
-  overflow: hidden;
+.workshop-main-pane h3 {
+  margin: 0 0 var(--spacing-2);
+  font-size: var(--font-ui-body);
+  font-weight: 600;
+  color: var(--color-text);
 }
 
-.workshop-chat-full {
-  grid-column: 1;
+.workshop-peek-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-2);
+  margin: 0 0 var(--spacing-2);
+  padding: 0.375rem var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-peek-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 1.25rem;
+  padding-inline: var(--spacing-2);
+  border-radius: 999px;
+  background: var(--color-selected);
+  color: var(--color-text);
+  font-size: var(--font-ui-eyebrow);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.workshop-peek-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-muted);
 }
 
 .workshop-editor {
@@ -3591,26 +3936,6 @@ onMounted(loadLocalState);
   color: var(--color-text);
   font-family: var(--font-ui-code);
   font-size: var(--font-ui-note);
-}
-
-/* 用例是一段自然语言，不是代码：用正文字体，行高放松才好读。 */
-.workshop-case textarea {
-  width: 100%;
-  box-sizing: border-box;
-  padding: var(--spacing-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-2);
-  color: var(--color-text);
-  font-family: inherit;
-  font-size: var(--font-ui-body);
-  line-height: 1.6;
-  resize: vertical;
-  /* 框随内容伸缩：一行用例就一行高，不被固定的 rows 撑出空白。支持的浏览器下
-     rows 只是初始高度；不支持的退回固定四行。 */
-  field-sizing: content;
-  min-height: 4.5rem;
-  max-height: 18rem;
 }
 
 .workshop-code {
@@ -3639,34 +3964,6 @@ onMounted(loadLocalState);
 
 .workshop-check-fail {
   color: var(--color-danger);
-}
-
-.workshop-file-browser {
-  display: grid;
-  grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr);
-  gap: var(--spacing-2);
-  min-height: 0;
-}
-
-.workshop-file-tree {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-1);
-  border-inline-end: 1px solid var(--color-border);
-  padding-inline-end: var(--spacing-2);
-}
-
-.workshop-file-tree button {
-  border: 0;
-  background: transparent;
-  color: var(--color-text-muted);
-  text-align: start;
-  overflow-wrap: anywhere;
-}
-
-.workshop-file-tree button.active {
-  color: var(--color-action);
-  font-weight: 600;
 }
 
 .workshop-review-action {
@@ -3707,41 +4004,6 @@ onMounted(loadLocalState);
   font-size: var(--font-ui-note);
 }
 
-.workshop-case-list {
-  display: grid;
-  gap: var(--spacing-2);
-}
-
-.workshop-case {
-  display: grid;
-  gap: var(--spacing-1);
-  padding: var(--spacing-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-}
-
-.workshop-case.selected {
-  border-color: var(--color-action);
-  box-shadow: inset 3px 0 0 var(--color-action);
-}
-
-/* 跑过的用例整个框可点（右栏看它的执行过程）：hover/手型把 affordance 摆出来。 */
-.workshop-case-ran {
-  cursor: pointer;
-  border-color: var(--color-border-strong, var(--color-border));
-}
-
-.workshop-case-ran:hover {
-  border-color: var(--color-action);
-  background: var(--color-surface-2);
-}
-
-.workshop-case-view-run {
-  color: var(--color-action);
-  font-size: var(--font-ui-note);
-  white-space: nowrap;
-}
-
 .workshop-trace-nav {
   display: flex;
   align-items: center;
@@ -3752,16 +4014,6 @@ onMounted(loadLocalState);
   font-size: var(--font-ui-note);
   color: var(--color-text-muted);
   white-space: nowrap;
-}
-
-.workshop-case-head {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-}
-
-.workshop-case-head strong {
-  flex: 1;
 }
 
 /* 跑过的用例：框的标题行有个「已运行」标记，点它右栏显示执行过程。页面不标通过或失败。 */
@@ -3788,16 +4040,6 @@ onMounted(loadLocalState);
   white-space: nowrap;
 }
 
-.workshop-upload {
-  color: var(--color-action);
-  cursor: pointer;
-  font-size: var(--font-ui-note);
-}
-
-.workshop-upload input {
-  display: none;
-}
-
 .workshop-summary {
   display: grid;
   gap: var(--spacing-2);
@@ -3813,39 +4055,24 @@ onMounted(loadLocalState);
   color: var(--color-text-muted);
 }
 
-.workshop-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-3);
-  padding-top: var(--spacing-2);
-  border-top: 1px solid var(--color-border);
+/* 中窄屏收窄默认列宽（只调 fallback，用户拖出的偏好宽度优先） */
+@media (max-width: 75rem) {
+  .workshop-ide-main {
+    --workshop-tree-width-fallback: 10.5rem;
+    --workshop-chat-width-fallback: 20rem;
+  }
 }
 
-.workshop-footer-status {
-  color: var(--color-text-muted);
-  font-size: var(--font-ui-note);
-}
-
-@media (max-width: 64rem) {
-  .workshop-layout-testing,
-  .workshop-layout-spec,
-  .workshop-layout-generation,
-  .workshop-layout-review,
-  .workshop-layout-delivery {
+/* 仅极窄屏（< 896px）退回单列堆叠 */
+@media (max-width: 56rem) {
+  .workshop-ide-main {
     grid-template-columns: 1fr;
     overflow: auto;
   }
 
-  .workshop-body {
-    display: flex;
-    flex-direction: column;
-  }
-
+  .workshop-ide-artifacts,
   .workshop-main-pane,
-  .workshop-testing-cases,
-  .workshop-trace,
-  .workshop-chat {
+  .workshop-ide-chat {
     min-height: 18rem;
   }
 }
@@ -3871,7 +4098,7 @@ onMounted(loadLocalState);
   margin: var(--spacing-2) 0 0;
   padding: 0;
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
 }
 
 .workshop-record-row {
@@ -3895,7 +4122,7 @@ onMounted(loadLocalState);
 
 .workshop-record-main {
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
   min-width: 0;
 }
 
@@ -3907,7 +4134,7 @@ onMounted(loadLocalState);
 
 .workshop-record-side {
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
   text-align: right;
   flex-shrink: 0;
 }
@@ -3932,7 +4159,7 @@ onMounted(loadLocalState);
 }
 
 .workshop-record-detail-head p {
-  margin: var(--spacing-1) 0 0;
+  margin: 0.25rem 0 0;
 }
 
 .workshop-record-grid {
@@ -3956,7 +4183,7 @@ onMounted(loadLocalState);
 
 .workshop-record-card h4,
 .workshop-record-card h5 {
-  margin: 0 0 var(--spacing-1);
+  margin: 0 0 0.25rem;
   font-weight: 600;
 }
 
@@ -3976,7 +4203,7 @@ onMounted(loadLocalState);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
   margin-bottom: var(--spacing-2);
 }
 
@@ -3996,7 +4223,7 @@ onMounted(loadLocalState);
 .workshop-record-checks li,
 .workshop-record-tests li {
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
 }
 
 .workshop-record-checks ul ul,
@@ -4005,7 +4232,7 @@ onMounted(loadLocalState);
   margin: 0;
   padding-left: var(--spacing-2);
   display: grid;
-  gap: var(--spacing-1);
+  gap: 0.25rem;
 }
 
 .workshop-record-receipts li {
@@ -4023,7 +4250,7 @@ onMounted(loadLocalState);
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacing-2);
-  margin-bottom: var(--spacing-1);
+  margin-bottom: 0.25rem;
 }
 
 .workshop-record-file .workshop-code {

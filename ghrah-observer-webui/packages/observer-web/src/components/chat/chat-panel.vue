@@ -49,15 +49,22 @@ const props = defineProps<{
   projectId: string;
   roomId: string;
   /** 发送前的外部闸门（如 Workshop 先切到任务 session）；抛错时这条待发消息标错，不落 Room。 */
-  beforeSend?: () => void | Promise<void>;
+  beforeSend?: (targets: string[]) => void | Promise<void>;
+  /** 受控发送目标；传入后 MessageInput 不再自行维护/重置目标。 */
+  selectedTargets?: readonly string[];
+  /** 隐藏 MessageInput 自带的 Room 目标菜单。 */
+  hideTargetMenu?: boolean;
   /** 锁定收件目标（工坊聊天只发给构造 Agent）：传入后输入框目标钉死为该 agent，
    *  不随房间成员顺序漂移（此前「默认选第一个成员」会把目标跳到先加入的 testagent）。 */
   lockTargetAgentId?: string;
+  /** 可选视角聚焦：只显示与该 Agent 相关的消息（工坊按当前发送目标聚焦）。 */
+  focusAgentId?: string;
 }>();
 
 const emit = defineEmits<{
   roomInvalidated: [target: { projectId: string; roomId: string }];
   openAgent: [target: ChainTarget];
+  "update:selectedTargets": [targets: string[]];
 }>();
 
 const chat = useChatStore();
@@ -254,7 +261,7 @@ async function handleSend(targets: string[], content: string, blocks: ChatBlock[
   deliveryPolicy.value = "queue";
   if (props.beforeSend) {
     try {
-      await props.beforeSend();
+      await props.beforeSend([...targets]);
     } catch (error) {
       chat.markPendingErrorBySeq(
         target,
@@ -567,6 +574,7 @@ function displayName(id: string): string {
           :room-id="roomId"
           :project-id="projectId"
           :can-send="canChat"
+          :focus-agent-id="focusAgentId"
           @retry-send="retrySend"
           @open-agent="emit('openAgent', $event)"
           @vue:before-update="captureRoomLayout"
@@ -660,8 +668,11 @@ function displayName(id: string): string {
       :disabled="!canChat"
       :members="room.members"
       :project-id="projectId"
+      :selected-targets="selectedTargets"
+      :hide-target-menu="hideTargetMenu"
       :lock-target-agent-id="lockTargetAgentId"
       @send="handleSend"
+      @update:selected-targets="emit('update:selectedTargets', $event)"
     >
       <template #before-send>
         <UiSelect

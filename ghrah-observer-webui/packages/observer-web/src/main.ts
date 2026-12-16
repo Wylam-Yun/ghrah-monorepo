@@ -13,6 +13,7 @@ import "./styles/base.css";
 import "./style.css";
 import App from "./app.vue";
 import { initConversationWidth } from "./composables/useConversationWidth";
+import { initWorkshopColumnWidths } from "./composables/useWorkshopColumnWidths";
 import { initFontScale } from "./composables/useFontScale";
 import { initRoomAlign } from "./composables/useRoomAlign";
 import { i18n } from "./i18n";
@@ -31,6 +32,7 @@ function initDarkMode() {
 initDarkMode();
 initFontScale();
 initConversationWidth();
+initWorkshopColumnWidths();
 initRoomAlign();
 
 const app = createApp(App);

@@ -342,6 +342,97 @@ describe("ChatPanel", () => {
     expect(wrapper.text()).toContain("session not ready");
   });
 
+  describe("受控 targets 透传", () => {
+    it("beforeSend 收到实际 targets（含 @mention 扩展）", async () => {
+      const { rooms } = setup();
+      rooms.replaceProjectRooms("p1", [room("r1", "arch", ["frontend", "backend"])], "active");
+      applyTranscript("r1", [logEntry("r1", 1, "architect", "agent", "history")]);
+      const beforeSend = vi.fn().mockResolvedValue(undefined);
+      roomSendMock.mockResolvedValueOnce({ success: true });
+      const wrapper = mount(ChatPanel, {
+        props: { projectId: "p1", roomId: "r1", beforeSend, selectedTargets: ["frontend"] },
+      });
+      await wrapper.vm.$nextTick();
+      // mention 用成员显示名（Name-backend），解析并入实际 targets。
+      await wrapper.find("textarea").setValue("@Name-backend check this");
+      await wrapper.find("form").trigger("submit");
+      await vi.waitFor(() => expect(beforeSend).toHaveBeenCalled());
+      expect(beforeSend).toHaveBeenCalledWith(["frontend", "backend"]);
+    });
+
+    it("受控模式 @mention 只影响本条实际发送，不回写后续消息目标", async () => {
+      const { rooms } = setup();
+      rooms.replaceProjectRooms("p1", [room("r1", "arch", ["frontend", "backend"])], "active");
+      applyTranscript("r1", [logEntry("r1", 1, "architect", "agent", "history")]);
+      roomSendMock.mockResolvedValueOnce({ success: true });
+      const wrapper = mount(ChatPanel, {
+        props: { projectId: "p1", roomId: "r1", selectedTargets: ["frontend"] },
+      });
+      await wrapper.vm.$nextTick();
+      await wrapper.find("textarea").setValue("@Name-backend merge");
+      await wrapper.find("form").trigger("submit");
+      await vi.waitFor(() => expect(roomSendMock).toHaveBeenCalled());
+      expect(roomSendMock.mock.calls[0]?.[3]).toEqual(["frontend", "backend"]);
+      expect(wrapper.emitted("update:selectedTargets")).toBeUndefined();
+    });
+
+    it("hideTargetMenu 传给 MessageInput：工坊受控模式没有目标下拉", async () => {
+      const { rooms } = setup();
+      rooms.replaceProjectRooms("p1", [room("r1", "arch", ["frontend", "backend"])], "active");
+      const wrapper = mount(ChatPanel, {
+        props: {
+          projectId: "p1",
+          roomId: "r1",
+          selectedTargets: ["frontend"],
+          hideTargetMenu: true,
+        },
+      });
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find(".chat-target-trigger").exists()).toBe(false);
+    });
+
+    it("非受控模式发送后 MessageInput 仍按原有 reset 行为工作", async () => {
+      const { rooms } = setup();
+      rooms.replaceProjectRooms("p1", [room("r1", "arch", ["frontend", "backend"])], "active");
+      applyTranscript("r1", [logEntry("r1", 1, "architect", "agent", "history")]);
+      roomSendMock.mockResolvedValue({ success: true });
+      const wrapper = mountPanel("r1");
+      await wrapper.vm.$nextTick();
+      // 下拉切到 backend 再发送：旧行为是发送后回到第一个 agent。
+      await wrapper.find(".chat-target-trigger").trigger("click");
+      const options = wrapper.findAll(".chat-target-option");
+      await options[1].find('input[type="checkbox"]').trigger("change");
+      await wrapper.find("textarea").setValue("reset check");
+      await wrapper.find("form").trigger("submit");
+      await vi.waitFor(() => expect(roomSendMock).toHaveBeenCalled());
+      expect(roomSendMock.mock.calls[0]?.[3]).toEqual(["frontend", "backend"]);
+      // 旧行为：发送后回到第一个 agent（显示名带 Name- 前缀）。
+      expect(wrapper.find(".chat-target-trigger").text()).toContain("@Name-frontend");
+    });
+
+    it("retrySend 仍绕开 beforeSend（既有行为快照）", async () => {
+      setup();
+      applyTranscript("r1", [logEntry("r1", 1, "architect", "agent", "history")]);
+      const beforeSend = vi.fn().mockResolvedValue(undefined);
+      roomSendMock.mockRejectedValueOnce(new Error("connection lost")).mockResolvedValueOnce({
+        success: true,
+      });
+      const wrapper = mount(ChatPanel, {
+        props: { projectId: "p1", roomId: "r1", beforeSend },
+      });
+      await wrapper.vm.$nextTick();
+      await wrapper.find("textarea").setValue("retry me");
+      await wrapper.find("form").trigger("submit");
+      await vi.waitFor(() => expect(beforeSend).toHaveBeenCalledTimes(1));
+      const retry = wrapper.findAll("button").find((button) => button.text() === "Retry sending");
+      expect(retry).toBeDefined();
+      await retry!.trigger("click");
+      // 重试直接重发 pending entry，不再过 beforeSend 闸门。
+      expect(roomSendMock).toHaveBeenCalledTimes(2);
+      expect(beforeSend).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("replays an unacknowledged injection request with the same ID and payload", async () => {
     const { chat } = setup();
     roomSendMock.mockRejectedValueOnce(new Error("connection lost")).mockResolvedValueOnce({

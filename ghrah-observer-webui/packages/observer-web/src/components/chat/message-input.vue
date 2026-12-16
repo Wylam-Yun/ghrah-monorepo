@@ -30,17 +30,30 @@ const props = defineProps<{
   projectId: string;
   /** 测试/嵌入式注入点；正常渲染不传。 */
   attachmentDeps?: AttachmentDeps;
+  /** 受控发送目标；传入后组件只通过 update:selectedTargets 请求变更。 */
+  selectedTargets?: readonly string[];
+  /** 隐藏 Room 目标菜单；输入与 @mention 解析不受影响。 */
+  hideTargetMenu?: boolean;
   /** 锁定收件目标（工坊只发给构造 Agent）：传入后不可切换，不随成员顺序漂移。 */
   lockTargetAgentId?: string;
 }>();
-const emit = defineEmits<{ send: [targets: string[], content: string, blocks: ChatBlock[]] }>();
+const emit = defineEmits<{
+  send: [targets: string[], content: string, blocks: ChatBlock[]];
+  "update:selectedTargets": [targets: string[]];
+}>();
 
 const input = ref("");
 const inputEl = ref<{ element: HTMLTextAreaElement | null } | null>(null);
 const inputField = ref<HTMLElement | null>(null);
 let inputWidthObserver: ResizeObserver | undefined;
-/** 目标选择：恒至少一个 agent（无 agent 成员时为空，退回历史广播语义）。 */
-const selectedTargets = ref<Set<string>>(new Set());
+/** 非受控目标选择：恒至少一个 agent（无 agent 成员时为空，退回历史广播语义）。 */
+const internalSelectedTargets = ref<Set<string>>(new Set());
+const isTargetsControlled = computed(() => props.selectedTargets !== undefined);
+/** 统一读取入口：受控时以外部数组为准，非受控时读内部 Set。 */
+const effectiveTargets = computed<Set<string>>(() => {
+  const controlled = props.selectedTargets;
+  return controlled !== undefined ? new Set(controlled) : internalSelectedTargets.value;
+});
 const targetMenuOpen = ref(false);
 const targetRoot = ref<HTMLElement | null>(null);
 const targetTrigger = ref<HTMLButtonElement | null>(null);
@@ -84,20 +97,40 @@ const memberAgents = computed(() =>
 
 const memberIdsKey = computed(() => memberAgents.value.map((agent) => agent.id).join("|"));
 
+function sameTargetSets(a: Set<string>, b: Set<string>): boolean {
+  return a.size === b.size && [...a].every((id) => b.has(id));
+}
+
+/** 写入目标选择：受控模式只发更新请求；非受控模式维持原有内部状态。 */
+function commitTargets(next: Set<string>) {
+  if (!isTargetsControlled.value) {
+    internalSelectedTargets.value = new Set(next);
+    return;
+  }
+  if (!sameTargetSets(next, effectiveTargets.value)) {
+    emit("update:selectedTargets", [...next]);
+  }
+}
+
 /** 默认选中第一个 agent；成员变化时保留仍有效的选择，失效则回到第一个。
  *  锁定模式（lockTargetAgentId）下目标钉死为该 agent：构造 Agent 重建换 id、
- *  房间里先后顺序变化都不会把目标漂到别的成员（工坊只发构造 Agent）。 */
+ *  房间里先后顺序变化都不会把目标漂到别的成员（工坊只发构造 Agent）。
+ *  受控模式下目标所有权完全归父组件：成员变化只在父组件显式回写后反映，
+ *  子组件绝不裁剪、不填补第一个成员、也不主动 emit 更新请求。 */
 watch(
   [memberIdsKey, () => props.lockTargetAgentId],
   () => {
     const valid = new Set(memberAgents.value.map((agent) => agent.id));
     const locked = props.lockTargetAgentId;
     if (locked) {
-      selectedTargets.value = valid.has(locked) ? new Set([locked]) : new Set();
+      if (!isTargetsControlled.value) {
+        internalSelectedTargets.value = valid.has(locked) ? new Set([locked]) : new Set();
+      }
       return;
     }
-    const kept = [...selectedTargets.value].filter((id) => valid.has(id));
-    selectedTargets.value = new Set(
+    if (isTargetsControlled.value) return;
+    const kept = [...internalSelectedTargets.value].filter((id) => valid.has(id));
+    internalSelectedTargets.value = new Set(
       kept.length > 0 ? kept : memberAgents.value[0] ? [memberAgents.value[0].id] : [],
     );
   },
@@ -105,21 +138,21 @@ watch(
 );
 
 const allTargetsSelected = computed(
-  () => memberAgents.value.length > 0 && selectedTargets.value.size === memberAgents.value.length,
+  () => memberAgents.value.length > 0 && effectiveTargets.value.size === memberAgents.value.length,
 );
 const targetLabel = computed(() => {
   // 单选优先显示 @name（只有一个 agent 时与「全部」等价，但 @name 更具体）。
-  if (selectedTargets.value.size === 1) {
-    const id = [...selectedTargets.value][0];
+  if (effectiveTargets.value.size === 1) {
+    const id = [...effectiveTargets.value][0];
     const name = memberAgents.value.find((agent) => agent.id === id)?.name ?? id;
     return `@${name}`;
   }
   if (allTargetsSelected.value) return t("chat.input.targetAll");
-  return t("chat.input.targetCount", { count: selectedTargets.value.size });
+  return t("chat.input.targetCount", { count: effectiveTargets.value.size });
 });
 
 function toggleTarget(id: string) {
-  const next = new Set(selectedTargets.value);
+  const next = new Set(effectiveTargets.value);
   if (next.has(id)) {
     // 至少保留一个目标：取消最后一个时忽略，避免退回广播语义。
     if (next.size <= 1) return;
@@ -127,12 +160,12 @@ function toggleTarget(id: string) {
   } else {
     next.add(id);
   }
-  selectedTargets.value = next;
+  commitTargets(next);
 }
 
 function onTargetCheckbox(id: string, event: Event) {
   const target = event.target as HTMLInputElement;
-  const next = new Set(selectedTargets.value);
+  const next = new Set(effectiveTargets.value);
   if (next.has(id)) {
     if (next.size <= 1) {
       target.checked = true;
@@ -142,17 +175,17 @@ function onTargetCheckbox(id: string, event: Event) {
   } else {
     next.add(id);
   }
-  selectedTargets.value = next;
+  commitTargets(next);
 }
 
 function selectAllTargets() {
-  selectedTargets.value = new Set(memberAgents.value.map((agent) => agent.id));
+  commitTargets(new Set(memberAgents.value.map((agent) => agent.id)));
 }
 
 /** 取消全选 = 回到默认的第一个 agent（发送目标恒非空）。 */
 function clearAllTargets() {
   const first = memberAgents.value[0];
-  selectedTargets.value = new Set(first ? [first.id] : []);
+  commitTargets(new Set(first ? [first.id] : []));
 }
 
 function closeTargetMenu() {
@@ -255,19 +288,33 @@ function handleSubmit() {
   const blocks = attachments.blocks.value;
   if (!raw && blocks.length === 0) return;
   const parsed = parseLeadingMentions(raw);
-  const targets = new Set(selectedTargets.value);
+  let targets = new Set(effectiveTargets.value);
   for (const t of parsed.targets) targets.add(t);
   // 锁定模式下目标只有锁定的 agent：它不在成员表（如构造 Agent 重建换 id
   // 的窗口）就不发，宁可让用户等重连也不能误投给房间里别的 agent。
   if (props.lockTargetAgentId && !targets.has(props.lockTargetAgentId)) return;
-  // 有 agent 成员时发送目标恒非空（默认第一个 agent）；无成员时保留历史广播语义。
-  if (targets.size === 0 && memberAgents.value[0]) targets.add(memberAgents.value[0].id);
+  if (isTargetsControlled.value) {
+    // 受控模式没有「默认第一个 agent」兜底：父组件指定的目标此刻不在房间，
+    // 就直接拒发，绝不改投成员表里的其他人。@mention 合入的目标也按成员表过滤。
+    const memberIds = new Set(memberAgents.value.map((agent) => agent.id));
+    const validTargets = [...targets].filter((id) => memberIds.has(id));
+    if (validTargets.length === 0) return;
+    targets = new Set(validTargets);
+  } else if (targets.size === 0 && memberAgents.value[0]) {
+    // 非受控模式保留历史语义：有 agent 成员时发送目标恒非空（默认第一个 agent）。
+    targets.add(memberAgents.value[0].id);
+  }
   // 有前导 @ 被解析时 content 取剥离后剩余；否则 content 取原文。
   const content = parsed.targets.length > 0 ? parsed.content : raw;
   if (!content && blocks.length === 0) return;
   emit("send", [...targets], content, blocks);
   input.value = "";
-  selectedTargets.value = new Set(memberAgents.value[0] ? [memberAgents.value[0].id] : []);
+  // 非受控模式保持旧行为：发送后回到第一个 agent；受控模式完全由调用方决定是否保留/回写。
+  if (!isTargetsControlled.value) {
+    internalSelectedTargets.value = new Set(
+      memberAgents.value[0] ? [memberAgents.value[0].id] : [],
+    );
+  }
   targetMenuOpen.value = false;
   attachments.clear();
 }
@@ -309,7 +356,7 @@ function onPaste(event: ClipboardEvent) {
 }
 
 const selectedTargetNames = computed(() =>
-  [...selectedTargets.value]
+  [...effectiveTargets.value]
     .map((id) => memberAgents.value.find((agent) => agent.id === id)?.name ?? id)
     .filter(Boolean),
 );
@@ -397,7 +444,7 @@ const placeholder = computed(() =>
       />
 
       <div
-        v-if="memberAgents.length > 0 && !props.lockTargetAgentId"
+        v-if="!props.hideTargetMenu && !props.lockTargetAgentId && memberAgents.length > 0"
         ref="targetRoot"
         class="chat-target"
         @focusout="onTargetFocusout"
@@ -434,7 +481,7 @@ const placeholder = computed(() =>
           <label v-for="agent in memberAgents" :key="agent.id" class="chat-target-option">
             <input
               type="checkbox"
-              :checked="selectedTargets.has(agent.id)"
+              :checked="effectiveTargets.has(agent.id)"
               @change="onTargetCheckbox(agent.id, $event)"
             />
             <span>@{{ agent.name }}</span>

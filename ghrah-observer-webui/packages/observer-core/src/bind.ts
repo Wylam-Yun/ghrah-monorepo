@@ -560,6 +560,11 @@ export function connectStores(
     projects.onProjectEvent(payload);
     void syncProject(payload.project.project_id);
   });
+  client.on(EventType.PROJECT_AGENT_REBUILT, (msg: ServerMessage) => {
+    const payload = msg.payload as ProjectAgentEventPayload;
+    projects.onProjectEvent(payload);
+    void syncProject(payload.project.project_id);
+  });
   client.on(EventType.PROJECT_AGENT_REMOVED, (msg: ServerMessage) => {
     const payload = msg.payload as ProjectAgentEventPayload;
     projects.onProjectEvent(payload);
@@ -721,6 +726,7 @@ export function connectStores(
     EventType.PROJECT_STOPPED,
     EventType.PROJECT_RECOVERY_SET,
     EventType.PROJECT_AGENT_ADDED,
+    EventType.PROJECT_AGENT_REBUILT,
     EventType.PROJECT_AGENT_REMOVED,
     EventType.PROJECT_DELETED,
     EventType.SESSION_CREATED,

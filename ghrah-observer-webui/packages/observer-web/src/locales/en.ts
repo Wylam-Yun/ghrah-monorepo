@@ -577,6 +577,8 @@ export default {
       envMounted: "mounted",
       envMountFailed: "Some members failed to mount: {detail}",
       envNoTarget: "No test agent or artifact members found — cannot prepare the environment.",
+      envBlockedRun:
+        "The test environment is still not ready after automatic preparation, so the run did not start. Check the mount errors above.",
       fileErrors: {
         "empty-file": "The file is empty.",
         "json-shape": "JSON must be an array, or an object with a cases array.",
@@ -603,6 +605,44 @@ export default {
       downloading: "Downloading…",
       installedNote:
         "Installation in this instance and zip export are separate artifacts; both receipts are retained.",
+    },
+    ide: {
+      artifacts: "Task navigation",
+      sections: {
+        spec: "Spec",
+        artifacts: "Artifacts",
+        validation: "Validation",
+        testing: "Testing",
+        delivery: "Delivery",
+      },
+      currentSpec: "Spec (drafting)",
+      emptySpec: "No Spec yet. It forms here as you chat with the builder agent.",
+      emptyArtifacts: "No artifacts yet.",
+      noSelection: "Nothing selected.",
+      previewBadge: "Preview",
+      backToTrace: "Back to trace",
+      agentTemplate: "Agent template",
+      validation: "Generation and validation",
+      testingTrace: "Execution trace",
+      deliverySummary: "Delivery summary",
+      unknownFormat: "Preview only: this file type has no dedicated viewer or editor yet.",
+      resize: {
+        handle: "Resize workshop columns",
+        hint: "Drag to resize · double-click to reset",
+      },
+      chatTarget: {
+        label: "Send to:",
+        builder: "Builder",
+        test: "Test",
+        testUnavailable: "The test agent is not available yet.",
+      },
+      testPanel: {
+        expand: "Expand test cases",
+        collapse: "Collapse test cases",
+        resize: "Resize test cases panel",
+        notActive:
+          "Run and environment preparation become available once the task reaches the environment test step.",
+      },
     },
   },
   quality: {

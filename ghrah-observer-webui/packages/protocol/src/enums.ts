@@ -88,6 +88,7 @@ export enum CommandType {
   PROJECT_RESTORE = "project_restore",
   PROJECT_DELETE = "project_delete",
   PROJECT_ADD_AGENT = "project_add_agent",
+  PROJECT_REBUILD_AGENT = "project_rebuild_agent",
   AGENT_ENTITY = "agent_entity",
   AGENT_ENTITY_CREATE = "agent_entity_create",
   AGENT_ENTITY_LIST = "agent_entity_list",
@@ -185,6 +186,7 @@ export enum EventType {
   PROJECT_RESUMED = "project_resumed",
   PROJECT_STOPPED = "project_stopped",
   PROJECT_AGENT_ADDED = "project_agent_added",
+  PROJECT_AGENT_REBUILT = "project_agent_rebuilt",
   PROJECT_AGENT_REMOVED = "project_agent_removed",
   PROJECT_RECOVERY_SET = "project_recovery_set",
 
@@ -337,6 +339,7 @@ export const PROJECT_COMMANDS: ReadonlySet<string> = new Set([
   CommandType.PROJECT_RESTORE,
   CommandType.PROJECT_DELETE,
   CommandType.PROJECT_ADD_AGENT,
+  CommandType.PROJECT_REBUILD_AGENT,
   CommandType.AGENT_ENTITY,
   CommandType.AGENT_ENTITY_CREATE,
   CommandType.AGENT_ENTITY_LIST,

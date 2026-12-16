@@ -39,7 +39,7 @@ describe("MockHttpServer", () => {
     const server = createMockHttpServer({ port: 0, host: "127.0.0.1", state });
     servers.push(server);
     await server.start();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     try {
       const project = state.handleCommand(CommandType.PROJECT_CREATE, { name: "transcript-http" });
       const projectId = (project.data as { project: { project_id: string } }).project.project_id;
