@@ -32,6 +32,32 @@ __all__ = ["CONTEXT_SCHEMA_VERSION", "ABILITY_TREE_SCHEMA_VERSION", "SqliteSessi
 CONTEXT_SCHEMA_VERSION = 4
 ABILITY_TREE_SCHEMA_VERSION = 6
 _REQUIRED_TABLES = frozenset({"nodes", "sessions", "branches"})
+_REQUIRED_COLUMNS = {
+    "branches": {"branch_id", "session_id", "name", "head_node_id", "lifecycle"},
+    "sessions": {
+        "session_id",
+        "agent_name",
+        "name",
+        "root_node_id",
+        "active_branch_id",
+        "lifecycle",
+        "system_prompt",
+        "created_at",
+    },
+    "nodes": {
+        "id",
+        "parent_id",
+        "session_id",
+        "timestamp",
+        "iteration",
+        "created_on_branch_id",
+        "is_snapshot",
+        "messages_delta",
+        "messages_snapshot",
+        "action_results",
+        "metadata",
+    },
+}
 
 
 def _row_text(row: sqlite3.Row, key: str) -> str | None:
@@ -106,13 +132,14 @@ class SqliteSessionSource:
             actual = self._schema_version(table)
             if actual is not None and actual != expected:
                 raise SourceSchemaError(f"{table}.version={actual}，期望 {expected}")
-        columns = {
-            row["name"] for row in self._connection.execute("pragma table_info(nodes)").fetchall()
-        }
-        required = {"id", "session_id", "iteration", "messages_delta", "messages_snapshot"}
-        missing_columns = sorted(required - columns)
-        if missing_columns:
-            raise SourceSchemaError(f"nodes 缺少列: {', '.join(missing_columns)}")
+        for table, required in _REQUIRED_COLUMNS.items():
+            columns = {
+                row["name"]
+                for row in self._connection.execute(f"pragma table_info({table})").fetchall()
+            }
+            missing_columns = sorted(required - columns)
+            if missing_columns:
+                raise SourceSchemaError(f"{table} 缺少列: {', '.join(missing_columns)}")
 
     def _schema_version(self, table: str) -> int | None:
         try:

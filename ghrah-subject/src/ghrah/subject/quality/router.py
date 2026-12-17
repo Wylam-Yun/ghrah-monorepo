@@ -27,6 +27,7 @@ from ghrah.protocol.quality_control import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from ghrah.subject.ability_creator.service import CreatorError, resolve_draft_directory
 from ghrah.subject.quality.config import QualityHttpConfig
 from ghrah.subject.quality.errors import QualityCheckError
 from ghrah.subject.quality.locate import locate_ability_package
@@ -57,8 +58,8 @@ _STATUS_BY_CODE: dict[str, int] = {
 class CreateTaskBody(BaseModel):
     """创建检查任务的请求体；未知字段一律拒绝，避免"静默忽略参数"。
 
-    ``package``（能力包绝对路径）与 ``ability``（Ability 身份）二选一：页面从能力包
-    分组接口只拿得到身份，由服务端定位成真实目录；两条都给或都不给都拒绝。
+    ``package``（绝对路径）、``ability``（已安装身份）和 ``draft_id``（工坊草稿）
+    三选一，由服务端定位需要检查的能力包。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -66,6 +67,7 @@ class CreateTaskBody(BaseModel):
     package: str | None = None
     ability: str | None = None
     ability_version: str | None = None
+    draft_id: str | None = None
     skill: str | None = None
     project_id: str | None = None
     model_endpoint: str | None = None
@@ -108,25 +110,42 @@ async def _call(function: Callable[..., Awaitable[Any]], *args: Any, **kwargs: A
         raise _http_error(exc) from exc
 
 
-def _resolve_package(body: CreateTaskBody, ability_roots: tuple[Path, ...]) -> str:
-    """把请求体解析成能力包目录：``package`` 与 ``ability`` 二选一。
+def _resolve_package(
+    body: CreateTaskBody, ability_roots: tuple[Path, ...], draft_root: Path | None
+) -> str:
+    """将唯一指定的能力包来源解析成目录，定位失败时返回对应 HTTP 错误。"""
 
-    Raises:
-        HTTPException: 两个都给 / 都没给（400），或身份定位失败（按领域错误码映射）
-    """
-
-    if body.package is not None and body.ability is not None:
+    sources = (body.package, body.ability, body.draft_id)
+    if sum(value is not None for value in sources) != 1:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "invalid_request", "detail": "package 与 ability 只能二选一"},
+            detail={
+                "code": "invalid_request",
+                "detail": "package、ability 与 draft_id 必须且只能提供一项",
+            },
         )
     if body.package is not None:
         return body.package
-    if body.ability is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "invalid_request", "detail": "必须提供 package 或 ability 之一"},
-        )
+    if body.draft_id is not None:
+        if draft_root is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "unavailable", "detail": "构造草稿目录未配置"},
+            )
+        try:
+            draft = resolve_draft_directory(draft_root, body.draft_id)
+        except CreatorError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": exc.code, "detail": exc.message},
+            ) from exc
+        if (draft / "ability.yaml").is_symlink():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "invalid_input", "detail": "草稿定义文件不能是符号链接"},
+            )
+        return str(draft)
+    assert body.ability is not None
     try:
         located = locate_ability_package(
             body.ability,
@@ -176,6 +195,7 @@ def create_router(
     config: QualityHttpConfig | None = None,
     project_store: Any | None = None,
     ability_roots: tuple[Path, ...] = (),
+    draft_root: Path | None = None,
 ) -> APIRouter:
     """构造质量检查路由；测试可注入 service 与配置。
 
@@ -184,6 +204,7 @@ def create_router(
         config: HTTP 层配置；``None`` 时读环境变量
         project_store: Project 存储端口；装配了就在创建时校验 ``project_id`` 存在
         ability_roots: 解析 ``ability`` 身份用的用户安装根（``<root>/<ns>/<name>/<ver>``）
+        draft_root: 解析工坊草稿 id 的实例草稿根目录
 
     Returns:
         挂在 ``/api/v1/quality`` 下的路由
@@ -250,13 +271,13 @@ def create_router(
 
     @router.post("/tasks", status_code=status.HTTP_201_CREATED)
     async def create_task(body: CreateTaskBody) -> dict[str, Any]:
-        """创建一次检查任务；``package`` 与 ``ability`` 二选一，``auto_start=false`` 只入库。"""
+        """检查能力包或工坊草稿；``auto_start=false`` 只创建任务。"""
 
         await ensure_project(body.project_id)
         handle = await _call(
             resolved.create,
             root=resolved_config.root,
-            package=_resolve_package(body, ability_roots),
+            package=_resolve_package(body, ability_roots, draft_root),
             skill=body.skill,
             project_id=body.project_id,
             model_endpoint=body.model_endpoint,

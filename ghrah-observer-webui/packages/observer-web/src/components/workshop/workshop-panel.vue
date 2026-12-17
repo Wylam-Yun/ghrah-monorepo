@@ -9,6 +9,7 @@ import {
   useActionChainsStore,
   useAgentsStore,
   useBranchesStore,
+  useConnectionStore,
   useHitlStore,
   useProjectsStore,
   useRoomsStore,
@@ -17,7 +18,7 @@ import {
   type AgentTarget,
 } from "@ghrah/observer-core";
 import type { RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
 import TemplatePreview from "./template-preview.vue";
@@ -27,9 +28,12 @@ import StageStepper from "@/components/ui/stage-stepper.vue";
 import type { StageStepperNode } from "@/components/ui/stage-stepper";
 import UiButton from "@/components/ui/button.vue";
 import UiTextField from "@/components/ui/text-field.vue";
+import { useQualityCheck } from "@/composables/useQualityCheck";
 import WorkshopAgentTargetBar from "./workshop-agent-target-bar.vue";
 import WorkshopArtifactTree from "./workshop-artifact-tree.vue";
 import WorkshopColumnResizer from "./workshop-column-resizer.vue";
+import WorkshopEvolutionDialog from "./workshop-evolution-dialog.vue";
+import WorkshopQualityDialog from "./workshop-quality-dialog.vue";
 import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
 import {
   WORKSHOP_CHAT_WIDTH_MAX_REM,
@@ -114,15 +118,22 @@ import {
 } from "./workshop-storage";
 
 const props = defineProps<{ projectId: string }>();
+const emit = defineEmits<{
+  openQualityCheck: [target: { projectId: string; checkId: string }];
+}>();
 
 const { t } = useI18n();
 const observer = useObserver();
+const connection = useConnectionStore();
 const projects = useProjectsStore();
 const agents = useAgentsStore();
 const rooms = useRoomsStore();
 const sessions = useSessionsStore();
 const branches = useBranchesStore();
 const actionChains = useActionChainsStore();
+const workshopActive = ref(true);
+onActivated(() => (workshopActive.value = true));
+onDeactivated(() => (workshopActive.value = false));
 const transcript = useTranscriptStore();
 const hitl = useHitlStore();
 // Spec 正文按 Markdown 渲染，和聊天消息用同一个渲染器（已禁原始 HTML、限制链接协议）。
@@ -310,34 +321,43 @@ function loadLocalState() {
   }
 }
 
-function builderNodes() {
+const builderTarget = computed<AgentTarget | null>(() => {
   const current = builder.value;
-  if (!current) return [];
-  const target: AgentTarget = {
+  if (!current) return null;
+  return {
     projectId: current.projectId,
     agentId: current.agentId,
     agentName: current.agentName,
   };
+});
+
+const builderChainTarget = computed(() => {
+  const target = builderTarget.value;
+  if (!target) return null;
   const sessionId =
     task.value?.sessionId ??
     sessions.activeSessionId(target) ??
     sessions.sessionsForAgent(target)[0]?.target.sessionId;
-  if (sessionId) {
-    const sessionTarget = { ...target, sessionId };
-    const branchId =
-      branches.activeBranchId(sessionTarget) ??
-      branches.branchesForSession(sessionTarget)[0]?.target.branchId;
-    if (branchId) return actionChains.getChain({ ...sessionTarget, branchId });
-  }
+  if (!sessionId) return null;
+  const sessionTarget = { ...target, sessionId };
+  const branchId =
+    branches.activeBranchId(sessionTarget) ??
+    branches.branchesForSession(sessionTarget)[0]?.target.branchId;
+  return branchId ? { ...sessionTarget, branchId } : null;
+});
+
+const orderedBuilderNodes = computed(() => {
+  const target = builderTarget.value;
+  if (!target) return [];
+  const chain = builderChainTarget.value;
+  if (chain) return actionChains.getChain(chain);
   return [...actionChains.chains.values()]
     .filter(
       (chain) =>
         chain.target.projectId === target.projectId && chain.target.agentId === target.agentId,
     )
     .flatMap((chain) => chain.nodes);
-}
-
-const orderedBuilderNodes = computed(() => builderNodes());
+});
 const latestNodeId = computed(() => {
   const nodes = deriveWorkshopState({
     nodes: orderedBuilderNodes.value,
@@ -2467,6 +2487,76 @@ const nextLabel = computed(() => {
   if (key === "delivery") return t("workshop.actions.finishDelivery");
   return "";
 });
+
+/* ───────────── 审阅页的质检与自动进化入口 ───────────── */
+
+const qualityDialogOpen = ref(false);
+const evolutionDialogOpen = ref(false);
+const quality = useQualityCheck({ pollOnConnect: false });
+
+const draftQualityCheckId = computed(() => {
+  const draftId = derived.value.artifacts.draftId;
+  if (!draftId) return null;
+  return (
+    quality.tasks.value.find((check) => check.package.split(/[/\\]/).at(-1) === `draft-${draftId}`)
+      ?.check_id ?? null
+  );
+});
+const currentQualityCheckId = computed(
+  () => task.value?.qualityCheckId ?? draftQualityCheckId.value,
+);
+
+function openQualityCheck(checkId: string) {
+  qualityDialogOpen.value = false;
+  emit("openQualityCheck", { projectId: props.projectId, checkId });
+}
+
+function openCreatedQualityCheck(checkId: string) {
+  if (task.value) patchTaskRecord(task.value.taskId, { qualityCheckId: checkId });
+  openQualityCheck(checkId);
+}
+
+watch(
+  [workshopActive, () => connection.state, () => derived.value.artifacts.draftId],
+  ([active, state, draftId]) => {
+    if (active && state === "connected" && draftId) {
+      void quality.connect(props.projectId).catch(() => undefined);
+    }
+  },
+  { immediate: true },
+);
+
+const reviewReached = computed(() => furthestIndex.value >= WORKSHOP_NODE_KEYS.indexOf("review"));
+
+/** 安装前检查当前构造草稿，安装后按回执定位已安装版本。 */
+const qualityTarget = computed(() => {
+  if (task.value?.kind !== "skill") return null;
+  const artifacts = derived.value.artifacts;
+  const draftId = artifacts.install ? null : artifacts.draftId;
+  if (!artifacts.install && !draftId) return null;
+  const info = draftId ? (artifacts.packageInfo ?? packageInfo.value) : packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  const version = typeof info?.version === "string" ? info.version : "";
+  if (!namespace || !name || !version) return null;
+  const member = draftId
+    ? artifacts.authoredFiles.filter((file) => file.tool === "author_skill").at(-1)
+    : artifactMemberRecords()[0];
+  const skill = member?.member.split(".").pop() ?? "";
+  if (!skill) return null;
+  return { ability: `${namespace}.${name}`, version, skill, draftId };
+});
+
+/** 进化入口目标：能力全名（不含版本，按包目录最新解析）。 */
+const evolutionTarget = computed(() => {
+  if (!task.value || task.value.kind === "agent_template") return null;
+  const info = packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  if (!namespace || !name) return null;
+  return `${namespace}.${name}`;
+});
+
 const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
   const key = viewNode.value;
@@ -2647,6 +2737,40 @@ watch(
 );
 
 watch(
+  [
+    workshopActive,
+    () => connection.state,
+    () => task.value?.taskId,
+    () => builderTarget.value?.agentId,
+  ],
+  ([active, state, taskId]) => {
+    const target = builderTarget.value;
+    if (active && state === "connected" && taskId && target) {
+      void actionChains.readCatalog(target).catch(() => undefined);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  [
+    workshopActive,
+    () => connection.state,
+    () => task.value?.taskId,
+    () => builderChainTarget.value?.agentId,
+    () => builderChainTarget.value?.sessionId,
+    () => builderChainTarget.value?.branchId,
+  ],
+  ([active, state, taskId]) => {
+    const chain = builderChainTarget.value;
+    if (active && state === "connected" && taskId && chain) {
+      void actionChains.readHistory(chain).catch(() => undefined);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
   () => task.value?.currentNode,
   (node) => {
     // 任务推进（构造 Agent 侧的自动推进）后中间不留在旧对象上。
@@ -2725,6 +2849,33 @@ onMounted(loadLocalState);
                 compact
                 @select="selectNode"
               />
+              <UiButton
+                v-if="qualityTarget && reviewReached"
+                class="workshop-quality-action"
+                variant="secondary"
+                size="sm"
+                @click="qualityDialogOpen = true"
+              >
+                {{ t("workshop.quality.button") }}
+              </UiButton>
+              <UiButton
+                v-if="currentQualityCheckId"
+                class="workshop-quality-action"
+                variant="secondary"
+                size="sm"
+                @click="openQualityCheck(currentQualityCheckId)"
+              >
+                {{ t("workshop.quality.viewReport") }}
+              </UiButton>
+              <UiButton
+                v-if="evolutionTarget && (reviewReached || viewNode === 'generation')"
+                class="workshop-quality-action"
+                variant="secondary"
+                size="sm"
+                @click="evolutionDialogOpen = true"
+              >
+                {{ t("workshop.evolution.button") }}
+              </UiButton>
               <UiButton
                 v-if="nextLabel"
                 class="workshop-primary-action"
@@ -3496,6 +3647,22 @@ onMounted(loadLocalState);
         <p v-else class="workshop-muted">{{ t("workshop.records.notFound") }}</p>
       </section>
     </template>
+
+    <WorkshopQualityDialog
+      v-if="qualityDialogOpen && qualityTarget"
+      :ability="qualityTarget.ability"
+      :ability-version="qualityTarget.version"
+      :draft-id="qualityTarget.draftId"
+      :skill="qualityTarget.skill"
+      :project-id="props.projectId"
+      @close="qualityDialogOpen = false"
+      @created="openCreatedQualityCheck"
+    />
+    <WorkshopEvolutionDialog
+      v-if="evolutionDialogOpen && evolutionTarget"
+      :ability-full-name="evolutionTarget"
+      @close="evolutionDialogOpen = false"
+    />
   </section>
 </template>
 

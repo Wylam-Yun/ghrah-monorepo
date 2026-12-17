@@ -25,6 +25,7 @@ export interface WorkshopTaskRecord {
   testingFinished: boolean;
   deliveryFinished: boolean;
   packageDownloaded: boolean;
+  qualityCheckId?: string;
   invalidateAfterNodeId: string | null;
   /** 记录列表里显示的名字：Spec 的标题；还没起草 Spec 时为空。 */
   title: string;
@@ -167,6 +168,7 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
     testingFinished: row.testingFinished === true,
     deliveryFinished: row.deliveryFinished === true,
     packageDownloaded: row.packageDownloaded === true,
+    ...(typeof row.qualityCheckId === "string" ? { qualityCheckId: row.qualityCheckId } : {}),
     invalidateAfterNodeId:
       typeof row.invalidateAfterNodeId === "string" ? row.invalidateAfterNodeId : null,
     // v2 之前没有这个字段；旧记录没有名字是正常的，不编造。

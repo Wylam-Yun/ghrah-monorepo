@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  type QualityCheckHandleView,
+  QualityCheckHandleViewSchema,
   type QualityCheckReportView,
   QualityCheckReportViewSchema,
   type QualityCheckStatusView,
@@ -34,13 +36,16 @@ export type QualitySkillOption = {
   origin: string;
 };
 
-export type CreateQualityTaskInput = {
-  ability: string;
-  ability_version: string;
+export type CreateQualityTaskInput = (
+  | { ability: string; ability_version: string; draft_id?: never }
+  | { draft_id: string; ability?: never; ability_version?: never }
+) & {
   skill: string;
   model_endpoint: string | null;
   max_turns: number | null;
   max_tool_calls: number | null;
+  /** 整体超时预算（秒）：默认 300 在慢网关下不够用，页面上预填 900。 */
+  timeout_s?: number | null;
   auto_start: boolean;
 };
 
@@ -152,7 +157,7 @@ function pickVersion(group: RawGroup): string {
   );
 }
 
-export function useQualityCheck() {
+export function useQualityCheck({ pollOnConnect = true } = {}) {
   const root = ref("");
   const projectId = ref<string | null>(null);
   const tasks = ref<QualityTask[]>([]);
@@ -260,15 +265,15 @@ export function useQualityCheck() {
     }
   }
 
-  async function create(input: CreateQualityTaskInput): Promise<QualityTask | null> {
+  async function create(input: CreateQualityTaskInput): Promise<QualityCheckHandleView | null> {
     try {
-      const payload = (await qualityRequest(`${API_PREFIX}/tasks`, {
+      const payload = await qualityRequest(`${API_PREFIX}/tasks`, {
         method: "POST",
         body: JSON.stringify({ ...input, project_id: projectId.value }),
-      })) as { check_id?: string };
+      });
+      const created = QualityCheckHandleViewSchema.parse(payload);
       await refresh();
-      const created = tasks.value.find((task) => task.check_id === payload.check_id);
-      return created ?? null;
+      return created;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
       return null;
@@ -347,7 +352,7 @@ export function useQualityCheck() {
     }
     await loadConfig();
     await refresh();
-    if (activeTasks.value.length > 0) startPolling();
+    if (pollOnConnect && activeTasks.value.length > 0) startPolling();
   }
 
   if (getCurrentInstance()) onUnmounted(stopPolling);

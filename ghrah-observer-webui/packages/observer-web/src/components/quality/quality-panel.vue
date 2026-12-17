@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 <script setup lang="ts">
 import type { QualityCheckSummaryView } from "@ghrah/protocol";
 import { useProjectsStore } from "@ghrah/observer-core";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import QualityCreateDialog from "@/components/quality/quality-create-dialog.vue";
 import QualityReport from "@/components/quality/quality-report.vue";
@@ -20,7 +20,7 @@ import {
   useQualityCheck,
 } from "@/composables/useQualityCheck";
 
-const props = defineProps<{ projectId: string }>();
+const props = defineProps<{ projectId: string; requestedCheckId?: string }>();
 const { t } = useI18n();
 const projects = useProjectsStore();
 const quality = useQualityCheck();
@@ -79,8 +79,23 @@ const counts = computed(() => ({
 }));
 
 watch(
-  () => props.projectId,
-  () => void loadProject(),
+  [() => props.projectId, () => props.requestedCheckId],
+  async ([projectId, checkId], _, onCleanup) => {
+    let stale = false;
+    onCleanup(() => {
+      stale = true;
+    });
+    selectedId.value = null;
+    if (!projectId) return;
+    await quality.connect(projectId);
+    if (stale) return;
+    if (checkId) filter.value = "all";
+    const task = checkId
+      ? quality.tasks.value.find((item) => item.check_id === checkId)
+      : quality.tasks.value[0];
+    if (task) await selectTask(task.check_id);
+  },
+  { immediate: true },
 );
 
 watch(
@@ -90,16 +105,6 @@ watch(
     else quality.stopPolling();
   },
 );
-
-onMounted(() => void loadProject());
-
-async function loadProject(): Promise<void> {
-  selectedId.value = null;
-  if (!props.projectId) return;
-  await quality.connect(props.projectId);
-  selectedId.value = quality.tasks.value[0]?.check_id ?? null;
-  if (selectedId.value) await ensureReport(selectedId.value);
-}
 
 async function ensureReport(checkId: string): Promise<void> {
   const task = quality.tasks.value.find((item) => item.check_id === checkId);

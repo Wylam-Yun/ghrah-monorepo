@@ -131,6 +131,21 @@ describe("QualityPanel", () => {
     expect(wrapper.text()).toContain("research");
   });
 
+  it("selects the requested task on open and when switching to another check", async () => {
+    activateProject();
+    stubApi(true);
+    const wrapper = mount(QualityPanel, {
+      props: { projectId: "p1", requestedCheckId: SUMMARY.check_id },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wrapper.get(".quality-title-id").text()).toContain(SUMMARY.check_id);
+
+    await wrapper.setProps({ requestedCheckId: "newid999" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wrapper.get(".quality-title-id").text()).toContain("newid999");
+    wrapper.unmount();
+  });
+
   it("offers retry for a failed task and posts to start", async () => {
     activateProject();
     const fetchMock = stubApi(false, true);
