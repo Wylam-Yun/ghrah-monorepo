@@ -30,6 +30,8 @@ import UiTextField from "@/components/ui/text-field.vue";
 import WorkshopAgentTargetBar from "./workshop-agent-target-bar.vue";
 import WorkshopArtifactTree from "./workshop-artifact-tree.vue";
 import WorkshopColumnResizer from "./workshop-column-resizer.vue";
+import WorkshopEvolutionDialog from "./workshop-evolution-dialog.vue";
+import WorkshopQualityDialog from "./workshop-quality-dialog.vue";
 import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
 import {
   WORKSHOP_CHAT_WIDTH_MAX_REM,
@@ -2457,6 +2459,37 @@ const nextLabel = computed(() => {
   if (key === "delivery") return t("workshop.actions.finishDelivery");
   return "";
 });
+
+/* ───────────── 质检入口：审阅页安装完成后可对当前产物发起质检 ───────────── */
+
+const qualityDialogOpen = ref(false);
+const evolutionDialogOpen = ref(false);
+
+/** 当前任务可提交质检的身份：安装回执（或 Spec）里的 ns.name + 版本 + 首个 Skill 成员键。
+ * Agent 模板任务没有可检的 Skill 成员，不提供入口。 */
+const qualityTarget = computed(() => {
+  if (!task.value || task.value.kind === "agent_template") return null;
+  const info = packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  const version = typeof info?.version === "string" ? info.version : "";
+  if (!namespace || !name || !version) return null;
+  const member = artifactMemberRecords()[0]?.member ?? "";
+  const skill = member.split(".").pop() ?? "";
+  if (!skill) return null;
+  return { ability: `${namespace}.${name}`, version, skill };
+});
+
+/** 进化入口目标：能力全名（不含版本，按包目录最新解析）。 */
+const evolutionTarget = computed(() => {
+  if (!task.value || task.value.kind === "agent_template") return null;
+  const info = packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  if (!namespace || !name) return null;
+  return `${namespace}.${name}`;
+});
+
 const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
   const key = viewNode.value;
@@ -2715,6 +2748,24 @@ onMounted(loadLocalState);
                 compact
                 @select="selectNode"
               />
+              <UiButton
+                v-if="qualityTarget && viewNode !== 'requirements' && viewNode !== 'spec'"
+                class="workshop-quality-action"
+                variant="secondary"
+                size="sm"
+                @click="qualityDialogOpen = true"
+              >
+                {{ t("workshop.quality.button") }}
+              </UiButton>
+              <UiButton
+                v-if="evolutionTarget && viewNode !== 'requirements' && viewNode !== 'spec'"
+                class="workshop-quality-action"
+                variant="secondary"
+                size="sm"
+                @click="evolutionDialogOpen = true"
+              >
+                {{ t("workshop.evolution.button") }}
+              </UiButton>
               <UiButton
                 v-if="nextLabel"
                 class="workshop-primary-action"
@@ -3486,6 +3537,20 @@ onMounted(loadLocalState);
         <p v-else class="workshop-muted">{{ t("workshop.records.notFound") }}</p>
       </section>
     </template>
+
+    <WorkshopQualityDialog
+      v-if="qualityDialogOpen && qualityTarget"
+      :ability="qualityTarget.ability"
+      :ability-version="qualityTarget.version"
+      :skill="qualityTarget.skill"
+      :project-id="props.projectId"
+      @close="qualityDialogOpen = false"
+    />
+    <WorkshopEvolutionDialog
+      v-if="evolutionDialogOpen && evolutionTarget"
+      :ability-full-name="evolutionTarget"
+      @close="evolutionDialogOpen = false"
+    />
   </section>
 </template>
 

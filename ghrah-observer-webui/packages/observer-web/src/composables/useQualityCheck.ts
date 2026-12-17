@@ -41,6 +41,8 @@ export type CreateQualityTaskInput = {
   model_endpoint: string | null;
   max_turns: number | null;
   max_tool_calls: number | null;
+  /** 整体超时预算（秒）：默认 300 在慢网关下不够用，页面上预填 900。 */
+  timeout_s?: number | null;
   auto_start: boolean;
 };
 
