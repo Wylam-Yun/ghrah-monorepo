@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["helix_angle", "quantity", "customer"],
+  "properties": {
+    "helix_angle": {
+      "title": "螺旋角",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 80,
+      "default": 30
+    },
+    "quantity": {
+      "title": "需求数量",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "default": 24
+    },
+    "customer": { "title": "客户", "type": "string", "maxLength": 120, "default": "" }
+  }
+}

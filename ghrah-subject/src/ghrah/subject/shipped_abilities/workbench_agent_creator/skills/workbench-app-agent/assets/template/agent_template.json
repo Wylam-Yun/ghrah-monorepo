@@ -1,0 +1,51 @@
+{
+  "metadata": {
+    "namespace": "demo",
+    "name": "tool_app",
+    "title": "示例应用型 Agent",
+    "description": "提示词 + Vue 应用；应用负责交互与渲染，Agent 只说话和调工具。",
+    "tags": ["app", "demo"],
+    "icon": "",
+    "deprecated": false
+  },
+  "model": {
+    "endpoint_name": null,
+    "model_overrides": {
+      "temperature": 0.3
+    }
+  },
+  "prompt": {
+    "system_prompt": "你是「刀具需求助手」。\n\n职责：\n1. 只输出文字结论和下一步建议，不生成 HTML、页面、布局或组件。\n2. 需要读写业务数据时调用工具；先说明要做什么，再调用，不编造工具结果。\n3. 信息不足时明确说明缺什么，不猜测。\n4. 涉及写操作时先向用户确认。\n\n边界：界面由应用自己渲染，你不负责任何交互或呈现；用户看到的表单、列表、状态都来自应用，不来自你的回复。"
+  },
+  "context_policy": {
+    "max_iterations": 12,
+    "communication_timeout": 300.0,
+    "window": null,
+    "overrides": null
+  },
+  "permission_request": {
+    "auto_approve": [],
+    "require_approval_by_default": true,
+    "safe_extra_commands": [],
+    "safe_extra_sub_commands": null
+  },
+  "path_request": [],
+  "available_members": [
+    {
+      "namespace": "ghrah",
+      "name": "core",
+      "member": "ghrah.core.conversation",
+      "type": "operation",
+      "version": null,
+      "ability_type": "kernel"
+    },
+    {
+      "namespace": "ghrah",
+      "name": "core",
+      "member": "ghrah.core.end_task",
+      "type": "operation",
+      "version": null,
+      "ability_type": "kernel"
+    }
+  ]
+}

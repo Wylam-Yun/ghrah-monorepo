@@ -1,0 +1,32 @@
+format: ghrah.agent-package
+schema_version: "1"
+kind: app
+identity:
+  namespace: demo
+  name: tool-app
+  version: 1.0.0
+title: 示例应用型 Agent
+description: 提示词 + Vue 应用 + 自带 MCP 工具
+
+app:
+  root: app
+  entry: index.html
+  network:
+    allowed_origins:
+      - http://127.0.0.1:8787
+
+mcp:
+  url: http://127.0.0.1:8787/mcp
+  tools:
+    - requirement.query
+    - requirement.save
+
+members:
+  - type: agent-template
+    member: demo.tool_app
+    data:
+      title: Agent 模板
+      path: agent_template.json
+
+dependencies:
+  - ghrah-workbench.app-bridge@0.1.0

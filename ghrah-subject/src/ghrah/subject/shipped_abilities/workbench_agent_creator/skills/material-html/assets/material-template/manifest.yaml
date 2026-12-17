@@ -1,0 +1,15 @@
+id: example.parameters
+version: 1.0.0
+data:
+  source: data/initial.json
+  schema: schema/data.json
+  patch_schema: schema/patch.json
+ui:
+  entry: prototype/page.html
+  title: 加工参数 SDK 接入示例
+  protocol: ghrah.material-ui/1
+  actions:
+    parameters.save:
+      title: 保存加工参数
+      kind: agent.request
+      input_schema: schema/save.input.json

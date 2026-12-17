@@ -1,0 +1,120 @@
+format: ghrah.ability-definition
+schema_version: '2'
+identity:
+  namespace: ghrah
+  name: workbench_agent_creator
+  version: 0.1.0
+title: Workbench Agent Creator
+description: '教运行中的 Agent 在九夏工作台上开发 Agent：应用型 Agent（kind: app）与物料 HTML 两条路线的开发手册、脚手架模板、SDK 参考与校验脚本。'
+members:
+- namespace: ghrah
+  name: workbench_agent_creator
+  member: ghrah.workbench_agent_creator.material-html
+  type: skill
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: material-html
+    description: 为九夏工作台创建或改造第三方物料 HTML，将按钮和表单接入 action/schema、window.ghrah SDK、项目数据订阅和聊天动作回执。用于 AI 辅助开发物料页面，不负责创建或授权运行时 Ability。
+    tags: []
+    path: ghrah/workbench_agent_creator/0.1.0/skills/material-html/SKILL.md
+    media_type: text/markdown
+    assets:
+      material-template-data-initial:
+        path: skills/material-html/assets/material-template/data/initial.json
+        media_type: application/json
+        size: 60
+        digest: sha256:db26888cce40f7b39e6d0866b82e3ee6a780a7f70d89d7365cfa1f4009ecc5a8
+      material-template-manifest:
+        path: skills/material-html/assets/material-template/manifest.yaml
+        media_type: application/yaml
+        size: 370
+        digest: sha256:f86270819562df72b6fb36ef66ecbc600270e39b72104a6588c1864b58b3780d
+      material-template-prototype-page:
+        path: skills/material-html/assets/material-template/prototype/page.html
+        media_type: application/octet-stream
+        size: 6833
+        digest: sha256:6de1eb8d713f1f7eabb73c0a17b64191e0f74017645c5ed144e4123eeeadc57e
+      material-template-schema-data:
+        path: skills/material-html/assets/material-template/schema/data.json
+        media_type: application/json
+        size: 510
+        digest: sha256:5f35dcb1f91bb5985ab12b0663ffd486f6560234b79e4d4e413df54b3c4ac990
+      material-template-schema-patch:
+        path: skills/material-html/assets/material-template/schema/patch.json
+        media_type: application/json
+        size: 342
+        digest: sha256:60ba71e02ab0e5149a97bd0b92df16afe249635437bf0a6500a47e15204b1026
+      material-template-schema-save.input:
+        path: skills/material-html/assets/material-template/schema/save.input.json
+        media_type: application/json
+        size: 397
+        digest: sha256:7e227f2672cbc04cbfcb2264e1601af8a58fce21f196467b87878bc76d0ccca6
+    references:
+      sdk-v1:
+        path: skills/material-html/references/sdk-v1.md
+        media_type: text/markdown
+        size: 7053
+        digest: sha256:61f5fc0741e8fb4b773145c225ed35a38c76af945cafb6d0ff0232594aa31519
+      validate-material:
+        path: skills/material-html/references/validate-material.mjs
+        media_type: application/octet-stream
+        size: 2721
+        digest: sha256:e6784bdb7a50c128d4fa07f6cc72457621b380f37f0731fff545a07f795fc8f7
+    scripts: {}
+- namespace: ghrah
+  name: workbench_agent_creator
+  member: ghrah.workbench_agent_creator.workbench-app-agent
+  type: skill
+  version: 0.1.0
+  ability_type: external
+  axes:
+    visible: true
+    bind: true
+  data:
+    title: workbench-app-agent
+    description: '开发九夏工作台「应用型 Agent（kind: app）」：一个提示词加一个可独立打开的 Vue 项目，应用负责全部交互与渲染、自带存储，聊天仍在工作台聊天栏，MCP 工具经工作台代理注册。用于创建、改造、打包、校验这类 Agent，不负责实现 Workbench 宿主本身。'
+    tags: []
+    path: ghrah/workbench_agent_creator/0.1.0/skills/workbench-app-agent/SKILL.md
+    media_type: text/markdown
+    assets:
+      template-agent:
+        path: skills/workbench-app-agent/assets/template/agent.yaml
+        media_type: application/yaml
+        size: 581
+        digest: sha256:837f04a7909cbb7fab70c3d8d6a39662a12180f3fa3818d88a59497fcd7aef11
+      template-agent_template:
+        path: skills/workbench-app-agent/assets/template/agent_template.json
+        media_type: application/json
+        size: 1651
+        digest: sha256:b9fb3750d70b417e4056b022743cb0eea58a169d98a70ce98eac4af5ce34f699
+      template-index:
+        path: skills/workbench-app-agent/assets/template/index.html
+        media_type: application/octet-stream
+        size: 306
+        digest: sha256:2bb2d80d7dcc24c814b925409108747f8509f25be2fd0b1eff6578385cedf05b
+      template-package:
+        path: skills/workbench-app-agent/assets/template/package.json
+        media_type: application/json
+        size: 503
+        digest: sha256:ce0b604fa143783b40e11b10362fa3adbfe80e0e4b2ff7923bcc3a7e6da7aa7c
+      template-src-app:
+        path: skills/workbench-app-agent/assets/template/src/app.vue
+        media_type: application/octet-stream
+        size: 3166
+        digest: sha256:a2a508ccf1f154057bf907adaa4aebbf347f601fb3162e9f59661df2fc22c647
+      template-src-main:
+        path: skills/workbench-app-agent/assets/template/src/main.js
+        media_type: application/octet-stream
+        size: 93
+        digest: sha256:bdb8c34a6fa4b660f7ff5647d069ed5aa2f49ee1656abbfd0c1c5538065270b6
+      template-vite.config:
+        path: skills/workbench-app-agent/assets/template/vite.config.js
+        media_type: application/octet-stream
+        size: 246
+        digest: sha256:f701546bc02e51bc4ff4da552b4562366ab0a07142fbfdaa10d03914115d7f81
+    references: {}
+    scripts: {}

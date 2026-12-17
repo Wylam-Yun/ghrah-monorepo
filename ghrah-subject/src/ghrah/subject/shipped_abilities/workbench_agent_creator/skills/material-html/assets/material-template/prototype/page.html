@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>加工参数 SDK 接入示例</title>
+    <style>
+      body {
+        font:
+          1rem/1.6 system-ui,
+          sans-serif;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        max-width: 44rem;
+        color: CanvasText;
+        background: Canvas;
+      }
+      label {
+        display: grid;
+        gap: 0.25rem;
+        margin-block: 0.75rem;
+      }
+      input,
+      button {
+        font: inherit;
+        padding: 0.5rem;
+      }
+      fieldset {
+        border: 0;
+        padding: 0;
+      }
+      button {
+        margin-block-start: 1rem;
+      }
+      output {
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>加工参数</h1>
+    <p>本模板使用样例初始数据，保存结果以九夏回执为准。</p>
+    <h2>已保存数据</h2>
+    <output id="saved">等待项目数据</output>
+    <form id="parameters">
+      <fieldset id="fields" disabled>
+        <legend>修改参数</legend>
+        <label
+          >螺旋角（°）<input name="helix_angle" type="number" min="0" max="80" step="any" required
+        /></label>
+        <label
+          >需求数量<input name="quantity" type="number" min="1" max="100000" step="1" required
+        /></label>
+        <label>客户<input name="customer" maxlength="120" /></label>
+        <button id="save" type="button" disabled>请九夏保存参数</button>
+      </fieldset>
+    </form>
+    <p id="status" role="status" aria-live="polite">请在九夏工作台加载此物料。</p>
+    <script>
+      const sdk = window.ghrah;
+      if (sdk) {
+        const form = document.getElementById("parameters");
+        const fields = document.getElementById("fields");
+        const button = document.getElementById("save");
+        const status = document.getElementById("status");
+        const saved = document.getElementById("saved");
+        const descriptions = {
+          accepted: "已提交给九夏，等待处理",
+          processing: "九夏正在处理，尚未确认保存",
+          replied: "九夏已回复，请查看右侧聊天",
+          applied: "参数已保存",
+          unchanged: "当前参数无需修改",
+          rejected: "数据未通过校验",
+          failed: "请求投递失败",
+        };
+        const terminal = new Set(["replied", "applied", "unchanged", "rejected", "failed"]);
+        let latestData;
+        let canDispatch = false;
+        let requestId;
+        let submitting = false;
+        let pending = false;
+        let resultUnknown = false;
+        let dirty = false;
+        let initialized = false;
+        let contextGeneration = 0;
+
+        function updateControls() {
+          fields.disabled = !latestData || submitting || pending || resultUnknown;
+          button.disabled = !canDispatch || fields.disabled;
+        }
+        function fillInputs(data) {
+          for (const name of ["helix_angle", "quantity", "customer"])
+            form.elements.namedItem(name).value = data[name];
+        }
+        function showResult(update) {
+          status.textContent = descriptions[update.state] || update.state;
+          if (update.result) status.textContent += " · 数据版本 " + update.result.revision;
+          if (update.error) status.textContent += " · " + update.error;
+          if (terminal.has(update.state)) {
+            pending = false;
+            if (["applied", "unchanged"].includes(update.state)) {
+              dirty = false;
+              if (latestData) fillInputs(latestData);
+            }
+          }
+          updateControls();
+        }
+        sdk.onSnapshot((snapshot) => {
+          latestData = snapshot.data;
+          if (latestData) {
+            if (!initialized) {
+              status.textContent = "修改参数后，提交给九夏保存。";
+              initialized = true;
+            }
+            saved.textContent =
+              "螺旋角 " +
+              latestData.helix_angle +
+              "° · 数量 " +
+              latestData.quantity +
+              " · 客户 " +
+              (latestData.customer || "未填写") +
+              " · 数据版本 " +
+              snapshot.revision;
+            if (!dirty && !submitting && !pending) fillInputs(latestData);
+          } else {
+            saved.textContent = "项目尚未绑定数据源";
+          }
+          canDispatch = false;
+          updateControls();
+          const generation = ++contextGeneration;
+          sdk
+            .getContext()
+            .then((context) => {
+              if (generation !== contextGeneration) return;
+              canDispatch = Boolean(
+                snapshot.canDispatch &&
+                context.actions.some((item) => item.action === "parameters.save" && item.available),
+              );
+              updateControls();
+            })
+            .catch((error) => {
+              status.textContent = error.message;
+            });
+        });
+        sdk.onAction((update) => {
+          if (update.requestId === requestId) showResult(update);
+        });
+        form.addEventListener("input", () => {
+          dirty = true;
+        });
+        form.addEventListener("submit", (event) => event.preventDefault());
+        form.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+            event.preventDefault();
+            button.click();
+          }
+        });
+        button.addEventListener("click", async () => {
+          if (!canDispatch || submitting || pending || resultUnknown || !form.reportValidity())
+            return;
+          submitting = true;
+          pending = true;
+          updateControls();
+          status.textContent = "正在提交";
+          try {
+            const receipt = await sdk.dispatch({
+              action: "parameters.save",
+              payload: {
+                helix_angle: form.elements.namedItem("helix_angle").valueAsNumber,
+                quantity: form.elements.namedItem("quantity").valueAsNumber,
+                customer: form.elements.namedItem("customer").value,
+              },
+            });
+            requestId = receipt.requestId;
+            showResult((await sdk.getAction(requestId)) || receipt);
+          } catch (error) {
+            pending = false;
+            resultUnknown = error.code === "RESULT_UNKNOWN";
+            status.textContent = (error.code || "ERROR") + " · " + error.message;
+            if (resultUnknown) status.textContent += "；请先检查右侧聊天，确认后再重新加载页面。";
+          } finally {
+            submitting = false;
+            updateControls();
+          }
+        });
+      }
+    </script>
+  </body>
+</html>
