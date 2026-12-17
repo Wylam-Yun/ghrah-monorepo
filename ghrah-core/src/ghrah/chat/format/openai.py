@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from ghrah.chat.content import (
@@ -31,46 +32,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _first(*values: Any) -> Any:
-    """取第一个非 None 值；SDK 对象与 dict 双轨取值时消除 ``None`` 噪声。"""
-
-    for value in values:
-        if value is not None:
-            return value
-    return None
+def _item(value: Any, name: str, default: Any = None) -> Any:
+    """读取 SDK 对象或 dict 上的字段。"""
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
 
 
-def _as_dict(obj: Any) -> dict[str, Any]:
-    """SDK 分块对象转 dict 视图；非映射形态返回空 dict（不抛错）。"""
-
-    if isinstance(obj, dict):
-        return obj
-    if hasattr(obj, "model_dump"):
-        try:
-            dumped = obj.model_dump()
-            return dumped if isinstance(dumped, dict) else {}
-        except Exception:  # noqa: BLE001 - SDK dump 失败按无字段处理
-            return {}
-    if hasattr(obj, "dict"):
-        try:
-            dumped = obj.dict()
-            return dumped if isinstance(dumped, dict) else {}
-        except Exception:  # noqa: BLE001
-            return {}
-    return {}
-
-
-def _pick_usage(chunk: Any, current: dict[str, Any] | None) -> dict[str, Any] | None:
-    """取分块里的 usage（OpenAI 在末块带）；空/None 时保留上一个非空值。"""
-
-    usage = _first(getattr(chunk, "usage", None), _as_dict(chunk).get("usage"))
-    if isinstance(usage, dict) and usage:
-        return usage
-    if usage is not None and not isinstance(usage, dict):
-        usage = _as_dict(usage)
-        if usage:
-            return usage
-    return current
+async def _aclose(stream: Any) -> None:
+    """关闭 SDK 流；没有 close 的测试替身直接跳过。"""
+    close = getattr(stream, "close", None)
+    if not callable(close):
+        return
+    result = close()
+    if hasattr(result, "__await__"):
+        await result
 
 
 class OpenAIFormat(ChatFormat):
@@ -118,35 +94,42 @@ class OpenAIFormat(ChatFormat):
             self._client = openai.AsyncOpenAI(**kwargs)
         return self._client
 
+    def _completion_kwargs(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None,
+        extra_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """组装 chat.completions 请求。``stream`` 不从扩展参数进入。"""
+        client = self._get_client()
+        api_kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": self._format_messages(messages),
+        }
+        if self._max_tokens is not None:
+            api_kwargs["max_tokens"] = self._max_tokens
+        if self._top_p is not None:
+            api_kwargs["top_p"] = self._top_p
+        if self._temperature is not None:
+            api_kwargs["temperature"] = self._temperature
+        effective_tools = tools if tools is not None else self._tools
+        if effective_tools:
+            api_kwargs["tools"] = self._format_tools(effective_tools)
+        if self._top_k is not None:
+            api_kwargs["top_k"] = self._top_k
+        return self._request_kwargs(
+            api_kwargs,
+            client.chat.completions.create,
+            extra_params,
+        )
+
     async def generate(
         self,
         messages: list[ChatMessage],
         tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         client = self._get_client()
-        formatted = self._format_messages(messages)
-
-        api_kwargs: dict[str, Any] = {
-            "model": self._model,
-            "messages": formatted,
-        }
-        if self._max_tokens is not None:
-            api_kwargs["max_tokens"] = self._max_tokens
-        if self._top_p is not None:
-            api_kwargs["top_p"] = self._top_p
-
-        if self._temperature is not None:
-            api_kwargs["temperature"] = self._temperature
-
-        effective_tools = tools if tools is not None else self._tools
-        if effective_tools:
-            api_kwargs["tools"] = self._format_tools(effective_tools)
-
-        if self._top_k is not None:
-            api_kwargs["top_k"] = self._top_k
-        response = await client.chat.completions.create(
-            **self._request_kwargs(api_kwargs, client.chat.completions.create)
-        )
+        response = await client.chat.completions.create(**self._completion_kwargs(messages, tools))
         return self._parse_response(response)
 
     async def stream(
@@ -154,190 +137,91 @@ class OpenAIFormat(ChatFormat):
         messages: list[ChatMessage],
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
-        """流式生成：逐块产出增量，收尾拼出与非流式同构的完整 ``LLMResponse``。
+        """把 Chat Completions 的 SSE 增量映射为内容块，并在结束时给出完整响应。
 
-        兼容 DeepSeek/zhipu 系的 ``reasoning_content`` 增量、OpenAI 的
-        ``tool_calls`` 分片（按 ``index`` 聚合 arguments）、末块 ``usage``。
-        传输异常统一 :class:`LLMError`；``CancelledError`` 原样透传；句柄必关。
+        终态响应复用 ``_parse_response``，因此与一次非流式 ``generate()`` 的解析一致。
+        任何退出路径都关闭 SDK 流；取消不包装成普通错误。
         """
-        from ghrah.llm.errors import LLMError
-
         client = self._get_client()
-        formatted = self._format_messages(messages)
-
-        api_kwargs: dict[str, Any] = {
-            "model": self._model,
-            "messages": formatted,
-            "stream": True,
-        }
-        if self._max_tokens is not None:
-            api_kwargs["max_tokens"] = self._max_tokens
-        if self._top_p is not None:
-            api_kwargs["top_p"] = self._top_p
-        if self._temperature is not None:
-            api_kwargs["temperature"] = self._temperature
-        effective_tools = tools if tools is not None else self._tools
-        if effective_tools:
-            api_kwargs["tools"] = self._format_tools(effective_tools)
-        if self._top_k is not None:
-            api_kwargs["top_k"] = self._top_k
-
-        try:
-            chunk_stream = await client.chat.completions.create(
-                **self._request_kwargs(api_kwargs, client.chat.completions.create)
-            )
-        except Exception as exc:  # noqa: BLE001 - SDK 异常类型由发行版决定
-            raise LLMError(self._model, f"stream request failed: {exc}") from exc
-
-        # 聚合状态：文本/推理按序拼；tool_calls 按 index 聚合（id/name 首块到、
-        # arguments 逐块追加）。choice 结构在 dict 与 SDK 对象间形态不一，双轨取值。
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_acc: dict[int, dict[str, Any]] = {}
-        tool_order: list[int] = []
+        extra = {key: value for key, value in self._extra_params.items() if key != "stream"}
+        kwargs = self._completion_kwargs(messages, tools, extra)
+        kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
+        sdk_stream = await client.chat.completions.create(**kwargs)
+        assembled_text = ""
+        assembled_reasoning = ""
+        tool_slots: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
-        usage: dict[str, Any] | None = None
-        model_name = ""
-
+        usage: Any = None
+        model_name: str | None = None
         try:
-            async for chunk in chunk_stream:
-                model_name = _first(getattr(chunk, "model", "")) or model_name
-                usage = _pick_usage(chunk, usage)
-                choices = getattr(chunk, "choices", None) or _as_dict(chunk).get("choices") or []
-                if not choices:
-                    continue
-                choice = choices[0]
-                finish_reason = (
-                    _first(
-                        getattr(choice, "finish_reason", None),
-                        _as_dict(choice).get("finish_reason"),
-                    )
-                    or finish_reason
-                )
-                delta = getattr(choice, "delta", None) or _as_dict(choice).get("delta") or {}
-
-                reasoning_chunk = _first(
-                    getattr(delta, "reasoning_content", None),
-                    _as_dict(delta).get("reasoning_content"),
-                )
-                if reasoning_chunk:
-                    reasoning_parts.append(str(reasoning_chunk))
-                    yield LLMStreamEvent(block=ReasoningBlock(reasoning=str(reasoning_chunk)))
-
-                content_chunk = _first(
-                    getattr(delta, "content", None), _as_dict(delta).get("content")
-                )
-                if content_chunk:
-                    text_parts.append(str(content_chunk))
-                    yield LLMStreamEvent(block=TextBlock(text=str(content_chunk)))
-
-                tc_deltas = (
-                    getattr(delta, "tool_calls", None) or _as_dict(delta).get("tool_calls") or []
-                )
-                for tc in tc_deltas:
-                    idx = _first(getattr(tc, "index", None), _as_dict(tc).get("index"))
-                    if idx is None:
-                        idx = 0
-                    entry = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                    if idx not in tool_order:
-                        tool_order.append(idx)
-                    fn = getattr(tc, "function", None) or _as_dict(tc).get("function") or {}
-                    # OpenAI 形态：id/name 在分片直层（与 function 同级）；
-                    # 部分厂商把它们塞进 function——两处都查。
-                    entry["id"] = (
-                        _first(
-                            getattr(tc, "id", None),
-                            _as_dict(tc).get("id"),
-                            getattr(fn, "id", None),
-                            _as_dict(fn).get("id"),
-                        )
-                        or entry["id"]
-                    )
-                    entry["name"] = (
-                        _first(
-                            getattr(tc, "name", None),
-                            _as_dict(tc).get("name"),
-                            getattr(fn, "name", None),
-                            _as_dict(fn).get("name"),
-                        )
-                        or entry["name"]
-                    )
-                    args_chunk = _first(
-                        getattr(fn, "arguments", None), _as_dict(fn).get("arguments")
-                    )
-                    if args_chunk:
-                        entry["arguments"] += str(args_chunk)
+            async for chunk in sdk_stream:
+                model_value = _item(chunk, "model")
+                if model_value:
+                    model_name = str(model_value)
+                chunk_usage = _item(chunk, "usage")
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                for choice in _item(chunk, "choices") or []:
+                    reason = _item(choice, "finish_reason")
+                    if reason:
+                        finish_reason = str(reason)
+                    delta = _item(choice, "delta")
+                    if delta is None:
+                        continue
+                    content = _item(delta, "content")
+                    if content:
+                        assembled_text += str(content)
+                        yield LLMStreamEvent(block=TextBlock(text=str(content)))
+                    reasoning = _item(delta, "reasoning_content")
+                    if reasoning:
+                        assembled_reasoning += str(reasoning)
+                        yield LLMStreamEvent(block=ReasoningBlock(reasoning=str(reasoning)))
+                    for tool_call in _item(delta, "tool_calls") or []:
+                        index = _item(tool_call, "index", 0)
+                        index = 0 if index is None else int(index)
+                        slot = tool_slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        tool_id = _item(tool_call, "id")
+                        function = _item(tool_call, "function")
+                        name = _item(function, "name") if function is not None else None
+                        arguments = _item(function, "arguments") if function is not None else None
+                        if tool_id:
+                            slot["id"] = str(tool_id)
+                        if name:
+                            slot["name"] += str(name)
+                        if arguments:
+                            slot["arguments"] += str(arguments)
                         yield LLMStreamEvent(
                             block=ToolCallChunkBlock(
-                                index=idx,
-                                id=entry["id"] or None,
-                                name=entry["name"] or None,
-                                arguments_chunk=str(args_chunk),
+                                index=index,
+                                id=str(tool_id) if tool_id else None,
+                                name=str(name) if name else None,
+                                arguments_chunk=str(arguments) if arguments else "",
                             )
                         )
-        except Exception as exc:  # noqa: BLE001 - SDK/网络异常类型不可枚举
-            raise LLMError(self._model, f"stream interrupted: {exc}") from exc
+            message = SimpleNamespace(
+                content=assembled_text or None,
+                tool_calls=[
+                    SimpleNamespace(
+                        id=tool_slots[index]["id"],
+                        function=SimpleNamespace(
+                            name=tool_slots[index]["name"],
+                            arguments=tool_slots[index]["arguments"] or "{}",
+                        ),
+                    )
+                    for index in sorted(tool_slots)
+                ]
+                or None,
+                reasoning_content=assembled_reasoning or None,
+            )
+            response = SimpleNamespace(
+                choices=[SimpleNamespace(message=message, finish_reason=finish_reason or "stop")],
+                model=model_name or self._model,
+                usage=usage,
+            )
+            yield LLMStreamEvent(response=self._parse_response(response))
         finally:
-            close = getattr(chunk_stream, "close", None)
-            if close is not None:
-                try:
-                    await close()
-                except Exception:  # noqa: BLE001 - 关闭失败不掩盖主流程
-                    logger.debug("stream close failed", exc_info=True)
-
-        # ── 收尾：拼出与非流式同构的完整响应 ──
-        content_blocks: list[Any] = []
-        if reasoning_parts:
-            content_blocks.append(ReasoningBlock(reasoning="".join(reasoning_parts)))
-        if text_parts:
-            content_blocks.append(TextBlock(text="".join(text_parts)))
-        for idx in tool_order:
-            entry = tool_acc[idx]
-            try:
-                arguments: dict[str, Any] = (
-                    json.loads(entry["arguments"]) if entry["arguments"] else {}
-                )
-            except json.JSONDecodeError, TypeError:
-                arguments = {}
-            content_blocks.append(
-                ToolCallBlock(
-                    id=entry["id"] or "",
-                    name=entry["name"],
-                    arguments=arguments,
-                )
-            )
-        if not content_blocks:
-            content_blocks.append(TextBlock(text=""))
-
-        token_usage = None
-        if usage:
-            prompt_details = usage.get("prompt_tokens_details") or {}
-            token_usage = TokenUsage(
-                input_tokens=usage.get("prompt_tokens", 0) or 0,
-                output_tokens=usage.get("completion_tokens", 0) or 0,
-                total_tokens=usage.get("total_tokens", 0) or 0,
-                cache_read_tokens=prompt_details.get("cached_tokens", 0) or 0,
-            )
-
-        response_metadata: dict[str, Any] = {}
-        if model_name:
-            response_metadata["model"] = model_name
-        if finish_reason:
-            response_metadata["finish_reason"] = finish_reason
-        if usage:
-            response_metadata["usage"] = {
-                "prompt_tokens": usage.get("prompt_tokens", 0),
-                "completion_tokens": usage.get("completion_tokens", 0),
-                "total_tokens": usage.get("total_tokens", 0),
-            }
-
-        yield LLMStreamEvent(
-            response=LLMResponse(
-                content_blocks=content_blocks,
-                token_usage=token_usage,
-                response_metadata=response_metadata,
-            )
-        )
+            await _aclose(sdk_stream)
 
     def _format_messages(self, messages: list[ChatMessage]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []

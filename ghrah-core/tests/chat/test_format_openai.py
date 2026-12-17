@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -21,6 +22,7 @@ from ghrah.chat.content import (
     VideoBlock,
 )
 from ghrah.chat.format import LLMResponse
+from ghrah.chat.format.deepseek import DeepSeekFormat
 from ghrah.chat.format.openai import OpenAIFormat
 from ghrah.chat.message import ChatMessage
 from ghrah.core.config import ModelOverrides
@@ -413,178 +415,186 @@ class TestVideoBlockProjection:
         assert "视频附件" in result[0]["content"]
 
 
-class FakeChunkStream:
-    """chat.completions 流式假句柄：吐 dict 形状的分块，记录关闭。"""
+def _chunk(
+    *,
+    content: str | None = None,
+    reasoning: str | None = None,
+    tool: dict[str, Any] | None = None,
+    finish_reason: str | None = None,
+    usage: Any = None,
+    model: str = "gpt-4o",
+    choices: bool = True,
+) -> dict[str, Any]:
+    delta: dict[str, Any] = {}
+    if content is not None:
+        delta["content"] = content
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
+    if tool is not None:
+        function: dict[str, Any] = {}
+        for key in ("name", "arguments"):
+            if tool.get(key) is not None:
+                function[key] = tool[key]
+        delta["tool_calls"] = [{"index": tool["index"], "id": tool.get("id"), "function": function}]
+    body: dict[str, Any] = {"model": model, "choices": []}
+    if choices:
+        body["choices"] = [{"delta": delta, "finish_reason": finish_reason}]
+    if usage is not None:
+        body["usage"] = usage
+    return body
 
-    def __init__(self, chunks: list[dict[str, Any]], error: Exception | None = None) -> None:
+
+class _ChunkStream:
+    def __init__(self, chunks: list[dict[str, Any]]) -> None:
         self.chunks = chunks
-        self.error = error
         self.closed = False
 
-    async def __aiter__(self):
+    def __aiter__(self) -> Any:
+        return self._iter()
+
+    async def _iter(self) -> Any:
         for chunk in self.chunks:
             yield chunk
-        if self.error:
-            raise self.error
 
     async def close(self) -> None:
         self.closed = True
 
 
-def _stream_chunks() -> list[dict[str, Any]]:
-    return [
-        {
-            "model": "glm-5.3",
-            "choices": [
-                {"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": None}
-            ],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [{"index": 0, "delta": {"content": "Hel"}, "finish_reason": None}],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": None}],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_1",
-                                "function": {"name": "read", "arguments": ""},
-                            }
-                        ]
-                    },
-                    "finish_reason": None,
-                }
-            ],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [
-                            {"index": 0, "function": {"arguments": '{"path":'}}
-                        ]
-                    },
-                    "finish_reason": None,
-                }
-            ],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{"index": 0, "function": {"arguments": '"x"}'}}]
-                    },
-                    "finish_reason": None,
-                }
-            ],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-        },
-        {
-            "model": "glm-5.3",
-            "choices": [],
-            "usage": {
-                "prompt_tokens": 20,
-                "completion_tokens": 7,
-                "total_tokens": 27,
-                "prompt_tokens_details": {"cached_tokens": 5},
-            },
-        },
-    ]
+def _visible(response: LLMResponse) -> dict[str, Any]:
+    usage = response.token_usage
+    return {
+        "text": response.text,
+        "reasoning": response.reasoning,
+        "tools": [(call.id, call.name, call.arguments) for call in response.tool_calls],
+        "usage": None
+        if usage is None
+        else (usage.input_tokens, usage.output_tokens, usage.total_tokens, usage.cache_read_tokens),
+        "finish_reason": response.response_metadata.get("finish_reason"),
+    }
 
 
-def _stream_format(chunks: list[dict[str, Any]], error: Exception | None = None):
-    fmt = OpenAIFormat(model="glm-5.3")
-    stream = FakeChunkStream(chunks, error)
-    fmt._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=stream)))
+class _BlockingStream:
+    def __init__(self) -> None:
+        self.closed = False
+        self.started = asyncio.Event()
+
+    def __aiter__(self) -> _BlockingStream:
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        self.started.set()
+        await asyncio.Future()
+        raise StopAsyncIteration
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _install_completion(fmt: OpenAIFormat, chunks: list[dict[str, Any]]) -> _ChunkStream:
+    stream = _ChunkStream(chunks)
+
+    async def create(**kwargs: Any) -> Any:
+        fmt._calls.append(kwargs)  # type: ignore[attr-defined]
+        if kwargs.get("stream"):
+            return stream
+        raise AssertionError("non-stream create is not used by this test")
+
+    fmt._calls = []  # type: ignore[attr-defined]
+    fmt._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    return stream
+
+
+@pytest.mark.parametrize("adapter", [OpenAIFormat, DeepSeekFormat])
+async def test_chat_completions_stream_matches_nonstream_parse(adapter: type[OpenAIFormat]) -> None:
+    usage = SimpleNamespace(prompt_tokens=11, completion_tokens=7, total_tokens=18)
+    full = _make_openai_response(
+        content="Hello",
+        reasoning_content="think",
+        tool_calls=[_make_tool_call(id="c1", name="read", args='{"path":"/tmp"}')],
+        usage=usage,
+        finish_reason="tool_calls",
     )
-    return fmt, stream
+    fmt = adapter(model="gpt-4o")
+    stream = _install_completion(
+        fmt,
+        [
+            _chunk(content="Hel"),
+            _chunk(reasoning="think"),
+            _chunk(tool={"index": 0, "id": "c1", "name": "re", "arguments": '{"path":'}),
+            _chunk(
+                content="lo",
+                tool={"index": 0, "name": "ad", "arguments": '"/tmp"}'},
+                finish_reason="tool_calls",
+            ),
+            _chunk(usage=usage, choices=False),
+        ],
+    )
+    fmt.apply_model_overrides(ModelOverrides(extra_params={"stream": True, "vendor_flag": 1}))
+
+    events = [event async for event in fmt.stream([ChatMessage.user(text_or_blocks="hi")])]
+    terminal = events[-1].response
+    assert terminal is not None
+    assert _visible(terminal) == _visible(fmt._parse_response(full))
+    assert fmt._calls[-1]["stream"] is True  # type: ignore[attr-defined]
+    assert fmt._calls[-1]["stream_options"] == {"include_usage": True}  # type: ignore[attr-defined]
+    assert fmt._calls[-1]["vendor_flag"] == 1  # type: ignore[attr-defined]
+    assert stream.closed
 
 
-class TestOpenAIFormatStream:
-    async def test_stream_deltas_and_complete_final_response(self) -> None:
-        fmt, stream = _stream_format(_stream_chunks())
-        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
+@pytest.mark.parametrize("adapter", [OpenAIFormat, DeepSeekFormat])
+async def test_generate_still_rejects_stream_extra_param(adapter: type[OpenAIFormat]) -> None:
+    fmt = adapter(model="gpt-4o")
 
-        assert fmt._client.chat.completions.create.call_args.kwargs["stream"] is True
-        assert stream.closed
+    async def create(**_kwargs: Any) -> Any:
+        raise AssertionError("generate must reject stream before the request")
 
-        assert isinstance(events[0].block, ReasoningBlock)
-        assert isinstance(events[1].block, TextBlock)
-        assert isinstance(events[2].block, TextBlock)
-        chunk_blocks = [e.block for e in events if isinstance(e.block, type(events[3].block))]
-        assert "".join(b.arguments_chunk for b in chunk_blocks) == '{"path":"x"}'
+    fmt._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    fmt.apply_model_overrides(ModelOverrides(extra_params={"stream": True}))
+    with pytest.raises(ValueError, match="call stream"):
+        await fmt.generate([ChatMessage.user(text_or_blocks="hi")])
 
-        final = events[-1].response
-        assert final is not None
-        assert final.text == "Hello"
-        assert final.reasoning == "think"
-        assert final.tool_calls[0].id == "call_1"
-        assert final.tool_calls[0].name == "read"
-        assert final.tool_calls[0].arguments == {"path": "x"}
-        assert final.token_usage is not None
-        assert final.token_usage.input_tokens == 20
-        assert final.token_usage.output_tokens == 7
-        assert final.token_usage.cache_read_tokens == 5
-        assert final.response_metadata["finish_reason"] == "tool_calls"
 
-    async def test_stream_plain_text_without_tools(self) -> None:
-        chunks = [
-            {"model": "m", "choices": [{"delta": {"content": "pong"}, "finish_reason": None}]},
-            {"model": "m", "choices": [{"delta": {}, "finish_reason": "stop"}]},
-            {
-                "model": "m",
-                "choices": [],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            },
-        ]
-        fmt, stream = _stream_format(chunks)
-        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
-        final = events[-1].response
-        assert final is not None
-        assert final.text == "pong"
-        assert final.tool_calls == []
-        assert final.token_usage is not None
-        assert final.token_usage.total_tokens == 2
-        assert stream.closed
+async def test_invalid_tool_arguments_match_nonstream_parse() -> None:
+    usage = SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+    full = _make_openai_response(
+        content="",
+        tool_calls=[_make_tool_call(args="not-json")],
+        usage=usage,
+        finish_reason="tool_calls",
+    )
+    fmt = OpenAIFormat(model="gpt-4o")
+    _install_completion(
+        fmt,
+        [
+            _chunk(
+                tool={"index": 0, "id": "c1", "name": "read", "arguments": "not-json"},
+                finish_reason="tool_calls",
+            ),
+            _chunk(usage=usage, choices=False),
+        ],
+    )
+    events = [event async for event in fmt.stream([])]
+    terminal = events[-1].response
+    assert terminal is not None
+    assert _visible(terminal) == _visible(fmt._parse_response(full))
 
-    async def test_stream_empty_content_yields_blank_text(self) -> None:
-        chunks = [{"model": "m", "choices": [{"delta": {}, "finish_reason": "stop"}]}]
-        fmt, stream = _stream_format(chunks)
-        events = [event async for event in fmt.stream([ChatMessage.user("hi")])]
-        final = events[-1].response
-        assert final is not None
-        assert final.text == ""
-        assert stream.closed
 
-    async def test_stream_transport_error_raises_llm_error_and_closes(self) -> None:
-        fmt, stream = _stream_format([], error=RuntimeError("transport"))
-        from ghrah.llm.errors import LLMError
+async def test_chat_completions_stream_closes_on_cancel() -> None:
+    fmt = OpenAIFormat(model="gpt-4o")
+    blocking = _BlockingStream()
 
-        with pytest.raises(LLMError):
-            _ = [event async for event in fmt.stream([ChatMessage.user("hi")])]
-        assert stream.closed
+    async def create(**_kwargs: Any) -> _BlockingStream:
+        return blocking
 
-    async def test_stream_cancelled_propagates_and_closes(self) -> None:
-        import asyncio as _asyncio
+    fmt._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
-        fmt, stream = _stream_format([], error=_asyncio.CancelledError())
-        with pytest.raises(_asyncio.CancelledError):
-            _ = [event async for event in fmt.stream([ChatMessage.user("hi")])]
-        assert stream.closed
+    async def consume() -> None:
+        async for _event in fmt.stream([ChatMessage.user(text_or_blocks="hi")]):
+            pass
+
+    task = asyncio.create_task(consume())
+    await blocking.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert blocking.closed
