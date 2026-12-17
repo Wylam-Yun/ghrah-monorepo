@@ -43,7 +43,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ghrah"]
-artifacts = ["src/ghrah/subject/shipped_abilities/builder_prompt.md"]
+artifacts = ["src/ghrah.subject.shipped_agent_templates/builder_prompt.md"]
 
 [dependency-groups]
 dev = [
@@ -62,7 +62,7 @@ select = ["E", "F", "I", "N", "W", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 # 出厂 System Prompt 全文：三引号常量里的中文长行不可断行（断行即改内容）。
-"src/ghrah/subject/shipped_abilities/builder_template.py" = ["E501"]
+"src/ghrah.subject.shipped_agent_templates/builder_template.py" = ["E501"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

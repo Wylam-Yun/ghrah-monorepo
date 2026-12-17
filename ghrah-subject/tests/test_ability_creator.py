@@ -102,8 +102,8 @@ CONTROL_MEMBERS = [
 ]
 
 #: 构造知识已从包内 SKILL.md 迁入构造模板出厂 System Prompt
-#: （shipped_abilities/builder_template.py）。工作流文本断言一律锤它。
-PROMPT_SOURCE = PACKAGE.parent / "builder_prompt.md"
+#: （shipped_agent_templates/builder_template.py）。工作流文本断言一律锤它。
+PROMPT_SOURCE = REPO / "ghrah-subject" / "src" / "ghrah" / "subject" / "shipped_agent_templates" / "builder_prompt.md"
 
 
 #: 包里应当有的工具#: 包里应当有的工具；名字变了这里必须跟着变，System Prompt 同理。
@@ -215,8 +215,10 @@ def test_workflow_prompt_states_the_stop_points() -> None:
         assert reply in text
     for tool in EXPECTED_OPERATIONS:
         assert f"`{tool}`" in text
-    # 迁移后的身份声明：无技能成员，提示词即唯一权威
-    assert "你没有、也不需要读任何工作流技能" in text
+    # 身份声明：唯一工作流权威是本提示词；仅预挂两份 Workbench 资料手册。
+    assert "除了下面两份资料型 skill" in text
+    assert "ghrah.workbench_agent_creator.workbench-app-agent" in text
+    assert "ghrah.workbench_agent_creator.material-html" in text
 
 
 def test_skill_text_matches_real_tool_parameters() -> None:

@@ -6,7 +6,7 @@
 
 前端 ``workshop-nodes.ts`` 与 ``stop-points.ts`` 是节点定义的单一声明源，
 经 ``export:workshop-nodes`` 脚本导出为 ``tests/fixtures/workshop-nodes.json``；
-构造 Agent 的行为契约在 ``shipped_abilities/builder_template.py`` 的
+构造 Agent 的行为契约在 ``shipped_agent_templates/builder_template.py`` 的
 ``BUILDER_SYSTEM_PROMPT``（构造模板出厂 System Prompt，随发行版由 subject
 启动期 ensure 种入模板库）。本测试断言两侧没有漂移：
 
@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
-_PROMPT_SOURCE = _ROOT / "src/ghrah/subject/shipped_abilities/builder_prompt.md"
+_PROMPT_SOURCE = _ROOT / "src/ghrah/subject/shipped_agent_templates/builder_prompt.md"
 
 
 _FIXTURE_PATH = _ROOT / "tests/fixtures/workshop-nodes.json"

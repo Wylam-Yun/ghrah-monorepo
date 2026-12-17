@@ -9,6 +9,10 @@
 ``agent_templates`` 表（纯种入：库里已有未归档最新版时不覆盖——出生后
 模板归实例所有）。
 
+shipped_agent_templates（出厂 Agent 模板）：随发行版交付的 Agent 模板出厂数据，与
+``shipped_abilities/``（能力包源树，每个子目录一个带 ability.yaml 的
+包）语义分开，装载器按 distro 清单定位后者、不会扫到前者。
+
 工坊工作流的节点标题与停止点提示语逐字锚定在 ``builder_prompt.md``，
 一致性门禁 ``tests/test_workshop_consistency.py`` 以它为锤对象。改
 ``builder_prompt.md`` 时必须同步前端 ``workshop-nodes.ts`` /
@@ -49,7 +53,7 @@ def _load_prompt() -> str:
     global _BUILDER_PROMPT_TEXT
     if _BUILDER_PROMPT_TEXT is None:
         raw = (
-            resources.files("ghrah.subject.shipped_abilities")
+            resources.files("ghrah.subject.shipped_agent_templates")
             .joinpath("builder_prompt.md")
             .read_text(encoding="utf-8")
         )
@@ -76,6 +80,17 @@ _BUILDER_OPERATION_KEYS: tuple[str, ...] = (
     "unmount_member",
     "update_template",
     "validate_artifact",
+)
+
+#: 构造 Agent 预挂的资料型 skill 成员（``ghrah.workbench_agent_creator`` 包）。
+#: 两个 skill 都是纯 Markdown 手册（无宿主命令、无权限面），构造 Agent 读它们
+#: 获得在 Workbench 上开发应用型 Agent / 物料 HTML 的路线知识；版本与
+#: ``shipped_abilities/workbench_agent_creator/ability.yaml`` 的 identity 一致。
+_WORKBENCH_AGENT_CREATOR_VERSION = "0.1.0"
+
+_WORKBENCH_SKILL_MEMBERS: tuple[tuple[str, str], ...] = (
+    ("workbench-app-agent", "ghrah.workbench_agent_creator.workbench-app-agent"),
+    ("material-html", "ghrah.workbench_agent_creator.material-html"),
 )
 
 _KERNEL_MEMBERS: tuple[tuple[str, str], ...] = (
@@ -108,11 +123,22 @@ def _member_entries() -> list[dict[str, Any]]:
                 "ability_type": "external",
             }
         )
+    for _key, full_name in _WORKBENCH_SKILL_MEMBERS:
+        members.append(
+            {
+                "namespace": "ghrah",
+                "name": "workbench_agent_creator",
+                "member": full_name,
+                "type": "skill",
+                "version": _WORKBENCH_AGENT_CREATOR_VERSION,
+                "ability_type": "external",
+            }
+        )
     return members
 
 
-#: 模板 ``available_members`` 出厂值：2 个控制成员 + 15 个构造工具。
-#: 预装包 ``ghrah.ability_creator`` 按版本引用（external）。
+#: 模板 ``available_members`` 出厂值：2 个控制成员 + 15 个构造工具 + 2 个
+#: Workbench 开发手册 skill。预装包按版本引用（external）。
 BUILDER_MEMBERS: list[dict[str, Any]] = _member_entries()
 
 

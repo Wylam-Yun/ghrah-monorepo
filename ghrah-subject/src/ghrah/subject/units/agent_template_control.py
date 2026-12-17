@@ -94,14 +94,14 @@ def _default_llm_endpoint() -> str | None:
 async def ensure_builder_template(service: AgentTemplateService) -> None:
     """启动期把构造模板的出厂拷贝种入模板库（纯种入，不覆盖既有修订）。
 
-    出厂数据在 ``shipped_abilities/builder_template.py``；库里有该身份的
+    出厂数据在 ``shipped_agent_templates/builder_template.py``；库里有该身份的
     未归档最新版时视为已出生，什么都不做——出生后模板归实例所有，源码
     升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。种入时把
     ``model.endpoint_name`` 补成 agentconf 目录里的第一个 LLM 端点
     （装配层要求端点必填，且平台无默认端点兜底）。种入失败记诊断
     错误并继续启动，不阻断 Subject。
     """
-    from ghrah.subject.shipped_abilities.builder_template import (
+    from ghrah.subject.shipped_agent_templates.builder_template import (
         BUILDER_TEMPLATE_NAME,
         BUILDER_TEMPLATE_NAMESPACE,
         builder_template_create_payload,

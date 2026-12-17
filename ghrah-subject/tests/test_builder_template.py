@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ghrah.subject.shipped_abilities.builder_template import (
+from ghrah.subject.shipped_agent_templates.builder_template import (
     BUILDER_MEMBERS,
     BUILDER_SYSTEM_PROMPT,
     BUILDER_TEMPLATE_IDENTITY,
@@ -93,20 +93,35 @@ def test_payload_shape_matches_create_contract() -> None:
     }
     assert payload["context_policy"]["max_iterations"] == 30
     assert payload["prompt"]["system_prompt"] is BUILDER_SYSTEM_PROMPT
-    # 成员版本与宿主登记的包版本一致（升版要同步三处之一）。
+    # 成员版本与各自宿主登记的包版本一致（升版要同步多处之一）。
     from ghrah.subject.core_cluster.registry import ABILITY_CREATOR_VERSION
 
+    creator_prefix = BUILDER_TEMPLATE_IDENTITY.replace("ability_builder", "ability_creator") + "."
+    workbench_members = []
     for member in payload["available_members"]:
-        if member["ability_type"] == "external":
+        if member["ability_type"] != "external":
+            continue
+        if member["name"] == "ability_creator":
             assert member["version"] == ABILITY_CREATOR_VERSION
-            assert member["namespace"] == "ghrah"
-            assert member["member"].startswith(
-                BUILDER_TEMPLATE_IDENTITY.replace("ability_builder", "ability_creator") + "."
-            )
+            assert member["member"].startswith(creator_prefix)
+        elif member["name"] == "workbench_agent_creator":
+            workbench_members.append(member)
+        else:
+            raise AssertionError(f"未知 external 成员包：{member}")
+    # 两个 Workbench 开发手册 skill：类型 skill、版本与包 identity 一致。
+    assert {m["type"] for m in workbench_members} == {"skill"}
+    assert {m["member"] for m in workbench_members} == {
+        "ghrah.workbench_agent_creator.workbench-app-agent",
+        "ghrah.workbench_agent_creator.material-html",
+    }
+    for member in workbench_members:
+        assert member["version"] == "0.1.0"
 
 
 def test_system_prompt_declares_no_skill_members() -> None:
-    """迁移后构造 Agent 没有工作流技能成员：提示词要显式堵住 load_skill 习惯。"""
-    assert "你没有、也不需要读任何工作流技能" in BUILDER_SYSTEM_PROMPT
+    """构造 Agent 只预挂两份 Workbench 资料手册：其余 load_skill 习惯仍要堵住。"""
+    assert "除了下面两份资料型 skill" in BUILDER_SYSTEM_PROMPT
     assert "15 个构造工具" in BUILDER_SYSTEM_PROMPT
     assert "ghrah.ability_creator.create_draft" in BUILDER_SYSTEM_PROMPT
+    assert "ghrah.workbench_agent_creator.workbench-app-agent" in BUILDER_SYSTEM_PROMPT
+    assert "ghrah.workbench_agent_creator.material-html" in BUILDER_SYSTEM_PROMPT

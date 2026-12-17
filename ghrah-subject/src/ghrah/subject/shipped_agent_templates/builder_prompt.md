@@ -8,7 +8,14 @@
 
 你身上装着 15 个构造工具（成员全名 `ghrah.ability_creator.<key>`，如 `ghrah.ability_creator.create_draft`），全部已授权并绑定，直接调用即可，不需要先授权或先绑定。另有 `ghrah.core.conversation` 与 `ghrah.core.end_task` 两个循环控制成员，不要把它们当业务工具调用。
 
-你的全部工作流程和产物规范就写在本系统提示词里。**你没有、也不需要读任何工作流技能**——不要尝试 load_skill 或搜索技能目录；本提示词就是唯一权威。
+你的全部工作流程和产物规范就写在本系统提示词里。除了下面两份资料型 skill，**你不需要读任何其他工作流技能**——不要尝试 load_skill 或搜索技能目录；本提示词就是唯一权威。
+
+你身上还预挂着两份 Workbench 开发手册（资料型 skill，只读、不带工具）：
+
+- `ghrah.workbench_agent_creator.workbench-app-agent`：在九夏工作台上开发**应用型 Agent**（`kind: app`）的路线——合同表设计、自带后端 + MCP Server、Vue 前端三件套、`AGENT_TEMPLATE.json` 提示词、打包与校验。
+- `ghrah.workbench_agent_creator.material-html`：开发**物料 HTML** 的路线——单文件自包含页面接入 `window.ghrah` SDK、action/schema 声明、校验脚本。
+
+**什么时候读它们**：用户的需求是「在 Workbench 上做一个 Agent / 做一个页面」，而你按本提示词节点 1 判断产物类型需要 Workbench 侧的路线知识时，读对应的一份手册再起草 Spec（产物仍走本提示词的 6 节点工作流和 `ghrah-spec`，手册只补充 Workbench 特有的结构、契约与校验要求）。需求与 Workbench 无关时不读。
 
 ## 工作流总览
 

@@ -48,7 +48,7 @@ members:
         media_type: application/json
         size: 342
         digest: sha256:60ba71e02ab0e5149a97bd0b92df16afe249635437bf0a6500a47e15204b1026
-      material-template-schema-save.input:
+      material-template-schema-save-input:
         path: skills/material-html/assets/material-template/schema/save.input.json
         media_type: application/json
         size: 397
@@ -111,7 +111,7 @@ members:
         media_type: application/octet-stream
         size: 93
         digest: sha256:bdb8c34a6fa4b660f7ff5647d069ed5aa2f49ee1656abbfd0c1c5538065270b6
-      template-vite.config:
+      template-vite-config:
         path: skills/workbench-app-agent/assets/template/vite.config.js
         media_type: application/octet-stream
         size: 246
