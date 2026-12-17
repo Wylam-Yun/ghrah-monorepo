@@ -1054,9 +1054,17 @@ class EvolutionService:
         try:
             from agentconf import AgentsConfig
             from ghrah.llm.factory import LLMFactory
+            from ghrah.protocol.config_types import ModelOverrides
 
             resolved = AgentsConfig().resolve_model_endpoint(endpoint)
-            chat_format = LLMFactory.create(resolved)
+            # max_tokens 取 agentconf 能力档案的 max_output_length（与质检引擎同口径）：
+            # 深度思考模型的 reasoning 计入输出预算，未声明时网关按 8192 截断，
+            # 长 prompt 的批量判定会只剩半个 JSON。档案缺省则不设。
+            max_tokens = getattr(resolved.capabilities, "max_output_length", None)
+            overrides = ModelOverrides(
+                max_tokens=(max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else None),
+            )
+            chat_format = LLMFactory.create(resolved, overrides)
             completion = ChatFormatCompletion(chat_format)
             result = run_task_end_to_end(
                 task_id,
