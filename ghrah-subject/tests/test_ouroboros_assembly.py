@@ -78,6 +78,7 @@ async def test_full_assembly_all_fibers_active(
             "ability_control",
             "agent_template_control",
             "ability_creator",
+            "workshop_store_control",
             "agent_control",
             "agentconf_control",
             "media_control",
