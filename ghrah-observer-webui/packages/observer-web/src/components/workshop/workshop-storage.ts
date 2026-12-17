@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import { reactive } from "vue";
 import type { WorkshopArtifactKind, WorkshopNodeKey } from "./workshop-nodes";
 import type { ValidationCheck, WorkshopTestCase } from "./workshop-state";
 
@@ -286,7 +287,8 @@ function writeJson(storage: Storage, key: string, value: unknown): void {
  * 顺序是「先把索引写回，再删旧键」：写回失败时旧键还在，下次读取会再迁移一次，
  * 任务不会两头落空。索引写入用独立的 try，失败不代表没迁移成功。
  */
-export function loadWorkshopTasks(storage: Storage, projectId: string): WorkshopTaskIndex {
+/** 纯 localStorage 读取（含 v1 旧键并迁）：迁移源/降级路径专用，绕过内存镜像。 */
+function readLocalWorkshopTasks(storage: Storage, projectId: string): WorkshopTaskIndex {
   const index = parseTaskIndex(
     readJson(storage, workshopTaskIndexStorageKey(projectId)),
     projectId,
@@ -311,11 +313,27 @@ export function loadWorkshopTasks(storage: Storage, projectId: string): Workshop
   return index;
 }
 
+export function loadWorkshopTasks(storage: Storage, projectId: string): WorkshopTaskIndex {
+  // 水合后内存镜像即服务端权威副本，直接返回它（同一对象身份：
+  // 面板的响应式变更就是镜像变更，写穿推送的正是这个对象）。
+  const mirror = storeStates.get(projectId)?.mirrorTasks;
+  if (mirror) return mirror;
+  return readLocalWorkshopTasks(storage, projectId);
+}
+
 export function saveWorkshopTasks(
   storage: Storage,
   projectId: string,
   index: WorkshopTaskIndex,
 ): void {
+  const state = storeStates.get(projectId);
+  if (state?.hydrated) {
+    // 已水合：内存镜像是唯一写目标（服务端经写穿收敛，localStorage 已退出
+    // 写路径）。镜像与面板响应式对象同身份时这里是同对象赋值，无害。
+    state.mirrorTasks = index;
+    schedulePush(projectId, "tasks");
+    return;
+  }
   writeJson(storage, workshopTaskIndexStorageKey(projectId), index);
 }
 
@@ -335,8 +353,14 @@ export function upsertWorkshopTask(
   return next;
 }
 
-export function loadWorkshopSnapshots(storage: Storage, projectId: string): WorkshopSnapshotMap {
+function readLocalWorkshopSnapshots(storage: Storage, projectId: string): WorkshopSnapshotMap {
   return parseSnapshots(readJson(storage, workshopSnapshotsStorageKey(projectId)));
+}
+
+export function loadWorkshopSnapshots(storage: Storage, projectId: string): WorkshopSnapshotMap {
+  const mirror = storeStates.get(projectId)?.mirrorSnapshots;
+  if (mirror) return mirror;
+  return readLocalWorkshopSnapshots(storage, projectId);
 }
 
 export function saveWorkshopSnapshots(
@@ -344,6 +368,12 @@ export function saveWorkshopSnapshots(
   projectId: string,
   snapshots: WorkshopSnapshotMap,
 ): void {
+  const state = storeStates.get(projectId);
+  if (state?.hydrated) {
+    state.mirrorSnapshots = snapshots;
+    schedulePush(projectId, "snapshots");
+    return;
+  }
   writeJson(storage, workshopSnapshotsStorageKey(projectId), snapshots);
 }
 
@@ -407,4 +437,196 @@ export function advanceTaskNode(
     furthestNode: furthest,
     updatedAt: new Date().toISOString(),
   };
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 服务端权威 + 内存镜像写穿层（2026-12-17，TASK-12b）
+ *
+ * 记录本体已从浏览器 localStorage 挪到实例服务端（sqlite opaque blob）：
+ * 换浏览器/清缓存记录仍在。本模块的运行模型：
+ *
+ * - 水合（hydrateWorkshopStore）：面板挂载时一次性拉服务端全量 → 合并
+ *   localStorage 遗留（逐任务 updatedAt 取新；服务端缺的补传）→ 上传合并
+ *   结果 → 删除本地键 → 填充内存镜像。此后 localStorage 只是迁移源，
+ *   不再是写目标。
+ * - 读：水合后 load* 读内存镜像（同步签名不变，面板零改动）。
+ * - 写（写穿）：写内存镜像 + 防抖 300ms 后 PUT 全量文档到服务端。PUT 是
+ *   全量替换而非增量，失败不需要重试队列——下一次写自然带上完整状态；
+ *   推送按文档键串行（promise 链），杜绝乱序覆盖。失败只记错误 banner，
+ *   不阻断界面。
+ * - 水合门：hydrated 之前不写穿。水合本身合并了 localStorage（含水合前
+ *   的降级写入），门内写入不会丢。
+ * - 水合失败（服务端不可达）：降级 localStorage 模式，行为同旧版；
+ *   下次挂载重新水合时自愈。
+ * ════════════════════════════════════════════════════════════════════ */
+
+/** 服务端读写面：由调用方（面板）注入，避免本模块反向依赖 HTTP 层。 */
+export interface WorkshopStoreIO {
+  readDocuments(
+    projectId: string,
+  ): Promise<{ documents: Record<string, { payload: unknown; updated_at: string }> }>;
+  writeDocument(projectId: string, docKey: string, payload: unknown): Promise<unknown>;
+}
+
+type WorkshopDocKey = "tasks" | "snapshots";
+
+interface ProjectStoreState {
+  io: WorkshopStoreIO | null;
+  hydrated: boolean;
+  mirrorTasks: WorkshopTaskIndex | null;
+  mirrorSnapshots: WorkshopSnapshotMap | null;
+  pushTimers: Partial<Record<WorkshopDocKey, ReturnType<typeof setTimeout>>>;
+  pushChains: Partial<Record<WorkshopDocKey, Promise<void>>>;
+}
+
+const storeStates = new Map<string, ProjectStoreState>();
+
+/** 写穿失败的事实（响应式）：面板读取并展示 banner。键是 projectId。 */
+export const workshopStoreSyncErrors = reactive<Record<string, string>>({});
+
+function stateFor(projectId: string): ProjectStoreState {
+  let state = storeStates.get(projectId);
+  if (!state) {
+    state = {
+      io: null,
+      hydrated: false,
+      mirrorTasks: null,
+      mirrorSnapshots: null,
+      pushTimers: {},
+      pushChains: {},
+    };
+    storeStates.set(projectId, state);
+  }
+  return state;
+}
+
+/** 测试隔离：清掉项目的全部镜像/水合/推送状态。 */
+export function resetWorkshopStoreState(projectId: string): void {
+  const state = storeStates.get(projectId);
+  if (state) {
+    for (const timer of Object.values(state.pushTimers)) clearTimeout(timer);
+  }
+  storeStates.delete(projectId);
+  delete workshopStoreSyncErrors[projectId];
+}
+
+export function workshopStoreHydrated(projectId: string): boolean {
+  return storeStates.get(projectId)?.hydrated === true;
+}
+
+/** 逐任务合并：服务端与本地各是一份索引，按 updatedAt 取新的一方；
+ *  只在一边出现的任务直接保留。currentTaskId 优先服务端，本地独有则用本地的。 */
+function mergeTaskIndexes(server: WorkshopTaskIndex, local: WorkshopTaskIndex): WorkshopTaskIndex {
+  const tasks: Record<string, WorkshopTaskRecord> = { ...server.tasks };
+  for (const [taskId, localTask] of Object.entries(local.tasks)) {
+    const serverTask = tasks[taskId];
+    if (!serverTask || localTask.updatedAt > serverTask.updatedAt) {
+      tasks[taskId] = localTask;
+    }
+  }
+  const currentTaskId =
+    server.currentTaskId && tasks[server.currentTaskId]
+      ? server.currentTaskId
+      : local.currentTaskId && tasks[local.currentTaskId]
+        ? local.currentTaskId
+        : server.currentTaskId;
+  return { version: 2, currentTaskId, tasks };
+}
+
+/** 快照按 taskId 合并：快照内部没有时间戳，同任务冲突时服务端为准。 */
+function mergeSnapshots(
+  server: WorkshopSnapshotMap,
+  local: WorkshopSnapshotMap,
+): WorkshopSnapshotMap {
+  const out: WorkshopSnapshotMap = { ...local, ...server };
+  return out;
+}
+
+/**
+ * 水合：服务端 → 内存镜像的唯一入口。幂等，重复调用重新拉取合并。
+ * 成功返回 true；服务端不可达返回 false（调用方走降级路径）。
+ */
+export async function hydrateWorkshopStore(
+  storage: Storage,
+  projectId: string,
+  io: WorkshopStoreIO,
+): Promise<boolean> {
+  const state = stateFor(projectId);
+  state.io = io;
+  let serverDocuments: Record<string, { payload: unknown; updated_at: string }>;
+  try {
+    const response = await io.readDocuments(projectId);
+    serverDocuments = response.documents ?? {};
+  } catch (error) {
+    console.warn("[workshop-store] 水合失败，降级 localStorage 模式", error);
+    return false;
+  }
+
+  // 服务端解析：payload 不透明但结构要过自己的校验器，坏数据按空处理。
+  const serverTasks = parseTaskIndex(serverDocuments.tasks?.payload ?? null, projectId);
+  const serverSnapshots = parseSnapshots(serverDocuments.snapshots?.payload ?? null);
+
+  // 本地遗留：必须绕过镜像读 localStorage 本体（重复水合时镜像已存在，
+  // 错读镜像会把"本地迁移源"和"服务端副本"混为一谈）。
+  const localTasks = readLocalWorkshopTasks(storage, projectId);
+  const localSnapshots = readLocalWorkshopSnapshots(storage, projectId);
+  const localHadData =
+    Object.keys(localTasks.tasks).length > 0 || Object.keys(localSnapshots).length > 0;
+
+  const mergedTasks = mergeTaskIndexes(serverTasks, localTasks);
+  const mergedSnapshots = mergeSnapshots(serverSnapshots, localSnapshots);
+
+  // 本地有任何服务端不知道的内容都要上传收敛。判据从简：本地非空即推
+  // （合并结果幂等，多推一次全量无副作用）；服务端是唯一权威，本地键
+  // 上传后删除——此后写路径只有内存镜像 + 写穿。
+  if (localHadData) {
+    try {
+      await io.writeDocument(projectId, "tasks", mergedTasks);
+      await io.writeDocument(projectId, "snapshots", mergedSnapshots);
+      try {
+        storage.removeItem(workshopTaskIndexStorageKey(projectId));
+        storage.removeItem(workshopSnapshotsStorageKey(projectId));
+        storage.removeItem(workshopTaskStorageKey(projectId));
+      } catch {
+        // 本地键删不掉无害：下次水合再合并一次，结果幂等。
+      }
+    } catch (error) {
+      console.warn("[workshop-store] 迁移上传失败，本次按服务端数据水合", error);
+    }
+  }
+
+  state.mirrorTasks = mergedTasks;
+  state.mirrorSnapshots = mergedSnapshots;
+  state.hydrated = true;
+  return true;
+}
+
+/** 水合后按文档键写穿：防抖 + 串行链，失败只记 banner。 */
+function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
+  const state = storeStates.get(projectId);
+  // 水合门：未水合（或水合失败降级）时不写穿；内容在 localStorage/内存里，
+  // 下次成功水合时经合并自愈。
+  if (!state?.hydrated || !state.io) return;
+  const io = state.io;
+  const timers = state.pushTimers;
+  const existing = timers[docKey];
+  if (existing) clearTimeout(existing);
+  timers[docKey] = setTimeout(() => {
+    delete timers[docKey];
+    const payload = docKey === "tasks" ? state.mirrorTasks : state.mirrorSnapshots;
+    if (payload === null) return;
+    const chain = state.pushChains[docKey] ?? Promise.resolve();
+    state.pushChains[docKey] = chain.then(async () => {
+      try {
+        // 序列化此刻的镜像快照：写间继续发生的变更由下一次写穿携带，
+        // 本次推送的语义是「推送开始时刻的全量状态」。
+        const snapshot = JSON.parse(JSON.stringify(payload)) as unknown;
+        await io.writeDocument(projectId, docKey, snapshot);
+        delete workshopStoreSyncErrors[projectId];
+      } catch (error) {
+        console.warn(`[workshop-store] ${docKey} 写穿失败`, error);
+        workshopStoreSyncErrors[projectId] = error instanceof Error ? error.message : String(error);
+      }
+    });
+  }, 300);
 }

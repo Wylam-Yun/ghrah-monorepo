@@ -79,6 +79,8 @@ import {
   readDraftFile,
   registerTestTarget,
   writeDraftFile,
+  readWorkshopDocuments,
+  writeWorkshopDocument,
 } from "./workshop-api";
 import {
   WORKSHOP_NODE_KEYS,
@@ -111,12 +113,14 @@ import {
   advanceTaskNode,
   blankTaskSnapshots,
   createTaskRecord,
+  hydrateWorkshopStore,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
   renameTask,
   saveWorkshopSnapshots,
   saveWorkshopTasks,
   upsertWorkshopTask,
+  workshopStoreSyncErrors,
   type WorkshopEnvMount,
   type WorkshopSnapshotMap,
   type WorkshopSpecSnapshot,
@@ -294,6 +298,16 @@ function selectChatTarget(agentId: string) {
 function storage(): Storage {
   return globalThis.localStorage;
 }
+
+/** 服务端写穿失败的事实：非空时面板顶部出 banner（不阻断操作，下次写成功自动消失）。 */
+const storeSyncError = computed(() => workshopStoreSyncErrors[props.projectId] ?? "");
+
+/**
+ * 水合落定（不论成功还是降级）才放行交互 UI：水合途中用户若已开始新任务，
+ * 写入会落在 localStorage，而水合合并窗口已经读过它——合并后即删键，
+ * 那一笔就丢了。窗口虽然只有几十毫秒，但门必须是真的门。
+ */
+const storeReady = ref(false);
 
 /** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
 const taskIndex = ref<WorkshopTaskIndex>({ version: 2, currentTaskId: null, tasks: {} });
@@ -2873,12 +2887,32 @@ watch(
   },
 );
 
-onMounted(loadLocalState);
+/**
+ * 启动顺序（TASK-12b 水合门）：先完成服务端水合（含 localStorage 遗留迁移），
+ * 再加载本地状态。倒过来会让 ensureTaskSession 这类即时写落在空镜像上，
+ * 水合覆盖后丢失。水合失败（服务端不可达）降级为 localStorage 模式，
+ * 行为同旧版，下次挂载自愈。
+ */
+onMounted(async () => {
+  await hydrateWorkshopStore(storage(), props.projectId, {
+    readDocuments: readWorkshopDocuments,
+    writeDocument: writeWorkshopDocument,
+  });
+  loadLocalState();
+  storeReady.value = true;
+});
 </script>
 
 <template>
   <section class="workshop-panel" :data-project-id="projectId">
-    <div v-if="!builder" class="workshop-empty-builder">
+    <p v-if="storeSyncError" class="workshop-sync-error" role="alert">
+      {{ t("workshop.syncError", { detail: storeSyncError }) }}
+    </p>
+    <div v-if="!storeReady" class="workshop-store-loading">
+      <h2>{{ t("workshop.title") }}</h2>
+      <p class="workshop-muted">{{ t("workshop.storeLoading") }}</p>
+    </div>
+    <div v-else-if="!builder" class="workshop-empty-builder">
       <h2>{{ t("workshop.title") }}</h2>
       <p>{{ t("workshop.noBuilder") }}</p>
       <p v-if="builderError" class="workshop-error" role="alert">{{ builderError }}</p>
@@ -4577,5 +4611,15 @@ onMounted(loadLocalState);
 
 .workshop-delivery-hub-result p {
   margin: 0;
+}
+
+.workshop-sync-error {
+  margin: 0 0 var(--spacing-2);
+  padding: var(--spacing-2) var(--spacing-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  color: var(--color-text);
+  font-size: var(--font-ui-note);
 }
 </style>

@@ -344,6 +344,8 @@ export default {
     selectProject: "选择一个 Project 后打开 Project 视图。",
   },
   workshop: {
+    syncError: "记录保存到服务端失败：{detail}。改动已保留在内存中，下次写入时会自动同步。",
+    storeLoading: "正在加载工坊记录…",
     title: "能力工坊",
     subtitle: "和构造 Agent 一起构造 Skill、Operation 或 Agent 模板。",
     noBuilder:

@@ -84,20 +84,25 @@ vi.mock("./workshop-api", () => ({
   downloadWorkshopExport: vi.fn(),
   fetchHubStatus: vi.fn(),
   publishPackageToHub: vi.fn(),
+  readWorkshopDocuments: vi.fn(),
+  writeWorkshopDocument: vi.fn(),
   agentBundleExportPath: (id: string) => `/api/v1/ability-creator/export/agent-bundle/${id}`,
   packageExportPath: (ns: string, name: string, version: string) =>
     `/api/v1/ability-creator/export/package/${ns}/${name}/${version}`,
 }));
 
 import WorkshopPanel from "./workshop-panel.vue";
+// 仅类型/ mocks 引用：实现被上方 vi.mock 整体替换。
+import { readWorkshopDocuments, writeWorkshopDocument } from "./workshop-api";
 import {
   blankTaskSnapshots,
   createTaskRecord,
+  resetWorkshopStoreState,
   saveWorkshopSnapshots,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
   saveWorkshopTasks,
-  workshopTaskIndexStorageKey,
+  type WorkshopTaskIndex,
   type WorkshopTaskRecord,
 } from "./workshop-storage";
 
@@ -107,7 +112,20 @@ const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
 
 beforeEach(() => {
   observerMock.ready.value = true;
+  // 服务端存储镜像跨测试重置；默认服务端为空——挂载时水合会把
+  // localStorage 种子经迁移路径搬进内存镜像（与真实首次迁移同路）。
+  resetWorkshopStoreState(PROJECT_ID);
+  const api = vi.mocked({ readWorkshopDocuments, writeWorkshopDocument });
+  api.readWorkshopDocuments.mockReset().mockResolvedValue({ documents: {} });
+  api.writeWorkshopDocument.mockReset().mockResolvedValue(undefined);
 });
+
+/** 取当前任务记录；没有就是测试本身错了，直接炸。 */
+function currentRecordOf(index: WorkshopTaskIndex): WorkshopTaskRecord {
+  const id = index.currentTaskId;
+  if (!id || !index.tasks[id]) throw new Error("no current task in index");
+  return index.tasks[id];
+}
 
 /** 工坊任务记录：Skill 类型，已到审阅节点。 */
 function storeTask(overrides: Record<string, unknown> = {}) {
@@ -257,6 +275,7 @@ async function mountPanel(
   } = {},
 ) {
   setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
   useAgentsStore().replaceProjectAgents(PROJECT_ID, [
     { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
   ]);
@@ -274,6 +293,7 @@ async function mountPanel(
 
 async function mountAtReview() {
   setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
   storeTask();
   useAgentsStore().replaceProjectAgents(PROJECT_ID, [
     { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
@@ -508,7 +528,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     const stepper = wrapper.find(".stage-stepper");
     expect(stepper.exists()).toBe(true);
     expect(wrapper.find(".workshop-trace-head").exists()).toBe(true);
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.tasks["cur-1"].currentNode).toBe("testing");
   });
 
@@ -516,11 +536,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     await mountAfterInstalled();
     await flushPromises();
     await flushPromises();
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     expect(snaps["cur-1"].installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
   });
 
@@ -570,7 +586,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     expect(wrapper.emitted("openQualityCheck")).toEqual([
       [{ projectId: PROJECT_ID, checkId: "check-draft-1" }],
     ]);
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.tasks["cur-1"].qualityCheckId).toBe("check-draft-1");
   });
 
@@ -603,6 +619,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
 
   it("连接恢复且任务有 session 与 branch：重新读取目录和 action chain 历史", async () => {
     setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
     localStorage.clear();
     qualityMock.connect.mockReset().mockResolvedValue(undefined);
     qualityMock.loadEndpoints.mockReset().mockResolvedValue([]);
@@ -720,8 +737,8 @@ describe("WorkshopPanel 新建能力", () => {
       agentName: BUILDER.agentName,
       sessionId: "sess-task-1",
     });
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-task-1");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(currentRecordOf(index).sessionId).toBe("sess-task-1");
   });
 
   it("session 创建失败时不阻塞建任务：记录没有 sessionId，保留旧边界兜底", async () => {
@@ -730,9 +747,9 @@ describe("WorkshopPanel 新建能力", () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.currentTaskId).toBeTruthy();
-    expect(index.tasks[index.currentTaskId].sessionId).toBeNull();
+    expect(currentRecordOf(index).sessionId).toBeNull();
   });
 
   it("session 还没 reconcile 出来时，全链里的旧 Spec 不会抢进新任务", async () => {
@@ -748,8 +765,8 @@ describe("WorkshopPanel 新建能力", () => {
     ] as never);
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const current = index.tasks[index.currentTaskId];
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const current = currentRecordOf(index);
     expect(current.sessionName).toMatch(/^task-[0-9a-f]{8}$/);
     expect(current.sessionId).toBeNull();
     expect(current.title).toBe("");
@@ -776,10 +793,8 @@ describe("WorkshopPanel 新建能力", () => {
       await flushPromises();
 
       // 任务已经开出并进流水线；activate 第一次被 busy 拒绝后还没有成功。
-      const index = JSON.parse(
-        localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-      );
-      expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-busy");
+      const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+      expect(currentRecordOf(index).sessionId).toBe("sess-busy");
       expect(wrapper.find(".stage-stepper").exists()).toBe(true);
       expect(observerMock.activateSession).toHaveBeenCalledTimes(1);
 
@@ -854,17 +869,15 @@ describe("WorkshopPanel 新建能力", () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
-    const firstId = JSON.parse(
-      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-    ).currentTaskId;
+    const firstId = loadWorkshopTasks(localStorage, PROJECT_ID).currentTaskId;
     expect(firstId).toBeTruthy();
 
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const first = index.tasks[firstId];
-    const second = index.tasks[index.currentTaskId];
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const first = index.tasks[firstId ?? ""];
+    const second = currentRecordOf(index);
     expect(index.currentTaskId).not.toBe(firstId);
     // 上一条任务关闭了，结束时间就是下一条的开始时间。
     expect(first.endedAt).toBeTruthy();
@@ -886,7 +899,7 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     // 旧任务还在，而且内容和开新任务之前一样。
     expect(index.tasks["old-1"]).toMatchObject({
       currentNode: "review",
@@ -902,8 +915,8 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "Operation").trigger("click");
     await flushPromises();
     expect(observerMock.roomSend).not.toHaveBeenCalled();
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    expect(index.tasks[index.currentTaskId].kind).toBe("operation");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(currentRecordOf(index).kind).toBe("operation");
   });
 
   it("类型待定的任务：Spec 出来后按 Spec 回填类型，并记下标题", async () => {
@@ -917,10 +930,8 @@ describe("WorkshopPanel 新建能力", () => {
     await flushPromises();
 
     // 构造 Agent 回了一版 Operation 的 Spec。
-    const startedIndex = JSON.parse(
-      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-    );
-    const startedAt = startedIndex.tasks[startedIndex.currentTaskId].startedAt;
+    const startedIndex = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const startedAt = currentRecordOf(startedIndex).startedAt;
     const specNodeTime = new Date(Date.parse(startedAt) + 5000).toISOString();
     useActionChainsStore().setChain(CHAIN, [
       textNode(
@@ -942,8 +953,8 @@ describe("WorkshopPanel 新建能力", () => {
     ] as never);
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const current = index.tasks[index.currentTaskId];
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const current = currentRecordOf(index);
     // 开始时类型是占位的 skill，Spec 出来后回填成 Spec 里声明的类型。
     expect(current.kind).toBe("operation");
     expect(current.title).toBe("标题规范化");
@@ -1693,11 +1704,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     // 直挂不向构造 Agent 发任何消息。
     expect(observerMock.roomSend).not.toHaveBeenCalled();
     // 回执写进快照，刷新不丢。
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     expect(snaps["cur-1"].envMounts).toHaveLength(2);
     expect(snaps["cur-1"].envMounts[0]).toMatchObject({
       member: "demo.x.hello-check",
@@ -1721,16 +1728,12 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
 
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(false);
     expect(wrapper.text()).toContain("agent_busy");
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     const mounts = snaps["cur-1"].envMounts;
-    expect(mounts.find((m: { member: string }) => m.member === "demo.x.hello-check").status).toBe(
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.hello-check")!.status).toBe(
       "mounted",
     );
-    expect(mounts.find((m: { member: string }) => m.member === "demo.x.helper").status).toBe(
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.helper")!.status).toBe(
       "error",
     );
   });
@@ -1841,11 +1844,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.2.0");
 
     // 快照只剩 0.2.0：旧版本记录被清掉，刷新后不会再卸一遍。
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     const mounts = snaps["cur-1"].envMounts;
     expect(mounts.every((m: { version: string }) => m.version === "0.2.0")).toBe(true);
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
@@ -2429,6 +2428,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   async function mountTemplateAtReview(extraAgents: Array<Record<string, unknown>> = []) {
     setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2459,6 +2459,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("任务记录里存过确认名时用水合值而不是预填默认值（刷新场景）", async () => {
     setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2496,6 +2497,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("环境测试右栏用被测 Agent 的显示名而不是裸 id", async () => {
     setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
     const created = {
       agent_id: "d2ab346aa3774a4782f7a4605ef6a15a",
       agent_name: "咖啡老师",

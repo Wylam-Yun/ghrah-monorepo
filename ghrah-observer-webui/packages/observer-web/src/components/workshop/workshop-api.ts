@@ -174,3 +174,23 @@ export async function publishPackageToHub(
     version,
   });
 }
+/** 工坊记录服务端存储（TASK-12b）：读全量文档用于水合。 */
+export async function readWorkshopDocuments(projectId: string): Promise<{
+  documents: Record<string, { payload: unknown; updated_at: string }>;
+}> {
+  return workshopHttpClient().get(
+    `/api/v1/workshop-store/${encodeURIComponent(projectId)}/documents`,
+  );
+}
+
+/** 工坊记录服务端存储：全量替换一个文档（opaque payload）。 */
+export async function writeWorkshopDocument(
+  projectId: string,
+  docKey: string,
+  payload: unknown,
+): Promise<void> {
+  await workshopHttpClient().put(
+    `/api/v1/workshop-store/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(docKey)}`,
+    { payload },
+  );
+}

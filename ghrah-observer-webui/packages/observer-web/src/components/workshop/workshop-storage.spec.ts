@@ -4,19 +4,24 @@
 
 // @vitest-environment happy-dom
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   advanceTaskNode,
+  blankTaskSnapshots,
   createTaskRecord,
+  hydrateWorkshopStore,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
   renameTask,
+  resetWorkshopStoreState,
   saveWorkshopSnapshots,
   saveWorkshopTasks,
   upsertWorkshopTask,
   workshopSnapshotsStorageKey,
+  workshopStoreSyncErrors,
   workshopTaskIndexStorageKey,
   workshopTaskStorageKey,
+  type WorkshopStoreIO,
 } from "./workshop-storage";
 
 const PROJECT = "p1";
@@ -247,5 +252,182 @@ describe("workshop snapshot storage", () => {
     expect(loaded.t1?.specVersions).toHaveLength(1);
     expect(loaded.t2?.installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
     expect(storage.getItem(workshopSnapshotsStorageKey(PROJECT))).not.toBeNull();
+  });
+});
+/* ══════════════════════════════════════════════════════════════════
+ * 服务端权威 + 内存镜像写穿（TASK-12b）
+ * ══════════════════════════════════════════════════════════════════ */
+
+function mockIo(serverDocuments: Record<string, unknown> = {}) {
+  const writes: Array<{ docKey: string; payload: unknown }> = [];
+  const io: WorkshopStoreIO = {
+    readDocuments: vi.fn(async () => ({
+      documents: Object.fromEntries(
+        Object.entries(serverDocuments).map(([key, payload]) => [
+          key,
+          { payload, updated_at: "2026-01-01T00:00:00Z" },
+        ]),
+      ),
+    })),
+    writeDocument: vi.fn(async (_project: string, docKey: string, payload: unknown) => {
+      writes.push({ docKey, payload });
+    }),
+  };
+  return { io, writes };
+}
+
+describe("workshop store server sync", () => {
+  let storage: Storage;
+  beforeEach(() => {
+    storage = memoryStorage();
+    resetWorkshopStoreState(PROJECT);
+  });
+
+  it("水合：服务端数据进镜像，之后 load 读的是镜像", async () => {
+    const serverTask = { ...newTask("t-srv"), title: "服务端任务" };
+    const { io } = mockIo({
+      tasks: { version: 2, currentTaskId: "t-srv", tasks: { "t-srv": serverTask } },
+    });
+    const ok = await hydrateWorkshopStore(storage, PROJECT, io);
+    expect(ok).toBe(true);
+    const index = loadWorkshopTasks(storage, PROJECT);
+    expect(index.tasks["t-srv"].title).toBe("服务端任务");
+    expect(index.currentTaskId).toBe("t-srv");
+  });
+
+  it("迁移：服务端空 + 本地有 → 上传合并、删除本地键", async () => {
+    const task = newTask("t-local");
+    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    saveWorkshopSnapshots(storage, PROJECT, { "t-local": blankTaskSnapshots("t-local") });
+    const { io, writes } = mockIo();
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    // 两个文档都上传，内容含本地任务。
+    const tasksWrite = writes.find((w) => w.docKey === "tasks");
+    expect(tasksWrite).toBeDefined();
+    expect(
+      (tasksWrite!.payload as { tasks: Record<string, unknown> }).tasks["t-local"],
+    ).toBeDefined();
+    expect(writes.find((w) => w.docKey === "snapshots")).toBeDefined();
+    // 本地键已删：记录本体只剩服务端（镜像）一份。
+    expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).toBeNull();
+    expect(storage.getItem(workshopSnapshotsStorageKey(PROJECT))).toBeNull();
+    // 镜像可读。
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-local"]).toBeDefined();
+  });
+
+  it("冲突合并：同任务按 updatedAt 取新；本地独有任务补传不丢", async () => {
+    const older = { ...newTask("t-both"), title: "旧", updatedAt: "2026-01-01T00:00:00Z" };
+    const newer = { ...newTask("t-both"), title: "新", updatedAt: "2026-06-01T00:00:00Z" };
+    const localOnly = newTask("t-local-only");
+    saveWorkshopTasks(storage, PROJECT, {
+      version: 2,
+      currentTaskId: null,
+      tasks: { "t-both": newer, "t-local-only": localOnly },
+    });
+    const { io, writes } = mockIo({
+      tasks: { version: 2, currentTaskId: null, tasks: { "t-both": older } },
+    });
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    const index = loadWorkshopTasks(storage, PROJECT);
+    // 本地更新（2026-06）赢过服务端（2026-01）。
+    expect(index.tasks["t-both"].title).toBe("新");
+    // 本地独有任务补传进合并结果。
+    expect(index.tasks["t-local-only"]).toBeDefined();
+    expect(writes.length).toBeGreaterThan(0);
+  });
+
+  it("反向冲突：服务端更新时服务端赢", async () => {
+    const older = { ...newTask("t-both"), title: "旧", updatedAt: "2026-01-01T00:00:00Z" };
+    const newer = { ...newTask("t-both"), title: "新", updatedAt: "2026-06-01T00:00:00Z" };
+    saveWorkshopTasks(storage, PROJECT, {
+      version: 2,
+      currentTaskId: null,
+      tasks: { "t-both": older },
+    });
+    const { io } = mockIo({
+      tasks: { version: 2, currentTaskId: null, tasks: { "t-both": newer } },
+    });
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-both"].title).toBe("新");
+  });
+
+  it("写穿：水合后的写在防抖后全量推到服务端", async () => {
+    vi.useFakeTimers();
+    try {
+      const { io, writes } = mockIo();
+      await hydrateWorkshopStore(storage, PROJECT, io);
+      writes.length = 0;
+      const task = newTask("t-write");
+      upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), task);
+      // 防抖窗口内还没推。
+      expect(writes).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(400);
+      const push = writes.find((w) => w.docKey === "tasks");
+      expect(push).toBeDefined();
+      expect((push!.payload as { tasks: Record<string, unknown> }).tasks["t-write"]).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("水合门：未水合时的写不调服务端、只写 localStorage", async () => {
+    const { io } = mockIo();
+    // 注意：故意不水合，直接把 io 注入无路——state.io 为 null，写穿无从谈起。
+    const task = newTask("t-gate");
+    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    expect(io.writeDocument ?? vi.fn()).not.toHaveBeenCalled();
+    expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).not.toBeNull();
+  });
+
+  it("水合失败（服务端不可达）：降级 localStorage 模式，行为同旧版", async () => {
+    const io: WorkshopStoreIO = {
+      readDocuments: vi.fn(async () => {
+        throw new Error("network down");
+      }),
+      writeDocument: vi.fn(async () => {}),
+    };
+    const ok = await hydrateWorkshopStore(storage, PROJECT, io);
+    expect(ok).toBe(false);
+    // 降级：写仍走 localStorage。
+    const task = newTask("t-degraded");
+    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).not.toBeNull();
+    expect(io.writeDocument).not.toHaveBeenCalled();
+  });
+
+  it("写穿失败：记 syncError，下一次写成功自动清除", async () => {
+    vi.useFakeTimers();
+    try {
+      const io: WorkshopStoreIO = {
+        readDocuments: vi.fn(async () => ({ documents: {} })),
+        writeDocument: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("server exploded"))
+          .mockResolvedValue(undefined),
+      };
+      await hydrateWorkshopStore(storage, PROJECT, io);
+      upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t1"));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(workshopStoreSyncErrors[PROJECT]).toContain("server exploded");
+      upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t2"));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(workshopStoreSyncErrors[PROJECT]).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("快照按 taskId 合并：冲突服务端赢，本地独有保留", async () => {
+    const serverSnap = { ...blankTaskSnapshots("t-both"), delivery: { by: "server" } };
+    const localSnap = { ...blankTaskSnapshots("t-both"), delivery: { by: "local" } };
+    saveWorkshopSnapshots(storage, PROJECT, {
+      "t-both": localSnap,
+      "t-local-only": blankTaskSnapshots("t-local-only"),
+    });
+    const { io } = mockIo({ snapshots: { "t-both": serverSnap } });
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    const snaps = loadWorkshopSnapshots(storage, PROJECT);
+    expect((snaps["t-both"].delivery as { by: string }).by).toBe("server");
+    expect(snaps["t-local-only"]).toBeDefined();
   });
 });

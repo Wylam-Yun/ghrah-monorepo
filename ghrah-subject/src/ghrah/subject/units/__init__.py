@@ -100,6 +100,7 @@ async def mount_builtin_units(
         from ghrah.subject.units.websocket_observer_endpoint import (
             WebSocketObserverEndpointUnit,
         )
+        from ghrah.subject.units.workshop_store_control import WorkshopStoreControlUnit
 
         # 预装能力包：desired_state 之后、recovery 之前，保证 reconcile
         # 拉起 Agent 时发行版预装包已就位。
@@ -123,6 +124,9 @@ async def mount_builtin_units(
                 # 构造工作流命令面：requires TEMPLATE_STORE（模板单元之后）；
                 # 草稿写入、校验、构建、安装与模板登记都经它承接。
                 AbilityCreatorUnit(config),
+                # 工坊记录存储：实例级 opaque blob 存取，无服务依赖；
+                # REST 错误映射复用 AbilityControlUnit 注册的处理器。
+                WorkshopStoreControlUnit(config),
                 AgentControlUnit(config),
                 AgentconfControlUnit(config),
                 # 项目级附件库：requires PROJECT_MANAGER（ProjectUnit 之后）；

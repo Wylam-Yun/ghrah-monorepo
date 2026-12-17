@@ -364,6 +364,9 @@ export default {
     selectProject: "Select a project to open project views.",
   },
   workshop: {
+    syncError:
+      "Could not save records to the server: {detail}. Your changes are kept in memory and will sync on the next write.",
+    storeLoading: "Loading your workshop records…",
     title: "Ability studio",
     subtitle: "Build a Skill, Operation, or Agent template with the builder agent.",
     noBuilder:
