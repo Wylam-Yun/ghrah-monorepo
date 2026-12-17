@@ -75,17 +75,37 @@ def _run(coroutine: Any) -> Any:
     return _run_in_thread(coroutine)
 
 
+async def _generate(format: ChatFormat, messages: list[ChatMessage]) -> Any:
+    """调用一次模型；优先流式，适配器未实现 stream 时回退非流式。
+
+    与质检引擎同一口径：网关对非流式长生成有 ~60s 等待上限，进化的
+    P2/P3/P10 等长输出判定走非流式必被掐断；流式没有该限制。
+    """
+    stream = getattr(format, "stream", None)
+    if stream is not None:
+        final = None
+        try:
+            async for event in stream(messages):
+                if event.response is not None:
+                    final = event.response
+        except NotImplementedError:
+            final = None  # 适配器声明不支持流式，回退非流式
+        if final is not None:
+            return final
+    return await format.generate(messages)
+
+
 class ChatFormatCompletion(Completion):
-    """``Completion`` 的宿主实现；每次调用一次非流式 generate。"""
+    """``Completion`` 的宿主实现；优先流式、回退非流式。"""
 
     def __init__(self, chat_format: ChatFormat) -> None:
         self._format = chat_format
 
     def complete(self, system: str, user: str) -> str:
-        """调用 ``generate`` 并返回纯文本；空文本视为失败。"""
+        """调用模型并返回纯文本；空文本视为失败。"""
         messages = [ChatMessage.system(system), ChatMessage.user(user)]
         try:
-            response = _run(self._format.generate(messages))
+            response = _run(_generate(self._format, messages))
         except GoalJudgeError:
             raise
         except Exception as exc:  # noqa: BLE001 - 端口边界统一异常
@@ -112,7 +132,7 @@ class ChatFormatCompletion(Completion):
             else:
                 raise GoalJudgeError(f"不支持的消息角色: {role}")
         try:
-            response = _run(self._format.generate(chat_messages))
+            response = _run(_generate(self._format, chat_messages))
         except GoalJudgeError:
             raise
         except Exception as exc:  # noqa: BLE001 - 端口边界统一异常

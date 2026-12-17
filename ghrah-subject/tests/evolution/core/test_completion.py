@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 from ghrah.chat.content import TextBlock
-from ghrah.chat.format import ChatFormat, LLMResponse
+from ghrah.chat.format import ChatFormat, LLMResponse, LLMStreamEvent
 from ghrah.chat.message import ChatMessage
 
 from ghrah.subject.evolution.core import ChatFormatCompletion, GoalJudgeError
@@ -61,3 +61,31 @@ def test_reuses_event_loop_across_calls() -> None:
     assert len(fmt.loops) == 2
     assert fmt.loops[0] is fmt.loops[1]
     assert not fmt.loops[0].is_closed()
+
+
+def test_prefers_streaming_when_adapter_supports_it() -> None:
+    class _StreamFormat(_FakeFormat):
+        def __init__(self) -> None:
+            super().__init__("from-generate")
+            self.stream_used = False
+
+        async def stream(self, messages, tools=None):
+            self.stream_used = True
+            response = LLMResponse(content_blocks=[TextBlock(text="from-stream")])
+            yield LLMStreamEvent(response=response)
+            yield LLMStreamEvent(block=TextBlock(text="ignored-tail"))
+
+    fmt = _StreamFormat()
+    completion = ChatFormatCompletion(fmt)
+    assert completion.complete("s", "u") == "from-stream"
+    assert fmt.stream_used is True
+
+
+def test_falls_back_to_generate_when_stream_unsupported() -> None:
+    class _NoStreamFormat(_FakeFormat):
+        async def stream(self, messages, tools=None):
+            raise NotImplementedError("no streaming")
+            yield  # 保持异步生成器签名
+
+    completion = ChatFormatCompletion(_NoStreamFormat("from-generate"))
+    assert completion.complete("s", "u") == "from-generate"
