@@ -28,6 +28,7 @@ from ghrah.subject.ability_creator.service import (
     CreatorError,
     CreatorService,
     build_agent_bundle,
+    creator_draft_root,
 )
 from ghrah.subject.runtime.service_keys import (
     CORE_CATALOG_SERVICE,
@@ -117,8 +118,8 @@ class AbilityCreatorUnit(SubjectUnit):
         self._projects: Any | None = None
         self._rooms: Any | None = None
         install_root = getattr(getattr(config, "ability", None), "install_root", None)
-        data_dir = Path(getattr(getattr(config, "persistence", None), "db_path", "")).parent
-        self._draft_root = data_dir / "ability-creator" if data_dir.name else Path()
+        db_path = getattr(getattr(config, "persistence", None), "db_path", "")
+        self._draft_root = creator_draft_root(db_path)
         self._install_root = Path(install_root) if install_root else None
         self._meta = UnitMeta(
             name="ability_creator",

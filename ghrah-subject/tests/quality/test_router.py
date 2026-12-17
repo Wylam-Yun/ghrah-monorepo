@@ -16,6 +16,7 @@ from typing import Any
 import httpx2 as httpx
 from fastapi import FastAPI
 
+from ghrah.subject.ability_creator.service import CreatorService
 from ghrah.subject.quality.config import QualityHttpConfig
 from ghrah.subject.quality.engine.fake import FakeEngine
 from ghrah.subject.quality.models import ItemStatus, Severity, StaticItem
@@ -119,6 +120,7 @@ async def _client(
     *,
     project_store: Any | None = None,
     ability_roots: tuple[Path, ...] = (),
+    draft_root: Path | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
     """用 ASGI transport 直接跑路由，不起 uvicorn。"""
 
@@ -130,6 +132,7 @@ async def _client(
             config=config,
             project_store=project_store,
             ability_roots=ability_roots,
+            draft_root=draft_root,
         )
     )
     transport = httpx.ASGITransport(app=app)
@@ -312,6 +315,62 @@ async def test_unknown_project_is_404_when_project_store_is_wired(tmp_path: Path
         )
         assert rejected.status_code == 404
         assert rejected.json()["detail"]["code"] == "not_found"
+
+
+async def test_check_workshop_draft_before_install(tmp_path: Path) -> None:
+    """审阅页可按草稿 ID 质检，检查后能力仍未安装。"""
+
+    draft_root = tmp_path / "ability-creator"
+    install_root = tmp_path / "ability"
+    creator = CreatorService(draft_root=draft_root, install_root=install_root)
+    draft = await creator.create_draft(
+        {
+            "package": {
+                "namespace": "fixtures",
+                "name": "demo",
+                "version": "0.1.0",
+                "description": "示范包。",
+            },
+        }
+    )
+    await creator.write_skill(
+        {
+            "draft_id": draft["draft_id"],
+            "skill": {
+                "key": _SKILL,
+                "title": "Demo Guide",
+                "description": "在需要演示说明时使用。",
+                "body": "# Demo Guide\n\n按步骤写一份演示说明。\n",
+            },
+        },
+    )
+    await creator.write_manifest({"draft_id": draft["draft_id"]})
+    async with _client(tmp_path, draft_root=draft_root) as client:
+        created = await client.post(
+            "/api/v1/quality/tasks",
+            json={"draft_id": draft["draft_id"], "skill": _SKILL, "auto_start": True},
+        )
+        assert created.status_code == 201, created.text
+        check_id = created.json()["check_id"]
+        assert (await _wait_terminal(client, check_id))["state"] == "done"
+        report = await client.get(f"/api/v1/quality/tasks/{check_id}/report")
+        assert report.status_code == 200
+        assert report.json()["target_skill"] == _SKILL
+    assert not install_root.exists()
+
+
+async def test_check_rejects_invalid_or_ambiguous_draft_source(tmp_path: Path) -> None:
+    """草稿只能通过有效的 ID 定位，且不能同时指定另一个来源。"""
+
+    async with _client(tmp_path, draft_root=tmp_path / "drafts") as client:
+        invalid = await client.post("/api/v1/quality/tasks", json={"draft_id": "../outside"})
+        assert invalid.status_code == 404
+        assert invalid.json()["detail"]["code"] == "draft_not_found"
+        ambiguous = await client.post(
+            "/api/v1/quality/tasks", json={"draft_id": "valid", "ability": "fixtures.demo"}
+        )
+        assert ambiguous.status_code == 400
+        assert ambiguous.json()["detail"]["code"] == "invalid_request"
 
 
 async def test_create_with_ability_identity(tmp_path: Path) -> None:

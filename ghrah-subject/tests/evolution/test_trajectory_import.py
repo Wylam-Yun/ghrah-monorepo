@@ -20,16 +20,21 @@ from ghrah.subject.evolution.service import EvolutionConfig, EvolutionService
 # 必要列：iteration / messages_delta / messages_snapshot 都得在）。
 _SCHEMA = """
 CREATE TABLE sessions (
-    session_id TEXT, name TEXT, active_branch_id TEXT,
-    created_at TEXT, updated_at TEXT
+    session_id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, name TEXT,
+    root_node_id TEXT, active_branch_id TEXT, lifecycle TEXT,
+    system_prompt TEXT, created_at TEXT, updated_at TEXT
 );
 CREATE TABLE branches (
-    branch_id TEXT, session_id TEXT, created_at TEXT
+    branch_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT,
+    head_node_id TEXT, lifecycle TEXT, parent_branch_id TEXT, created_at TEXT
 );
 CREATE TABLE nodes (
-    id TEXT, session_id TEXT, created_on_branch_id TEXT, iteration INTEGER,
-    timestamp TEXT, ability_names TEXT,
-    messages_delta TEXT, messages_snapshot TEXT
+    id TEXT PRIMARY KEY, parent_id TEXT, agent_name TEXT NOT NULL,
+    session_id TEXT NOT NULL, timestamp TEXT NOT NULL, iteration INTEGER NOT NULL,
+    created_on_branch_id TEXT NOT NULL, is_snapshot INTEGER NOT NULL,
+    ability_names TEXT NOT NULL, agent_state TEXT NOT NULL,
+    messages_delta TEXT NOT NULL, messages_snapshot TEXT,
+    action_results TEXT NOT NULL, metadata TEXT NOT NULL, created_at TEXT NOT NULL
 );
 """
 
@@ -38,21 +43,41 @@ def _write_db(path: Path) -> None:
     connection = sqlite3.connect(path)
     connection.executescript(_SCHEMA)
     connection.execute(
-        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
-        ("s1", "Session 1", "b1", "2026-11-26T00:00:00Z", "2026-11-26T00:00:01Z"),
+        "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "s1",
+            "a1",
+            "Session 1",
+            "n1",
+            "b1",
+            "open",
+            "",
+            "2026-11-26T00:00:00Z",
+            "2026-11-26T00:00:01Z",
+        ),
     )
-    connection.execute("INSERT INTO branches VALUES (?, ?, ?)", ("b1", "s1", "2026-11-26"))
     connection.execute(
-        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO branches VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("b1", "s1", "main", "n1", "open", None, "2026-11-26"),
+    )
+    connection.execute(
+        "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             "n1",
+            None,
+            "a1",
             "s1",
-            "b1",
-            1,
             "2026-11-26T00:00:01Z",
+            1,
+            "b1",
+            0,
             '["load_skill"]',
+            "{}",
             '[{"role": "user", "content_blocks": [{"type": "text", "text": "设计刀具"}]}]',
+            None,
             "[]",
+            "{}",
+            "2026-11-26T00:00:01Z",
         ),
     )
     connection.commit()
@@ -128,6 +153,27 @@ def test_import_rejects_db_without_trajectories(tmp_path: Path) -> None:
         target.unlink(missing_ok=True)
     with pytest.raises(ValueError):
         service.import_trajectory_file(data)
+
+
+def test_import_rejects_db_missing_runtime_columns(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    data = _make_db_bytes()
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(suffix=".sqlite3", delete=False) as handle:
+        target = Path(handle.name)
+    try:
+        target.write_bytes(data)
+        with sqlite3.connect(target) as connection:
+            connection.execute("ALTER TABLE branches DROP COLUMN name")
+        payload = target.read_bytes()
+    finally:
+        target.unlink(missing_ok=True)
+
+    with pytest.raises(ValueError) as excinfo:
+        service.import_trajectory_file(payload)
+    assert "branches 缺少列" in str(excinfo.value)
+    assert not list(service.uploads_root.glob("*")) if service.uploads_root.exists() else True
 
 
 def test_imported_source_db_passes_create_allowlist(tmp_path: Path) -> None:

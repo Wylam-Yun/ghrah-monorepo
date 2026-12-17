@@ -16,6 +16,7 @@ from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from ghrah.protocol.types import CommandType, EventType, Message
 
+from ghrah.subject.ability_creator.service import creator_draft_root
 from ghrah.subject.config import SubjectConfig
 from ghrah.subject.evolution.router import create_router
 from ghrah.subject.quality import QualityCheckService, QualityCheckSettings
@@ -189,6 +190,7 @@ class WebSocketObserverEndpointUnit(SubjectUnit):
             connection_manager,
             ctx=ctx,
             ability_roots=ability_roots,
+            draft_root=creator_draft_root(self._config.persistence.db_path),
         )
 
         ctx.provide(OBSERVER_ENDPOINT.name, self)
@@ -264,6 +266,7 @@ def _create_observer_app(
     *,
     ctx: Any | None = None,
     ability_roots: tuple[Any, ...] = (),
+    draft_root: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="ghrah-subject-observer",
@@ -373,6 +376,7 @@ def _create_observer_app(
             config=quality_config,
             project_store=project_store,
             ability_roots=quality_ability_roots,
+            draft_root=draft_root,
         )
     )
     # 本地 web dev server 跨端口访问管理面；生产同源部署不需要 CORS。

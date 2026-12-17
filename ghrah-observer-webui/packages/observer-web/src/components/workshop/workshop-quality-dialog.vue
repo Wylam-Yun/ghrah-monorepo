@@ -14,21 +14,20 @@ import {
   useQualityCheck,
   type CreateQualityTaskInput,
   type QualityEndpointOption,
-  type QualityTask,
 } from "@/composables/useQualityCheck";
 
 const props = defineProps<{
   /** 工坊任务给的能力身份：ability（ns.name）、version、skill 成员键。 */
   ability: string;
   abilityVersion: string;
+  draftId: string | null;
   skill: string;
   projectId: string | null;
 }>();
 
 const emit = defineEmits<{
   close: [];
-  /** 任务创建成功后回传句柄（父级可据此轮询并打开报告）。 */
-  created: [task: QualityTask];
+  created: [checkId: string];
 }>();
 
 const { t } = useI18n();
@@ -38,15 +37,12 @@ const modelEndpoint = ref("");
 const loadingEndpoints = ref(true);
 const submitting = ref(false);
 const submitError = ref<string | null>(null);
-const createdTask = ref<QualityTask | null>(null);
 
 // 真机实测默认 300s 预算在慢网关下必超时；900s 稳定（2026-12-17 验证结论）。
 const timeoutSeconds = ref("900");
 const autoStart = ref(true);
 
-const canSubmit = computed(
-  () => props.ability !== "" && props.skill !== "" && !submitting.value && !createdTask.value,
-);
+const canSubmit = computed(() => props.ability !== "" && props.skill !== "" && !submitting.value);
 
 watch(
   () => props.projectId,
@@ -78,8 +74,9 @@ async function submit(): Promise<void> {
   }
   submitting.value = true;
   const input: CreateQualityTaskInput = {
-    ability: props.ability,
-    ability_version: props.abilityVersion,
+    ...(props.draftId
+      ? { draft_id: props.draftId }
+      : { ability: props.ability, ability_version: props.abilityVersion }),
     skill: props.skill,
     model_endpoint: modelEndpoint.value || null,
     max_turns: null,
@@ -93,9 +90,7 @@ async function submit(): Promise<void> {
       submitError.value = quality.error.value ?? t("workshop.quality.errorCreate");
       return;
     }
-    createdTask.value = created;
-    if (!autoStart.value) await quality.start(created.check_id);
-    emit("created", created);
+    emit("created", created.check_id);
   } finally {
     submitting.value = false;
   }
@@ -109,6 +104,7 @@ async function submit(): Promise<void> {
       <code>{{ props.ability }}@{{ props.abilityVersion }}</code>
       ·
       <code>{{ props.skill }}</code>
+      <span v-if="props.draftId"> · {{ t("workshop.quality.draftSource") }}</span>
     </p>
 
     <label class="quality-field">
@@ -137,21 +133,11 @@ async function submit(): Promise<void> {
 
     <p v-if="submitError" class="workshop-quality-error" role="alert">{{ submitError }}</p>
 
-    <p v-if="createdTask" class="workshop-quality-done">
-      {{ t("workshop.quality.created", { id: createdTask.check_id }) }}
-    </p>
-
     <template #footer>
       <UiButton variant="ghost" size="sm" @click="emit('close')">
-        {{ createdTask ? t("common.close") : t("common.cancel") }}
+        {{ t("common.cancel") }}
       </UiButton>
-      <UiButton
-        v-if="!createdTask"
-        variant="primary"
-        size="sm"
-        :disabled="!canSubmit"
-        @click="submit"
-      >
+      <UiButton variant="primary" size="sm" :disabled="!canSubmit" @click="submit">
         {{ t("workshop.quality.submit") }}
       </UiButton>
     </template>
@@ -179,10 +165,5 @@ async function submit(): Promise<void> {
 .workshop-quality-error {
   color: var(--color-danger, #c53030);
   margin: 0.5rem 0;
-}
-.workshop-quality-done {
-  color: var(--color-success, #2f855a);
-  margin: 0.5rem 0;
-  word-break: break-all;
 }
 </style>

@@ -68,7 +68,7 @@ type ProjectTab = {
     | "artifacts"
     | "quality"
     | "evolution";
-  target: { projectId: string };
+  target: { projectId: string; checkId?: string };
   fallbackLabel: string;
 };
 type WorkspaceTab = RoomTab | AgentTab | ProjectTab;
@@ -264,19 +264,24 @@ onMounted(() => {
   if (props.initialEvolution) openEvolutionTab();
 });
 
-function openProjectView(view: { kind: ProjectViewKind; projectId: string }) {
+function openProjectView(view: { kind: ProjectViewKind; projectId: string; checkId?: string }) {
   const id = `${view.kind}:${view.projectId}`;
   let tab = tabs.value.find((item) => item.id === id);
   if (!tab) {
     tab = {
       id,
       kind: view.kind,
-      target: { projectId: view.projectId },
+      target: { projectId: view.projectId, checkId: view.checkId },
       fallbackLabel: projects.projects.get(view.projectId)?.name ?? view.projectId,
     };
     tabs.value.push(tab);
   }
+  if (tab.kind === "quality" && view.checkId) tab.target.checkId = view.checkId;
   void activateTab(tab);
+}
+
+function openQualityCheck(target: { projectId: string; checkId: string }) {
+  openProjectView({ kind: "quality", ...target });
 }
 
 async function activateTab(tab: WorkspaceTab) {
@@ -476,6 +481,7 @@ watch(
             v-else-if="activeTab?.kind === 'workshop'"
             :key="activeTab.id"
             :project-id="activeTab.target.projectId"
+            @open-quality-check="openQualityCheck"
           />
           <AssemblyPanel
             v-else-if="activeTab?.kind === 'assembly'"
@@ -491,6 +497,7 @@ watch(
             v-else-if="activeTab?.kind === 'quality'"
             :key="activeTab.id"
             :project-id="activeTab.target.projectId"
+            :requested-check-id="activeTab.target.checkId"
           />
           <Evolution v-else-if="activeTab?.kind === 'evolution'" :key="activeTab.id" embedded />
         </KeepAlive>

@@ -391,9 +391,13 @@ class EvolutionService:
             # 先用会话源做完整校验（mode=ro 打开，schema 不对即抛错），再枚举轨迹。
             try:
                 from ghrah.subject.evolution.core.source.sqlite import SqliteSessionSource
+                from ghrah.subject.evolution.core.source.trajectory import normalize_session
 
-                with SqliteSessionSource(target) as _source:  # noqa: F841 - 仅做校验
-                    pass
+                with SqliteSessionSource(target) as source:
+                    tuple(
+                        normalize_session(source, item.session_id, branch_id=item.branch_id)
+                        for item in self.catalog.read_uploaded(target)
+                    )
             except Exception as exc:  # noqa: BLE001 - 校验失败统一转 400 语义
                 raise ValueError(f"不是合法的 ghrah 轨迹库文件: {exc}") from exc
             items = self.catalog.read_uploaded(target)

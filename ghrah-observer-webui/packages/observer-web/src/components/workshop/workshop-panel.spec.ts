@@ -7,9 +7,12 @@
 import {
   useActionChainsStore,
   useAgentsStore,
+  useBranchesStore,
+  useConnectionStore,
   useHitlStore,
   useTranscriptStore,
 } from "@ghrah/observer-core";
+import { nextTick } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +32,15 @@ const observerMock = vi.hoisted(() => ({
 }));
 vi.mock("@/composables/useObserver", () => ({
   useObserver: () => observerMock,
+}));
+const qualityMock = vi.hoisted(() => ({
+  create: vi.fn(),
+  connect: vi.fn(),
+  loadEndpoints: vi.fn(),
+  tasks: { value: [] as Array<{ check_id: string; package: string }> },
+}));
+vi.mock("@/composables/useQualityCheck", () => ({
+  useQualityCheck: () => qualityMock,
 }));
 vi.mock("@/components/chat/chat-panel.vue", () => ({
   default: {
@@ -133,7 +145,7 @@ function makeTask(taskId: string, overrides: Partial<WorkshopTaskRecord> = {}): 
   };
 }
 
-/** 链节点：create_draft(draft-abc) → author_skill → validate_artifact 通过；`installed` 时再带一步安装成功。 */
+/** 链节点：create_draft(draft-abc) → author_skill → build_package → validate_artifact 通过；`installed` 时再带一步安装成功。 */
 function installableChain(installed = false) {
   const step = (id: string, iteration: number, tool: string, data: Record<string, unknown>) => ({
     id,
@@ -158,20 +170,27 @@ function installableChain(installed = false) {
     turn_id: null,
   });
   const nodes = [
-    step("0", 0, "create_draft", { draft_id: "draft-abc", package: {} }),
+    step("0", 0, "create_draft", {
+      draft_id: "draft-abc",
+      package: { namespace: "demo", name: "x", version: "0.1.0" },
+    }),
     step("1", 1, "author_skill", {
       draft_id: "draft-abc",
       path: "skills/x/SKILL.md",
       member: "demo.x",
     }),
-    step("2", 2, "validate_artifact", {
+    step("2", 2, "build_package", {
+      draft_id: "draft-abc",
+      files: ["ability.yaml", "skills/x/SKILL.md"],
+    }),
+    step("3", 3, "validate_artifact", {
       passed: true,
       checks: [{ name: "ok", ok: true, detail: "" }],
     }),
   ];
   if (installed) {
     nodes.push(
-      step("3", 3, "install_package", {
+      step("4", 4, "install_package", {
         full_name: "demo.x",
         version: "0.1.0",
         already_installed: false,
@@ -179,6 +198,12 @@ function installableChain(installed = false) {
     );
   }
   return nodes;
+}
+
+function anyButton(wrapper: ReturnType<typeof mount>, text: string) {
+  const button = wrapper.findAll("button").find((item) => item.text() === text);
+  if (!button) throw new Error(`button "${text}" not found`);
+  return button;
 }
 
 /** 已安装的链（时间戳错开，模拟刷新后历史一次性补齐）。 */
@@ -329,6 +354,10 @@ const SKILL_SPEC_TEXT = specText(SKILL_SPEC_RAW);
 describe("WorkshopPanel 审阅页的安装按钮", () => {
   beforeEach(() => {
     localStorage.clear();
+    qualityMock.create.mockReset();
+    qualityMock.connect.mockReset().mockResolvedValue(undefined);
+    qualityMock.loadEndpoints.mockReset().mockResolvedValue([]);
+    qualityMock.tasks.value = [];
     observerMock.roomSend.mockReset();
     observerMock.sendHitlResponse.mockReset();
     observerMock.createRoom.mockReset().mockResolvedValue({
@@ -455,6 +484,130 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
         .map((k) => localStorage.getItem(k))[0] ?? "{}",
     );
     expect(snaps["cur-1"].installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
+  });
+
+  /** 未安装草稿的审阅页：从 action chain 恢复产物与质检目标。 */
+  async function mountAtReviewDraft() {
+    const { readDraftFile } = await import("./workshop-api");
+    vi.mocked(readDraftFile).mockImplementation(async (draftId: string, path: string) => ({
+      path,
+      content: `content of ${draftId}:${path}`,
+    }));
+    const current = makeTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      sessionId: "s1",
+    });
+    return mountPanel({ tasks: [current], currentTaskId: "cur-1", chain: installableChain() });
+  }
+
+  it("未安装草稿刷新后：action chain 恢复产物，并显示质检与自动进化入口", async () => {
+    const wrapper = await mountAtReviewDraft();
+
+    expect(wrapper.find(".workshop-ide-artifacts").text()).toContain("ability.yaml");
+    expect(wrapper.find('[title="skills"]').exists()).toBe(true);
+    expect(wrapper.find('[title="x"]').exists()).toBe(true);
+    expect(wrapper.find('[title="SKILL.md"]').exists()).toBe(true);
+    expect(anyButton(wrapper, "Quality check").exists()).toBe(true);
+    expect(anyButton(wrapper, "Auto-evolve").exists()).toBe(true);
+    expect(wrapper.text()).not.toContain("View quality report");
+  });
+
+  it("质检未安装草稿：请求使用 draft_id，创建后发出事件并写回任务记录", async () => {
+    qualityMock.create.mockResolvedValue({ check_id: "check-draft-1" });
+    const wrapper = await mountAtReviewDraft();
+
+    await anyButton(wrapper, "Quality check").trigger("click");
+    await flushPromises();
+    await nextTick();
+    qualityMock.create.mockClear();
+    await anyButton(wrapper, "Start check").trigger("click");
+    await flushPromises();
+
+    expect(qualityMock.create).toHaveBeenCalledWith(
+      expect.objectContaining({ draft_id: "draft-abc", skill: "x" }),
+    );
+    expect(qualityMock.create.mock.calls[0]?.[0]).not.toHaveProperty("ability");
+    expect(wrapper.emitted("openQualityCheck")).toEqual([
+      [{ projectId: PROJECT_ID, checkId: "check-draft-1" }],
+    ]);
+    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    expect(index.tasks["cur-1"].qualityCheckId).toBe("check-draft-1");
+  });
+
+  it("任务已有质检记录：审阅页显示查看报告，点击发出对应 checkId 事件", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    vi.mocked(readDraftFile).mockImplementation(async (draftId: string, path: string) => ({
+      path,
+      content: `content of ${draftId}:${path}`,
+    }));
+    const current = makeTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      sessionId: "s1",
+      qualityCheckId: "check-saved-1",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+    });
+
+    expect(anyButton(wrapper, "View quality report").exists()).toBe(true);
+    await anyButton(wrapper, "View quality report").trigger("click");
+    await flushPromises();
+    expect(wrapper.emitted("openQualityCheck")).toEqual([
+      [{ projectId: PROJECT_ID, checkId: "check-saved-1" }],
+    ]);
+  });
+
+  it("连接恢复且任务有 session 与 branch：重新读取目录和 action chain 历史", async () => {
+    setActivePinia(createPinia());
+    localStorage.clear();
+    qualityMock.connect.mockReset().mockResolvedValue(undefined);
+    qualityMock.loadEndpoints.mockReset().mockResolvedValue([]);
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+    ]);
+    const connection = useConnectionStore();
+    connection.setConnected();
+    const current = makeTask("cur-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      specConfirmed: true,
+      sessionId: "s1",
+    });
+    storeTasks([current], "cur-1");
+    useBranchesStore().onBranchCreated({
+      project_id: PROJECT_ID,
+      agent_id: BUILDER.agentId,
+      agent_name: BUILDER.agentName,
+      branch: {
+        session_id: "s1",
+        branch_id: "b1",
+        name: "main",
+        head_node_id: "",
+        lifecycle: "open",
+        metadata: {},
+        created_at: "2026-01-01T00:00:00Z",
+      },
+    });
+    const actionChains = useActionChainsStore();
+    const readCatalog = vi.spyOn(actionChains, "readCatalog").mockResolvedValue(true);
+    const readHistory = vi.spyOn(actionChains, "readHistory").mockResolvedValue(true);
+    useActionChainsStore().setChain(CHAIN, installableChain() as never);
+
+    const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    await flushPromises();
+
+    expect(readCatalog).toHaveBeenCalledWith(BUILDER);
+    expect(readHistory).toHaveBeenCalledWith(
+      expect.objectContaining({ ...BUILDER, sessionId: "s1", branchId: "b1" }),
+    );
+    expect(qualityMock.connect).toHaveBeenCalledWith(PROJECT_ID);
+    void wrapper;
   });
 });
 

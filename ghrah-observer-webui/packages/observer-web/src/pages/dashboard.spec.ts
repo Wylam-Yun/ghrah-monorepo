@@ -115,6 +115,7 @@ const ProjectFixedNavStub = {
   emits: ["openProjectView"],
   template: `<div>
     <button id="open-changes" @click="$emit('openProjectView', { kind: 'changes', projectId: 'p1' })">changes</button>
+    <button id="open-workshop" @click="$emit('openProjectView', { kind: 'workshop', projectId: 'p1' })">workshop</button>
   </div>`,
 };
 const AgentListStub = {
@@ -128,6 +129,8 @@ const AgentListStub = {
     })">agent chain</button>
   </div>`,
 };
+
+type DashboardTab = { id: string; target: { checkId?: string } };
 
 function project(id: string, name: string): ProjectInfoPayload {
   return {
@@ -176,6 +179,17 @@ function mountDashboard() {
         ProjectChangesPanel: { template: "<div>changes panel</div>" },
         ProjectSettingsPanel: { template: "<div>settings panel</div>" },
         AgentsOverviewPanel: { template: "<div>agents panel</div>" },
+        WorkshopPanel: {
+          emits: ["openQualityCheck"],
+          template: `<div>
+            <button id="open-check-one" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-one' })">check one</button>
+            <button id="open-check-two" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-two' })">check two</button>
+          </div>`,
+        },
+        QualityPanel: {
+          props: ["projectId", "requestedCheckId"],
+          template: '<div class="quality-panel-stub">{{ projectId }}/{{ requestedCheckId }}</div>',
+        },
       },
     },
   });
@@ -277,6 +291,43 @@ describe("Dashboard workspace tabs", () => {
     await wrapper.find("#open-chain").trigger("click");
     await nextTick();
     expect(wrapper.find(".chain-panel-stub").text()).toBe("Coder");
+  });
+
+  it("reuses a project quality tab when opening another check", async () => {
+    const wrapper = mountDashboard();
+
+    await wrapper.find("#open-workshop").trigger("click");
+    await wrapper.find("#open-check-one").trigger("click");
+    await nextTick();
+
+    const tabs = (wrapper.vm as unknown as { tabs: DashboardTab[] }).tabs;
+    const qualityTab = tabs.find((tab) => tab.id === "quality:p1");
+    expect(qualityTab).toBeDefined();
+    expect(qualityTab?.target.checkId).toBe("check-one");
+
+    const qualityTabs = wrapper
+      .findAll(".workspace-tab")
+      .filter((tab) => tab.text().includes("Quality"));
+    expect(qualityTabs).toHaveLength(1);
+    expect(wrapper.get(".quality-panel-stub").text()).toBe("p1/check-one");
+
+    const workshopTab = wrapper
+      .findAll(".workspace-tab")
+      .find((tab) => tab.text().includes("Studio"));
+    expect(workshopTab).toBeDefined();
+    await workshopTab?.trigger("click");
+    await wrapper.find("#open-check-two").trigger("click");
+    await nextTick();
+
+    expect(
+      (wrapper.vm as unknown as { tabs: DashboardTab[] }).tabs.find(
+        (tab) => tab.id === "quality:p1",
+      )?.target.checkId,
+    ).toBe("check-two");
+    expect(
+      wrapper.findAll(".workspace-tab").filter((tab) => tab.text().includes("Quality")),
+    ).toHaveLength(1);
+    expect(wrapper.get(".quality-panel-stub").text()).toBe("p1/check-two");
   });
 
   it("restores a complete chain target after switching projects", async () => {

@@ -45,7 +45,7 @@ from ghrah.subject.ability_creator.generate import (
     render_template_request,
 )
 
-__all__ = ["CreatorError", "CreatorService"]
+__all__ = ["CreatorError", "CreatorService", "creator_draft_root", "resolve_draft_directory"]
 
 _DRAFT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _AGENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -64,6 +64,25 @@ class CreatorError(RuntimeError):
         self.code = code
         self.message = message
         self.path = path
+
+
+def creator_draft_root(db_path: str | Path) -> Path:
+    """返回与实例主库相邻的构造草稿根目录。"""
+    data_dir = Path(db_path).parent
+    return data_dir / "ability-creator" if data_dir.name else Path()
+
+
+def resolve_draft_directory(draft_root: Path, draft_id: str) -> Path:
+    """按草稿 id 查找目录，并拒绝无效 id、越界或不存在的草稿。"""
+    if not isinstance(draft_id, str) or not _DRAFT_ID.fullmatch(draft_id):
+        raise CreatorError("draft_not_found", f"草稿 id 非法: {draft_id!r}")
+    base = draft_root.resolve()
+    path = (base / f"draft-{draft_id}").resolve()
+    if path.parent != base:
+        raise CreatorError("draft_not_found", "草稿 id 越界")
+    if not path.is_dir():
+        raise CreatorError("draft_not_found", f"草稿 {draft_id!r} 不存在")
+    return path
 
 
 def _text(payload: Mapping[str, Any], key: str) -> str:
@@ -146,16 +165,7 @@ class CreatorService:
         return self._draft_root
 
     def _draft_dir(self, draft_id: str) -> Path:
-        """校验草稿 id 并定位草稿目录；越界或不存在即失败。"""
-        if not isinstance(draft_id, str) or not _DRAFT_ID.fullmatch(draft_id):
-            raise CreatorError("draft_not_found", f"草稿 id 非法: {draft_id!r}")
-        base = self._draft_root.resolve()
-        path = (base / f"draft-{draft_id}").resolve()
-        if path.parent != base:
-            raise CreatorError("draft_not_found", "草稿 id 越界")
-        if not path.is_dir():
-            raise CreatorError("draft_not_found", f"草稿 {draft_id!r} 不存在")
-        return path
+        return resolve_draft_directory(self._draft_root, draft_id)
 
     @staticmethod
     def _write(path: Path, text: str) -> None:
