@@ -607,9 +607,19 @@ async function sendWorkshopMessage(content: string) {
   if (!result?.success) throw new Error(result?.error || t("workshop.errors.sendFailed"));
 }
 
-async function ensureRoom() {
+let roomSetup: Promise<void> | undefined;
+
+function ensureRoom() {
   const current = builder.value;
-  if (!current || roomId.value) return;
+  // client 在首轮同步结束后才可用，此时才能判断有没有可复用的房间。
+  if (!observer.ready.value || !current || roomId.value) return;
+  roomSetup ??= setupRoom(current).finally(() => {
+    roomSetup = undefined;
+  });
+  return roomSetup;
+}
+
+async function setupRoom(current: NonNullable<typeof builder.value>) {
   roomError.value = "";
   try {
     const existing = rooms
@@ -2631,7 +2641,7 @@ function specVersionSuffix(version: WorkshopSpecSnapshot): string {
 }
 
 watch(
-  () => [props.projectId, builder.value?.agentId],
+  [() => props.projectId, () => builder.value?.agentId, observer.ready],
   () => void ensureRoom(),
   { immediate: true },
 );

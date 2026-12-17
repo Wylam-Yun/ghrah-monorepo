@@ -47,11 +47,12 @@ import {
   RoomLogEntryPayloadSchema,
   type TurnRollbackPreviewView,
 } from "@ghrah/protocol";
-import { ref, shallowRef, watch } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 import { i18n } from "@/i18n";
 import { usePlugins } from "@/composables/usePlugins";
 
 const client = shallowRef<ObserverClient | null>(null);
+const ready = computed(() => client.value !== null);
 const error = ref<string | null>(null);
 let observer: {
   client: ObserverClient;
@@ -747,6 +748,7 @@ export function useObserver() {
 
   return {
     client,
+    ready,
     connection,
     agents,
     actionChains,

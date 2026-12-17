@@ -8,8 +8,10 @@ import {
   useActionChainsStore,
   useAgentsStore,
   useHitlStore,
+  useRoomsStore,
   useTranscriptStore,
 } from "@ghrah/observer-core";
+import { RoomInfoPayloadSchema } from "@ghrah/protocol";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,10 +28,13 @@ const observerMock = vi.hoisted(() => ({
   createSession: vi.fn(),
   activateSession: vi.fn(),
   client: { value: null as null | object },
+  ready: { value: true },
 }));
-vi.mock("@/composables/useObserver", () => ({
-  useObserver: () => observerMock,
-}));
+vi.mock("@/composables/useObserver", async () => {
+  const { ref } = await import("vue");
+  observerMock.ready = ref(true);
+  return { useObserver: () => observerMock };
+});
 vi.mock("@/components/chat/chat-panel.vue", () => ({
   default: {
     name: "ChatPanel",
@@ -85,6 +90,10 @@ import {
 const PROJECT_ID = "p1";
 const BUILDER = { projectId: PROJECT_ID, agentId: "builder-1", agentName: "ability-builder" };
 const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
+
+beforeEach(() => {
+  observerMock.ready.value = true;
+});
 
 /** 工坊任务记录：Skill 类型，已到审阅节点。 */
 function storeTask(overrides: Record<string, unknown> = {}) {
@@ -325,6 +334,33 @@ const SKILL_SPEC_RAW = JSON.stringify(SKILL_SPEC);
 /** 聊天里的格式：带语言标记的代码块。 */
 const specText = (raw: string): string => `\`\`\`ghrah-spec\n${raw}\n\`\`\``;
 const SKILL_SPEC_TEXT = specText(SKILL_SPEC_RAW);
+
+it("初次同步结束后复用工坊房间，提前打开页面也不会报错或新建房间", async () => {
+  localStorage.clear();
+  observerMock.ready.value = false;
+  observerMock.createRoom.mockReset();
+  observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
+  const wrapper = await mountPanel();
+  expect(observerMock.createRoom).not.toHaveBeenCalled();
+  expect(wrapper.find(".workshop-error").exists()).toBe(false);
+
+  useRoomsStore().onRoomCreated({
+    room: RoomInfoPayloadSchema.parse({
+      room_id: "existing-workshop",
+      project_id: PROJECT_ID,
+      name: "Ability workshop",
+      status: "active",
+      created_at: "2026-01-01T00:00:00Z",
+      members: [{ subject_type: "agent", subject: BUILDER.agentId }],
+    }),
+  });
+  observerMock.ready.value = true;
+  await flushPromises();
+
+  expect(observerMock.loadTranscript).toHaveBeenCalledWith("existing-workshop");
+  expect(observerMock.createRoom).not.toHaveBeenCalled();
+  wrapper.unmount();
+});
 
 describe("WorkshopPanel 审阅页的安装按钮", () => {
   beforeEach(() => {
