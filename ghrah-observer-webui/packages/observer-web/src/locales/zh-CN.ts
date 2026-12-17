@@ -2218,6 +2218,8 @@ export default {
       attention: "需关注",
       install: "安装能力包",
       installUnavailable: "暂时还不能安装能力包。",
+      exportZip: "下载 zip",
+      exportZipFailed: "下载失败：{detail}",
       import: {
         title: "安装能力包",
         hint: "拖入 zip 归档（最大 {size}），或点击选择文件。",

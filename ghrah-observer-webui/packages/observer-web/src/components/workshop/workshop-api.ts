@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import { downloadAuthenticatedFile } from "@/utils/download";
 import {
   createAgentTemplatesApi,
   HttpClient,
@@ -129,31 +130,10 @@ export async function registerTestTarget(
   );
 }
 
-export function packageExportPath(namespace: string, name: string, version: string): string {
-  return `/api/v1/ability-creator/export/package/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
-}
-
-export function agentBundleExportPath(templateId: string): string {
-  return `/api/v1/ability-creator/export/agent-bundle/${encodeURIComponent(templateId)}`;
-}
+// 路径构造已上移到 src/utils/download.ts（能力配置页共用）；re-export 保持本模块形状。
+export { agentBundleExportPath, packageExportPath } from "@/utils/download";
 
 export async function downloadWorkshopExport(path: string, filename: string): Promise<void> {
-  const connection = useConnectionStore();
-  const base = connection.httpBaseUrl.endsWith("/")
-    ? connection.httpBaseUrl.slice(0, -1)
-    : connection.httpBaseUrl;
-  const headers: Record<string, string> = {};
-  if (connection.apiToken) headers.Authorization = `Bearer ${connection.apiToken}`;
-  const response = await fetch(`${base}${path}`, { headers });
-  if (!response.ok) throw new Error(`Export failed with HTTP ${response.status}`);
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.click();
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  // 实现已上移到 src/utils/download.ts（能力配置页导出按钮共用同一通道）。
+  return downloadAuthenticatedFile(path, filename);
 }

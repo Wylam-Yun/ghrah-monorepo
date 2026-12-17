@@ -2307,6 +2307,8 @@ export default {
       attention: "Needs attention",
       install: "Install package",
       installUnavailable: "Installing a package is not available yet.",
+      exportZip: "Download zip",
+      exportZipFailed: "Download failed: {detail}",
       import: {
         title: "Install ability package",
         hint: "Drop a zip archive (up to {size}), or click to choose one.",

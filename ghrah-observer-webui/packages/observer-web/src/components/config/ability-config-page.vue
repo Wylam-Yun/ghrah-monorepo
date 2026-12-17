@@ -13,6 +13,7 @@ import AbilityPackageCard from "@/components/config/ability-package-card.vue";
 import AbilityPackageDetail from "@/components/config/ability-package-detail.vue";
 import AbilityPackageImportDialog from "@/components/config/ability-package-import-dialog.vue";
 import UiButton from "@/components/ui/button.vue";
+import { downloadAuthenticatedFile, packageExportPath } from "@/utils/download";
 
 defineEmits<{ dirtyChange: [dirty: boolean] }>();
 
@@ -31,6 +32,35 @@ const expanded = ref(new Set<string>());
 const importOpen = ref(false);
 const installedNotice = ref<string | null>(null);
 const importMaxBytes = 256 << 20;
+
+// 导出 zip：交付页之外的第二个入口（用户 2026-12-17 TASK-2），同一导出端点。
+// 只对 installed 版本显示——builtin 包随源码发布不在安装根，导出端点覆盖不到。
+const exportBusyKey = ref<string | null>(null);
+const exportErrorKey = ref<string | null>(null);
+const exportErrorDetail = ref("");
+
+function exportKey(namespace: string, name: string, version: string): string {
+  return `${namespace}/${name}/${version}`;
+}
+
+async function onExportZip(namespace: string, name: string, version: string): Promise<void> {
+  const key = exportKey(namespace, name, version);
+  if (exportBusyKey.value) return;
+  exportBusyKey.value = key;
+  exportErrorKey.value = null;
+  exportErrorDetail.value = "";
+  try {
+    await downloadAuthenticatedFile(
+      packageExportPath(namespace, name, version),
+      `${namespace}.${name}-${version}.zip`,
+    );
+  } catch (error) {
+    exportErrorKey.value = key;
+    exportErrorDetail.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    exportBusyKey.value = null;
+  }
+}
 
 const canInstall = computed(() => packages.status?.features.packages_install === true);
 
@@ -457,14 +487,39 @@ onUnmounted(() => packages.setSettingsVisible(false));
             @toggle="onToggle"
           >
             <template #detail="{ version }">
-              <AbilityPackageDetail
+              <div
                 v-if="group.namespace && groupName(group) && version.version"
-                :record="
-                  packages.versionProfile(group.namespace, groupName(group), version.version)
-                "
-                :mcp-probe-enabled="packages.status?.features.mcp_probe === true"
-                @retry="onRetry(group.namespace, groupName(group), version.version)"
-              />
+                class="ability-detail-stack"
+              >
+                <div v-if="version.origin === 'installed'" class="ability-detail-actions">
+                  <UiButton
+                    variant="secondary"
+                    size="sm"
+                    :disabled="
+                      exportBusyKey === exportKey(group.namespace, groupName(group), version.version)
+                    "
+                    @click="onExportZip(group.namespace, groupName(group), version.version)"
+                  >
+                    {{ t("assembly.catalog.exportZip") }}
+                  </UiButton>
+                  <span
+                    v-if="
+                      exportErrorKey === exportKey(group.namespace, groupName(group), version.version)
+                    "
+                    class="ability-detail-export-error"
+                    role="alert"
+                  >
+                    {{ t("assembly.catalog.exportZipFailed", { detail: exportErrorDetail }) }}
+                  </span>
+                </div>
+                <AbilityPackageDetail
+                  :record="
+                    packages.versionProfile(group.namespace, groupName(group), version.version)
+                  "
+                  :mcp-probe-enabled="packages.status?.features.mcp_probe === true"
+                  @retry="onRetry(group.namespace, groupName(group), version.version)"
+                />
+              </div>
             </template>
           </AbilityPackageCard>
         </ul>
@@ -490,6 +545,25 @@ onUnmounted(() => packages.setSettingsVisible(false));
 </template>
 
 <style scoped>
+.ability-detail-stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-2);
+}
+
+.ability-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+.ability-detail-export-error {
+  color: var(--color-danger, var(--color-warn));
+  font-size: var(--font-ui-note);
+}
+
 .ability-catalog {
   display: flex;
   width: 100%;
