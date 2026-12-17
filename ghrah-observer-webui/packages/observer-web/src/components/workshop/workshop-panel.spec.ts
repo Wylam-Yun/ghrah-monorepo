@@ -619,7 +619,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
 
   it("连接恢复且任务有 session 与 branch：重新读取目录和 action chain 历史", async () => {
     setActivePinia(createPinia());
-  resetWorkshopStoreState(PROJECT_ID);
+    resetWorkshopStoreState(PROJECT_ID);
     localStorage.clear();
     qualityMock.connect.mockReset().mockResolvedValue(undefined);
     qualityMock.loadEndpoints.mockReset().mockResolvedValue([]);
@@ -2225,7 +2225,9 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
 
   it("自愈查询失败（网络错误）时按仍有效处理，不重复创建", async () => {
     const { listProjectAgents } = await import("./workshop-api");
-    vi.mocked(listProjectAgents).mockImplementation(() => Promise.reject(new Error("network down")));
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.reject(new Error("network down")),
+    );
     const createAgentEntity = vi.fn();
     observerMock.client.value = { createAgentEntity };
     const current = makeTask("cur-1", {
@@ -2428,7 +2430,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   async function mountTemplateAtReview(extraAgents: Array<Record<string, unknown>> = []) {
     setActivePinia(createPinia());
-  resetWorkshopStoreState(PROJECT_ID);
+    resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2459,7 +2461,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("任务记录里存过确认名时用水合值而不是预填默认值（刷新场景）", async () => {
     setActivePinia(createPinia());
-  resetWorkshopStoreState(PROJECT_ID);
+    resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2497,7 +2499,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("环境测试右栏用被测 Agent 的显示名而不是裸 id", async () => {
     setActivePinia(createPinia());
-  resetWorkshopStoreState(PROJECT_ID);
+    resetWorkshopStoreState(PROJECT_ID);
     const created = {
       agent_id: "d2ab346aa3774a4782f7a4605ef6a15a",
       agent_name: "咖啡老师",
@@ -3178,7 +3180,6 @@ describe("WorkshopPanel IDE Shell", () => {
   });
 });
 
-
 describe("WorkshopPanel 交付页 Hub 上传", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -3217,16 +3218,16 @@ describe("WorkshopPanel 交付页 Hub 上传", () => {
 
   it("实例未配置 Hub 时按钮禁用并带提示", async () => {
     const { fetchHubStatus } = await import("./workshop-api");
-    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
-      configured: false,
-      base_url: null,
-      uploaded_by: "ghrah",
-    } as never);
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: false,
+        base_url: null,
+        uploaded_by: "ghrah",
+      } as never);
     const wrapper = await mountAtDelivery();
     await flushPromises();
-    const button = wrapper
-      .findAll("button")
-      .find((item) => item.text().includes("Upload to Hub"));
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
     expect(button).toBeTruthy();
     expect(button!.attributes("disabled")).toBeDefined();
     wrapper.unmount();
@@ -3234,11 +3235,13 @@ describe("WorkshopPanel 交付页 Hub 上传", () => {
 
   it("已配置时点击上传，成功后显示 Hub 链接、版本与 sha256", async () => {
     const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
-    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
-      configured: true,
-      base_url: "http://hub:5180",
-      uploaded_by: "ghrah",
-    } as never);
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: true,
+        base_url: "http://hub:5180",
+        uploaded_by: "ghrah",
+      } as never);
     const publish = vi.mocked(publishPackageToHub);
     publish.mockReset().mockResolvedValue({
       registered: true,
@@ -3252,9 +3255,7 @@ describe("WorkshopPanel 交付页 Hub 上传", () => {
     } as never);
     const wrapper = await mountAtDelivery();
     await flushPromises();
-    const button = wrapper
-      .findAll("button")
-      .find((item) => item.text().includes("Upload to Hub"));
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
     expect(button).toBeTruthy();
     expect(button!.attributes("disabled")).toBeUndefined();
     await button!.trigger("click");
@@ -3273,20 +3274,22 @@ describe("WorkshopPanel 交付页 Hub 上传", () => {
 
   it("同版本冲突显示分类错误", async () => {
     const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
-    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
-      configured: true,
-      base_url: "http://hub:5180",
-      uploaded_by: "ghrah",
-    } as never);
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: true,
+        base_url: "http://hub:5180",
+        uploaded_by: "ghrah",
+      } as never);
     const { HttpError } = await import("@ghrah/observer-core");
-    vi.mocked(publishPackageToHub).mockReset().mockRejectedValue(
-      new HttpError({ code: "hub_conflict", status: 409, message: "版本已存在且内容不同" }),
-    );
+    vi.mocked(publishPackageToHub)
+      .mockReset()
+      .mockRejectedValue(
+        new HttpError({ code: "hub_conflict", status: 409, message: "版本已存在且内容不同" }),
+      );
     const wrapper = await mountAtDelivery();
     await flushPromises();
-    const button = wrapper
-      .findAll("button")
-      .find((item) => item.text().includes("Upload to Hub"));
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
     await button!.trigger("click");
     await flushPromises();
     expect(wrapper.text()).toContain("Version conflict on Hub");

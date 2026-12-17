@@ -521,6 +521,7 @@ export default {
       draftSource: "安装前草稿",
       viewReport: "查看质检报告",
       timeout: "超时预算",
+      timeoutRecommended: "（推荐）",
       autoStart: "创建后立即执行",
       submit: "发起质检",
       errorMissing: "缺少能力身份或成员键，无法发起质检。",

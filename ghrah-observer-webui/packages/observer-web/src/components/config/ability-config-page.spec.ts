@@ -366,5 +366,4 @@ describe("AbilityConfigPage", () => {
     expect(buttonByText(wrapper, "Download zip")).toBeUndefined();
     wrapper.unmount();
   });
-
 });

@@ -57,6 +57,7 @@ function apiUrl(path: string): string {
   return `${apiBase.value}${path}`;
 }
 
+// eslint-disable-next-line no-undef -- RequestInit 是 DOM lib 环境类型；no-undef 不识别 vue script 块的类型位用法（typescript-eslint 官方建议 TS 关闭该规则）。
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(apiUrl(path), init);
   if (!response.ok) {
@@ -311,7 +312,7 @@ async function submit(): Promise<void> {
   margin-bottom: 0.75rem;
 }
 .workshop-evolution-tabs button {
-  border: 1px solid var(--color-border, #d0d5dd);
+  border: 1px solid var(--color-border);
   background: transparent;
   border-radius: 6px;
   padding: 0.25rem 0.75rem;
@@ -319,15 +320,15 @@ async function submit(): Promise<void> {
   cursor: pointer;
 }
 .workshop-evolution-tabs button.active {
-  background: var(--color-primary-soft, #eef2ff);
-  border-color: var(--color-primary, #4f46e5);
+  background: var(--color-selected);
+  border-color: var(--color-selected-line);
 }
 .workshop-evolution-tabpanel {
   margin-bottom: 0.75rem;
 }
 .workshop-evolution-hint {
   font-size: var(--font-size-sm);
-  color: var(--color-text-muted, #667085);
+  color: var(--color-text-muted);
   margin: 0 0 0.5rem;
 }
 .workshop-evolution-file {
@@ -346,7 +347,7 @@ async function submit(): Promise<void> {
   justify-content: space-between;
   gap: 0.5rem;
   padding: 0.15rem 0;
-  border-bottom: 1px solid var(--color-border-soft, #f0f1f3);
+  border-bottom: 1px solid var(--color-border);
 }
 .workshop-evolution-field {
   display: flex;
@@ -356,11 +357,11 @@ async function submit(): Promise<void> {
   margin-bottom: 0.5rem;
 }
 .workshop-evolution-error {
-  color: var(--color-danger, #c53030);
+  color: var(--color-danger);
   margin: 0.5rem 0;
 }
 .workshop-evolution-done {
-  color: var(--color-success, #2f855a);
+  color: var(--color-success);
   margin: 0.5rem 0;
   word-break: break-all;
 }

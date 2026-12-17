@@ -558,7 +558,7 @@ export async function hydrateWorkshopStore(
     const response = await io.readDocuments(projectId);
     serverDocuments = response.documents ?? {};
   } catch (error) {
-    console.warn("[workshop-store] 水合失败，降级 localStorage 模式", error);
+    console.warn("[workshop-store] hydration failed, falling back to localStorage mode", error);
     return false;
   }
 
@@ -591,7 +591,7 @@ export async function hydrateWorkshopStore(
         // 本地键删不掉无害：下次水合再合并一次，结果幂等。
       }
     } catch (error) {
-      console.warn("[workshop-store] 迁移上传失败，本次按服务端数据水合", error);
+      console.warn("[workshop-store] migration upload failed, hydrating from server state", error);
     }
   }
 
@@ -624,7 +624,7 @@ function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
         await io.writeDocument(projectId, docKey, snapshot);
         delete workshopStoreSyncErrors[projectId];
       } catch (error) {
-        console.warn(`[workshop-store] ${docKey} 写穿失败`, error);
+        console.warn(`[workshop-store] ${docKey} write-through failed`, error);
         workshopStoreSyncErrors[projectId] = error instanceof Error ? error.message : String(error);
       }
     });

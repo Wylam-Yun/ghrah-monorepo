@@ -548,6 +548,7 @@ export default {
       draftSource: "Draft before installation",
       viewReport: "View quality report",
       timeout: "Timeout budget",
+      timeoutRecommended: " (recommended)",
       autoStart: "Run immediately after creation",
       submit: "Start check",
       errorMissing: "Missing ability identity or member key.",

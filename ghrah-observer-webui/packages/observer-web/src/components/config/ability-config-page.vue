@@ -496,7 +496,8 @@ onUnmounted(() => packages.setSettingsVisible(false));
                     variant="secondary"
                     size="sm"
                     :disabled="
-                      exportBusyKey === exportKey(group.namespace, groupName(group), version.version)
+                      exportBusyKey ===
+                      exportKey(group.namespace, groupName(group), version.version)
                     "
                     @click="onExportZip(group.namespace, groupName(group), version.version)"
                   >
@@ -504,7 +505,8 @@ onUnmounted(() => packages.setSettingsVisible(false));
                   </UiButton>
                   <span
                     v-if="
-                      exportErrorKey === exportKey(group.namespace, groupName(group), version.version)
+                      exportErrorKey ===
+                      exportKey(group.namespace, groupName(group), version.version)
                     "
                     class="ability-detail-export-error"
                     role="alert"
