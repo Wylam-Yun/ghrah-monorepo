@@ -378,6 +378,15 @@ export default {
       title: "Start a new ability",
     },
     records: {
+      replay: "Process replay",
+      replayNoSession: "This task predates session isolation — precise replay is not available.",
+      replayNoBuilder: "The builder agent is not available yet, so the replay cannot be loaded.",
+      replayLoading: "Loading the replay…",
+      replayError: "Could not load the replay: {detail}",
+      replayEmpty: "No conversation or execution trace recorded for this task session.",
+      replayConversation: "Conversation at the time",
+      replayTurns: "Execution trace ({count} turns)",
+      replayTruncated: "The room history is long; the replay may be incomplete.",
       open: "Records",
       title: "Abilities you have built",
       empty: "No records yet. An ability shows up here once you have worked on it.",
@@ -598,7 +607,8 @@ export default {
       envMounted: "mounted",
       envMountFailed: "Some members failed to mount: {detail}",
       envNoMembers: "No artifact members found — nothing to mount yet.",
-      envNoTestAgent: "No test agent available — automatic creation did not finish. See the error above or try again.",
+      envNoTestAgent:
+        "No test agent available — automatic creation did not finish. See the error above or try again.",
       envBlockedRun:
         "The test environment is still not ready after automatic preparation, so the run did not start. Check the mount errors above.",
       fileErrors: {

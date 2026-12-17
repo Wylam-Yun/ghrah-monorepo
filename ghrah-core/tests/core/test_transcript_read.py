@@ -108,3 +108,59 @@ async def test_transcript_downgrades_legacy_deliveries_without_consumed_node(tmp
         assert facts.deliveries[0].injection_step is None
     finally:
         await port.aclose()
+
+
+async def test_transcript_exposes_session_attribution(tmp_path):
+    """session 归属字段端到端透出：mm_messages.sender_session_id → 消息事实，
+    mm_deliveries.target_session_id → 投递事实。工坊记录页回放靠这两个字段
+    把对话精确归属到任务 session；回归缺任何一个都会让回放静默拼错数据。"""
+    path = tmp_path / "core.db"
+    async with SqliteBackend(path) as backend:
+        session = ContextManager("worker", persistence=backend)
+        await session.persist()
+    manager = MessageManager(
+        path,
+        adopt_legacy_chain=True,
+        project_id="p",
+        agent_ids=("worker",),
+        session_routing=True,
+    )
+    await manager.open(start_dispatcher=False)
+    try:
+        sent = await manager.send_external(
+            sender="operator",
+            recipient_ids=["worker"],
+            content="hello",
+            idempotency_key="k1",
+            metadata={"room_id": "room"},
+        )
+    finally:
+        await manager.close()
+
+    # 会话固定是写侧既有行为（另有测试覆盖）；这里直接把已知 session 值
+    # 写进真实 schema，专注验证读路径的透出 plumbing。
+    import sqlite3 as _sqlite3
+
+    with _sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE mm_messages SET sender_session_id=? WHERE message_id=?",
+            ("sess-human", sent.message_id),
+        )
+        db.execute(
+            "UPDATE mm_deliveries SET target_session_id=? WHERE message_id=?",
+            ("sess-worker", sent.message_id),
+        )
+
+    port = build_core_port(scope_id="p", db_path=str(path))
+    try:
+        facts = await port.transcript.facts(
+            RoomFactsQuery(
+                room_id="room",
+                messages=[RoomMessageReference(message_id=sent.message_id, author="operator")],
+                include_turns=True,
+            )
+        )
+        assert facts.messages[0].sender_session_id == "sess-human"
+        assert facts.deliveries[0].target_session_id == "sess-worker"
+    finally:
+        await port.aclose()

@@ -23,6 +23,7 @@ import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
 import TemplatePreview from "./template-preview.vue";
 import NodeRow from "@/components/room/node-row.vue";
+import WorkshopRecordReplay from "./workshop-record-replay.vue";
 import TurnCard from "@/components/room/turn-card.vue";
 import StageStepper from "@/components/ui/stage-stepper.vue";
 import type { StageStepperNode } from "@/components/ui/stage-stepper";
@@ -3778,6 +3779,19 @@ onMounted(loadLocalState);
                 <pre class="workshop-code">{{ file.content }}</pre>
               </details>
             </section>
+
+            <section class="workshop-record-card workshop-record-card-wide">
+              <h4>{{ t("workshop.records.replay") }}</h4>
+              <WorkshopRecordReplay
+                v-if="builder"
+                :project-id="projectId"
+                :room-id="roomId"
+                :agent-id="builder.agentId"
+                :agent-display-name="builder.agentName"
+                :session-id="openedRecord.sessionId ?? null"
+              />
+              <p v-else class="workshop-muted">{{ t("workshop.records.replayNoBuilder") }}</p>
+            </section>
           </div>
         </template>
         <p v-else class="workshop-muted">{{ t("workshop.records.notFound") }}</p>
@@ -4564,5 +4578,4 @@ onMounted(loadLocalState);
 .workshop-delivery-hub-result p {
   margin: 0;
 }
-
 </style>

@@ -50,14 +50,18 @@ async def _room_messages(
     if not columns:
         return {}
     origin = "origin_node_id" if "origin_node_id" in columns else "NULL AS origin_node_id"
+    sender_session = (
+        "sender_session_id" if "sender_session_id" in columns else "NULL AS sender_session_id"
+    )
     rows = await db.execute_fetchall(
-        f"SELECT message_id, sender_id, content, metadata, {origin} FROM mm_messages "
+        f"SELECT message_id, sender_id, content, metadata, {origin}, {sender_session} "
+        "FROM mm_messages "
         "WHERE message_id IN (SELECT value FROM json_each(?))",
         (json.dumps(list(authors)),),
     )
     messages = {}
     for row in rows:
-        message_id, sender, content, raw_meta, node_id = row
+        message_id, sender, content, raw_meta, node_id, sender_session_id = row
         metadata = _object(raw_meta)
         if sender not in authors[message_id] or not query.matches_message(metadata):
             continue
@@ -76,6 +80,7 @@ async def _room_messages(
             else [],
             room_data=room_data if isinstance(room_data, dict) else {},
             room_has_message=bool(metadata.get("room_has_message", True)),
+            sender_session_id=sender_session_id if isinstance(sender_session_id, str) else None,
         )
         messages[message_id] = (message, node_id)
     return messages
