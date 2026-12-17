@@ -174,6 +174,7 @@ describe("EventType", () => {
     "turn_waiting_hitl",
     "turn_closed",
     "context_usage_updated",
+    "generation_preview",
     "workspace_created",
     "workspace_destroyed",
     "workspace_snapshot_created",
@@ -234,7 +235,7 @@ describe("EventType", () => {
     "plugin_crashed",
   ]);
 
-  it("has exactly 68 values matching Python EventType", () => {
+  it("matches Python EventType", () => {
     const tsValues = new Set(Object.values(EventType));
     expect(tsValues).toEqual(PYTHON_EVENT_VALUES);
   });

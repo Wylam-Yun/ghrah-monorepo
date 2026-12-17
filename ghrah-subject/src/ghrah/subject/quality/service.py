@@ -462,10 +462,13 @@ class QualityCheckService:
             from ghrah.llm.factory import LLMFactory
             from ghrah.protocol.config_types import ModelOverrides
 
-            overrides = (
-                ModelOverrides(temperature=self._settings.temperature)
-                if self._settings.temperature is not None
-                else None
+            # max_tokens 取 agentconf 能力档案的 max_output_length：深度思考模型的
+            # reasoning 计入输出预算，未声明时网关按 8192 截断、正文被思考吃光。
+            # 档案缺省（None）则不设，保持各端点自然行为。
+            max_tokens = getattr(resolved.capabilities, "max_output_length", None)
+            overrides = ModelOverrides(
+                temperature=self._settings.temperature,
+                max_tokens=(max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else None),
             )
             return LLMFactory.create(resolved, overrides)
         except Exception as exc:  # noqa: BLE001
