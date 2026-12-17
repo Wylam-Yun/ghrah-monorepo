@@ -127,7 +127,9 @@ onMounted(async () => {
 const canCreate = computed(() => {
   if (submitting.value || createdTaskId.value) return false;
   if (!props.abilityFullName) return false;
-  return tab.value === "upload" ? uploadedSourceDb.value !== "" : instanceTrajectories.value.length > 0;
+  return tab.value === "upload"
+    ? uploadedSourceDb.value !== ""
+    : instanceTrajectories.value.length > 0;
 });
 
 async function submit(): Promise<void> {
