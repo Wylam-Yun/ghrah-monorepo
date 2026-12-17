@@ -406,6 +406,10 @@ class SubjectConfig:
     # 不重新读取本配置，也不把 manifest 模板当授权来源。
     ability_grant_policy: GrantPolicy | None = None
     prompt_behavior: str = ""
+    # 能力 Hub 交付：实例级 Hub 地址（空 = 未配置，上传入口禁用）与登记人。
+    # 浏览器不能直连 Hub（实测 CORS 拒绝），上传由 Subject 代理转发。
+    hub_base_url: str = ""
+    hub_uploaded_by: str = "ghrah"
     # 仅进程内受信部署代码设置；不从 Skill 正文、annotations 或模型输入解析。
     mcp: Any = None
 
@@ -799,6 +803,8 @@ class SubjectConfig:
             ),
             hitl_policy=hitl_policy,
             prompt_behavior=os.environ.get("GHRAH_SUBJECT_PROMPT_BEHAVIOR", ""),
+            hub_base_url=os.environ.get("GHRAH_SUBJECT_HUB_BASE_URL", "").rstrip("/"),
+            hub_uploaded_by=os.environ.get("GHRAH_SUBJECT_HUB_UPLOADED_BY", "ghrah"),
             core=core,
             log_level=os.environ.get("GHRAH_SUBJECT_LOG_LEVEL", "INFO"),
             log_levels=os.environ.get("GHRAH_SUBJECT_LOG_LEVELS", ""),

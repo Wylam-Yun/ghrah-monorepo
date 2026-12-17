@@ -24,6 +24,7 @@ from ghrah.protocol.agent_control import AgentTemplateCreateRequest
 from ghrah.protocol.errors import ApiError
 from pydantic import ValidationError
 
+from ghrah.subject.ability_creator.hub_upload import publish_to_hub
 from ghrah.subject.ability_creator.service import (
     CreatorError,
     CreatorService,
@@ -583,6 +584,10 @@ _CREATOR_ERROR_STATUS: dict[str, int] = {
     "package_not_found": 404,
     "binary_file": 415,
     "install_root_unavailable": 503,
+    "hub_unconfigured": 400,
+    "hub_unreachable": 502,
+    "hub_conflict": 409,
+    "hub_error": 502,
 }
 
 
@@ -678,6 +683,52 @@ def build_ability_creator_router(*, config: Any, unit: AbilityCreatorUnit) -> AP
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    @router.get("/hub/status")
+    async def _hub_status(request: Request) -> dict:
+        """交付页查询本实例配没配 Hub：未配置时上传入口禁用，不会出现点了报错。"""
+        _guard(request, config)
+        base_url = getattr(config, "hub_base_url", "") or ""
+        return {
+            "configured": bool(base_url),
+            "base_url": base_url or None,
+            "uploaded_by": getattr(config, "hub_uploaded_by", "ghrah"),
+        }
+
+    @router.post("/hub/publish")
+    async def _hub_publish(request: Request) -> dict:
+        """把已安装版本的包代理上传登记到 Hub。
+
+        打包复用导出通道（``build_package_archive``，与「下载 zip」同字节），
+        上传/幂等/冲突语义见 ``ability_creator/hub_upload.py``。
+        """
+        _guard(request, config)
+        base_url = getattr(config, "hub_base_url", "") or ""
+        if not base_url:
+            raise _creator_error(CreatorError("hub_unconfigured", "本实例未配置 Hub 地址"))
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise AbilityApiError("invalid_request", "body 必须是对象")
+        namespace = body.get("namespace")
+        name = body.get("name")
+        version = body.get("version")
+        if not all(isinstance(v, str) and v for v in (namespace, name, version)):
+            raise AbilityApiError("invalid_request", "body 需要 namespace/name/version")
+        try:
+            blob = unit.service.build_package_archive(namespace, name, version)
+        except CreatorError as error:
+            raise _creator_error(error) from error
+        try:
+            return await publish_to_hub(
+                base_url=base_url,
+                uploaded_by=getattr(config, "hub_uploaded_by", "ghrah"),
+                namespace=namespace,
+                name=name,
+                version=version,
+                blob=blob,
+            )
+        except CreatorError as error:
+            raise _creator_error(error) from error
 
     @router.get("/export/agent-bundle/{template_id}")
     async def _export_agent_bundle(request: Request, template_id: str) -> Response:

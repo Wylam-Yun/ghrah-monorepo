@@ -137,3 +137,40 @@ export async function downloadWorkshopExport(path: string, filename: string): Pr
   // 实现已上移到 src/utils/download.ts（能力配置页导出按钮共用同一通道）。
   return downloadAuthenticatedFile(path, filename);
 }
+
+// ───────────────────────── Hub 交付上传 ─────────────────────────
+
+export interface HubStatusView {
+  configured: boolean;
+  base_url: string | null;
+  uploaded_by: string;
+}
+
+export interface HubPublishResultView {
+  registered: boolean;
+  already_registered: boolean;
+  namespace: string;
+  name: string;
+  version: string;
+  sha256: string;
+  hub_page_url: string;
+  hub_detail_url: string;
+}
+
+/** 本实例配没配 Hub：未配置时交付页上传入口禁用（配置是实例级环境变量）。 */
+export async function fetchHubStatus(): Promise<HubStatusView> {
+  return workshopHttpClient().get<HubStatusView>("/api/v1/ability-creator/hub/status");
+}
+
+/** 把已安装版本代理上传登记到 Hub（打包与「下载 zip」同字节）。 */
+export async function publishPackageToHub(
+  namespace: string,
+  name: string,
+  version: string,
+): Promise<HubPublishResultView> {
+  return workshopHttpClient().post<HubPublishResultView>("/api/v1/ability-creator/hub/publish", {
+    namespace,
+    name,
+    version,
+  });
+}

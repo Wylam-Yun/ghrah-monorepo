@@ -66,6 +66,10 @@ import {
   BUILDER_AGENT_NAME,
   createProjectAgent,
   downloadWorkshopExport,
+  fetchHubStatus,
+  publishPackageToHub,
+  type HubPublishResultView,
+  type HubStatusView,
   fetchBuilderTemplate,
   listAgentTurns,
   listProjectAgents,
@@ -2483,6 +2487,69 @@ async function downloadExport() {
   }
 }
 
+// ── 上传到 Hub（TASK-20）──
+// Hub 地址是实例级配置：进交付节点时查一次状态，未配置则按钮禁用并提示，
+// 不会出现点了报错。打包与「下载 zip」同字节（后端同一 build_package_archive）。
+// 上传结果只保存在页面运行态：重进交付页看不到上次结果，但 Hub 幂等
+// （同字节重传返回 already_registered），重点无害——持久化展示留作后续。
+const hubStatus = ref<HubStatusView | null>(null);
+const hubStatusLoading = ref(false);
+const hubPublishBusy = ref(false);
+const hubPublishResult = ref<HubPublishResultView | null>(null);
+const hubPublishError = ref("");
+
+async function ensureHubStatus() {
+  if (hubStatus.value || hubStatusLoading.value) return;
+  hubStatusLoading.value = true;
+  try {
+    hubStatus.value = await fetchHubStatus();
+  } catch {
+    hubStatus.value = null;
+  } finally {
+    hubStatusLoading.value = false;
+  }
+}
+
+watch(
+  () => viewNode.value,
+  (node) => {
+    if (node === "delivery") void ensureHubStatus();
+  },
+  { immediate: true },
+);
+
+/** 上传入口只对能力包任务开放：agent_template 交付的是模板包，不是 Hub 能力包格式。 */
+const hubUploadAvailable = computed(
+  () => task.value !== null && task.value.kind !== "agent_template" && packageInfo.value != null,
+);
+
+async function uploadToHub() {
+  const info = packageInfo.value;
+  if (!info?.namespace || !info.name || !info.version) return;
+  if (hubPublishBusy.value) return;
+  hubPublishBusy.value = true;
+  hubPublishError.value = "";
+  hubPublishResult.value = null;
+  try {
+    hubPublishResult.value = await publishPackageToHub(info.namespace, info.name, info.version);
+  } catch (error) {
+    const code =
+      error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "";
+    const detail = error instanceof Error ? error.message : String(error);
+    if (code === "hub_unconfigured") {
+      hubPublishError.value = t("workshop.delivery.hubUnconfigured");
+    } else if (code === "hub_unreachable" || code === "hub_error") {
+      hubPublishError.value = t("workshop.delivery.hubUnreachable", { detail });
+    } else if (code === "hub_conflict") {
+      hubPublishError.value = t("workshop.delivery.hubConflict", { detail });
+    } else {
+      hubPublishError.value = t("workshop.delivery.hubFailed", { detail });
+    }
+  } finally {
+    hubPublishBusy.value = false;
+  }
+}
+
 function finishDelivery() {
   if (!task.value) return;
   const snap = taskSnapshots();
@@ -3401,17 +3468,57 @@ onMounted(loadLocalState);
                       <dd>{{ cases.length }}</dd>
                     </div>
                   </dl>
-                  <UiButton
-                    variant="primary"
-                    :disabled="!exportTarget || downloadBusy"
-                    @click="downloadExport"
-                  >
-                    {{
-                      downloadBusy
-                        ? t("workshop.delivery.downloading")
-                        : t("workshop.delivery.download")
-                    }}
-                  </UiButton>
+                  <div class="workshop-delivery-actions">
+                    <UiButton
+                      variant="primary"
+                      :disabled="!exportTarget || downloadBusy"
+                      @click="downloadExport"
+                    >
+                      {{
+                        downloadBusy
+                          ? t("workshop.delivery.downloading")
+                          : t("workshop.delivery.download")
+                      }}
+                    </UiButton>
+                    <UiButton
+                      v-if="hubUploadAvailable"
+                      variant="secondary"
+                      :disabled="hubPublishBusy || hubStatus?.configured !== true"
+                      :title="
+                        hubStatus?.configured === true
+                          ? undefined
+                          : t('workshop.delivery.hubNotConfiguredHint')
+                      "
+                      @click="uploadToHub"
+                    >
+                      {{
+                        hubPublishBusy
+                          ? t("workshop.delivery.hubUploading")
+                          : t("workshop.delivery.uploadToHub")
+                      }}
+                    </UiButton>
+                  </div>
+                  <div v-if="hubPublishResult" class="workshop-delivery-hub-result">
+                    <p>
+                      {{
+                        hubPublishResult.already_registered
+                          ? t("workshop.delivery.hubAlreadyRegistered")
+                          : t("workshop.delivery.hubUploaded")
+                      }}
+                    </p>
+                    <p class="workshop-muted">
+                      {{ hubPublishResult.namespace }}.{{ hubPublishResult.name }}@{{
+                        hubPublishResult.version
+                      }}
+                      · sha256 {{ hubPublishResult.sha256.slice(0, 16) }}… ·
+                      <a :href="hubPublishResult.hub_page_url" target="_blank" rel="noopener">
+                        {{ t("workshop.delivery.hubOpenPage") }}
+                      </a>
+                    </p>
+                  </div>
+                  <p v-if="hubPublishError" class="workshop-error" role="alert">
+                    {{ hubPublishError }}
+                  </p>
                   <p class="workshop-muted">{{ t("workshop.delivery.installedNote") }}</p>
                 </template>
 
@@ -4438,4 +4545,24 @@ onMounted(loadLocalState);
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.workshop-delivery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+.workshop-delivery-hub-result {
+  padding: var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-delivery-hub-result p {
+  margin: 0;
+}
+
 </style>

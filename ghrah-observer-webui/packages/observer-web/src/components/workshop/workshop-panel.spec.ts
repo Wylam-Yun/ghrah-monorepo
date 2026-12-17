@@ -82,6 +82,8 @@ vi.mock("./workshop-api", () => ({
   agentTemplatesApi: vi.fn(),
   listProjectAgents: vi.fn(),
   downloadWorkshopExport: vi.fn(),
+  fetchHubStatus: vi.fn(),
+  publishPackageToHub: vi.fn(),
   agentBundleExportPath: (id: string) => `/api/v1/ability-creator/export/agent-bundle/${id}`,
   packageExportPath: (ns: string, name: string, version: string) =>
     `/api/v1/ability-creator/export/package/${ns}/${name}/${version}`,
@@ -3171,5 +3173,121 @@ describe("WorkshopPanel IDE Shell", () => {
     await newTask!.trigger("click");
     await flushPromises();
     expect(chat().props("selectedTargets")).toEqual([BUILDER.agentId]);
+  });
+});
+
+
+describe("WorkshopPanel 交付页 Hub 上传", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.sendHitlResponse.mockReset().mockResolvedValue(undefined);
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockResolvedValue(undefined);
+  });
+
+  async function mountAtDelivery() {
+    const current = makeTask("cur-1", {
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      specConfirmed: true,
+      reviewActionRequested: true,
+      testingFinished: true,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installedChain() as never,
+    });
+    // 打开交付摘要对象（中间栏默认未必选中 delivery）。
+    const row = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((item) => item.text().toLowerCase().includes("deliver"));
+    if (row) await row.trigger("click");
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("实例未配置 Hub 时按钮禁用并带提示", async () => {
+    const { fetchHubStatus } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
+      configured: false,
+      base_url: null,
+      uploaded_by: "ghrah",
+    } as never);
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper
+      .findAll("button")
+      .find((item) => item.text().includes("Upload to Hub"));
+    expect(button).toBeTruthy();
+    expect(button!.attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("已配置时点击上传，成功后显示 Hub 链接、版本与 sha256", async () => {
+    const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
+      configured: true,
+      base_url: "http://hub:5180",
+      uploaded_by: "ghrah",
+    } as never);
+    const publish = vi.mocked(publishPackageToHub);
+    publish.mockReset().mockResolvedValue({
+      registered: true,
+      already_registered: false,
+      namespace: "demo",
+      name: "x",
+      version: "0.1.0",
+      sha256: "ab".repeat(32),
+      hub_page_url: "http://hub:5180/p/demo/x?version=0.1.0",
+      hub_detail_url: "http://hub:5180/api/v1/packages/demo/x/versions/0.1.0",
+    } as never);
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper
+      .findAll("button")
+      .find((item) => item.text().includes("Upload to Hub"));
+    expect(button).toBeTruthy();
+    expect(button!.attributes("disabled")).toBeUndefined();
+    await button!.trigger("click");
+    await flushPromises();
+
+    // 上传目标是安装回执里的权威身份（demo.x@0.1.0）。
+    expect(publish).toHaveBeenCalledWith("demo", "x", "0.1.0");
+    const text = wrapper.text();
+    expect(text).toContain("Registered on Hub");
+    expect(text).toContain("demo.x@0.1.0");
+    expect(text).toContain("abababababababab");
+    const link = wrapper.find("a[href='http://hub:5180/p/demo/x?version=0.1.0']");
+    expect(link.exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("同版本冲突显示分类错误", async () => {
+    const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus).mockReset().mockResolvedValue({
+      configured: true,
+      base_url: "http://hub:5180",
+      uploaded_by: "ghrah",
+    } as never);
+    const { HttpError } = await import("@ghrah/observer-core");
+    vi.mocked(publishPackageToHub).mockReset().mockRejectedValue(
+      new HttpError({ code: "hub_conflict", status: 409, message: "版本已存在且内容不同" }),
+    );
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper
+      .findAll("button")
+      .find((item) => item.text().includes("Upload to Hub"));
+    await button!.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("Version conflict on Hub");
+    wrapper.unmount();
   });
 });
