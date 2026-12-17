@@ -113,12 +113,15 @@ def check_relative_path(path: str, *, what: str) -> str:
 
 
 def derive_resource_key(path: str) -> str:
-    """资源键派生：去掉文件后缀、目录分隔换 ``-``。
+    """资源键派生：去掉文件后缀、目录分隔与扩展名内的点都换 ``-``。
 
-    ``skills/<name>/references/api/auth.md`` → ``api-auth``。
+    ``skills/<name>/references/api/auth.md`` → ``api-auth``；
+    双后缀文件的最后一个点按后缀剥离（``save.input.json`` → ``save-input``），
+    其余点折成 ``-``。键必须匹配授权侧 ``TreeKey``（``^[a-z][a-z0-9_-]{0,63}$``，
+    无点），所以派生结果不得含点。
     """
     stem = path.rsplit(".", 1)[0] if "." in path.rsplit("/", 1)[-1] else path
-    return stem.replace("/", "-")
+    return stem.replace("/", "-").replace(".", "-")
 
 
 _WALK_EXCLUDED_DIRS = {
