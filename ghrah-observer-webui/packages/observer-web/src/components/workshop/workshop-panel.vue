@@ -1537,9 +1537,13 @@ watch(
 
 /**
  * 每任务测试 Agent：进入环境测试节点时页面自动创建 `test-<能力名>`。
- * 模板用实例上的 `local.testagent`（它和固定 testagent 同一个模板，干净、无预挂成员），
+ * 模板用出厂内置的 `ghrah.ability_tester`（Subject 启动期种入，干净、无预挂成员），
  * 创建后直接 start，随后「准备环境」把本次产物成员挂上去。
  * 创建通道与挂载通道同为页面自己的实体命令通道：点击/进入即授权，无模型参与。
+ *
+ * 自愈：记录里的测试 Agent 可能已被用户删除或随实例重置消失（stale）。每次
+ * 进入先鲜查项目 Agent 列表——确认不在就清掉记录重建；查不到（网络错误等
+ * 不确定情况）按仍有效处理，避免抖动网络下重复建 Agent。
  */
 const testAgentCreating = ref(false);
 
@@ -1553,15 +1557,28 @@ function testAgentBaseName(): string {
   return `test-${(task.value?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
 }
 
+/** 鲜查项目 Agent 列表确认测试 Agent 是否仍在：true 在 / false 确认不在 / null 查不准。 */
+async function testAgentExists(agentId: string): Promise<boolean | null> {
+  const list = await listProjectAgents(props.projectId).catch(() => null);
+  if (!list) return null;
+  return list.agents.some((agent) => agent.specification.agent_id === agentId);
+}
+
 async function ensureTestAgent() {
   const record = task.value;
-  if (!record || record.kind === "agent_template" || record.testAgent) return;
+  if (!record || record.kind === "agent_template") return;
   if (testAgentCreating.value) return;
   const client = observer.client.value;
   if (!client) return;
+  if (record.testAgent?.agentId) {
+    const exists = await testAgentExists(record.testAgent.agentId);
+    if (exists !== false) return;
+    // 确认已被删除/实例已重置：清掉 stale 记录后走创建。
+    persistTask({ ...record, testAgent: null });
+  }
   testAgentCreating.value = true;
   try {
-    const list = await agentTemplatesApi().list({ namespace: "local", name: "testagent" });
+    const list = await agentTemplatesApi().list({ namespace: "ghrah", name: "ability_tester" });
     const tpl = list.templates.find((item) => item.is_latest) ?? list.templates[0];
     if (!tpl) {
       testingError.value = t("workshop.testing.noTestTemplate");
@@ -1734,10 +1751,18 @@ function packageOfMember(member: string): string {
  */
 async function prepareTestEnv() {
   if (prepareEnvBusy.value) return;
-  const target = testTarget.value;
   const members = artifactMemberRecords();
-  if (!target || members.length === 0) {
-    actionError.value = t("workshop.testing.envNoTarget");
+  if (members.length === 0) {
+    actionError.value = t("workshop.testing.envNoMembers");
+    return;
+  }
+  // 自愈（用户 2026-12-17 决定）：没有测试 Agent、或记录里的已被删除时，
+  // 先补建再挂载——不再出现「点了没反应」。ensureTestAgent 幂等且含 stale
+  // 校验；创建失败时具体原因已写进 testingError，这里只兜底一句。
+  await ensureTestAgent();
+  const target = testTarget.value;
+  if (!target) {
+    if (!testingError.value) actionError.value = t("workshop.testing.envNoTestAgent");
     return;
   }
   const client = observer.client.value;

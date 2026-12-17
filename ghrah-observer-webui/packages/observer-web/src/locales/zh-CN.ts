@@ -559,7 +559,7 @@ export default {
       creatingAgent: "正在为本任务创建专属测试 Agent…",
       createAgentFailed: "创建测试 Agent 失败：{detail}",
       createAgentNotVisible: "已创建但暂时还不可见",
-      noTestTemplate: "实例上找不到 local.testagent 模板。",
+      noTestTemplate: "实例上找不到 ghrah.ability_tester 模板。",
       testAgentLabel: "测试 Agent",
       skipWarning: "还没有测试用例，确认不测试直接交付？",
       envWarning: "被测 Agent 必须先加载新产物，否则测的是旧产物。",
@@ -569,7 +569,8 @@ export default {
       envNotReady: "尚未挂载",
       envMounted: "已挂载",
       envMountFailed: "部分成员挂载失败：{detail}",
-      envNoTarget: "没有找到测试 Agent 或产物成员，无法准备环境。",
+      envNoMembers: "没有产物成员可挂载。",
+      envNoTestAgent: "没有可用的测试 Agent，自动创建未完成。请看上方错误原因后重试。",
       envBlockedRun: "自动准备后测试环境仍未就绪，本次未运行。请先看上方的挂载失败原因。",
       fileErrors: {
         "empty-file": "文件是空的。",

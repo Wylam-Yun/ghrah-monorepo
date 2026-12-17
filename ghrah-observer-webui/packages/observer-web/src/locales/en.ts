@@ -586,7 +586,7 @@ export default {
       creatingAgent: "Creating a dedicated test agent for this task…",
       createAgentFailed: "Could not create the test agent: {detail}",
       createAgentNotVisible: "created but not visible yet",
-      noTestTemplate: "Template local.testagent not found on this instance.",
+      noTestTemplate: "Template ghrah.ability_tester not found on this instance.",
       testAgentLabel: "Test agent",
       skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
@@ -597,7 +597,8 @@ export default {
       envNotReady: "Not mounted yet",
       envMounted: "mounted",
       envMountFailed: "Some members failed to mount: {detail}",
-      envNoTarget: "No test agent or artifact members found — cannot prepare the environment.",
+      envNoMembers: "No artifact members found — nothing to mount yet.",
+      envNoTestAgent: "No test agent available — automatic creation did not finish. See the error above or try again.",
       envBlockedRun:
         "The test environment is still not ready after automatic preparation, so the run did not start. Check the mount errors above.",
       fileErrors: {

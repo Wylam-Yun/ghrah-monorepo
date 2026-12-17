@@ -2117,11 +2117,10 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     const { agentTemplatesApi, listProjectAgents, registerTestTarget } =
       await import("./workshop-api");
     vi.mocked(registerTestTarget).mockClear();
-    vi.mocked(agentTemplatesApi).mockReturnValue({
-      list: vi.fn().mockResolvedValue({
-        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
-      }),
-    } as never);
+    const templateList = vi.fn().mockResolvedValue({
+      templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+    });
+    vi.mocked(agentTemplatesApi).mockReturnValue({ list: templateList } as never);
     const createAgentEntity = vi.fn().mockResolvedValue({ success: true, data: {} });
     vi.mocked(listProjectAgents).mockImplementation(() =>
       Promise.resolve({
@@ -2140,6 +2139,8 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     await mountTestingReady();
     await flushPromises();
 
+    // 模板锁定出厂内置身份 ghrah.ability_tester（Subject 启动期种入）。
+    expect(templateList).toHaveBeenCalledWith({ namespace: "ghrah", name: "ability_tester" });
     expect(createAgentEntity).toHaveBeenCalledTimes(1);
     const call = createAgentEntity.mock.calls[0][0] as Record<string, unknown>;
     expect(call.project_id).toBe(PROJECT_ID);
@@ -2158,6 +2159,72 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
   });
 
   it("已有 testAgent 的任务不重复创建", async () => {
+    const { listProjectAgents } = await import("./workshop-api");
+    // 自愈校验要鲜查项目 Agent 列表：存活确认的 Agent 不触发重建。
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.resolve({
+        agents: [{ specification: { agent_id: "old-1", name: "test-existing" } }],
+      } as never),
+    );
+    const createAgentEntity = vi.fn();
+    observerMock.client.value = { createAgentEntity };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    current.testAgent = { agentId: "old-1", agentName: "test-existing" };
+    await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    await flushPromises();
+    expect(createAgentEntity).not.toHaveBeenCalled();
+  });
+
+  it("记录里的测试 Agent 已被删除时清掉 stale 记录并自动重建", async () => {
+    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    // 项目里已没有 old-1（用户删除/实例重置）：自愈应清记录重建。
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.resolve({
+        agents: [
+          {
+            specification: {
+              agent_id: "reborn-1",
+              name: createAgentEntity.mock.calls[0]?.[0]?.name ?? "test-x",
+            },
+          },
+        ],
+      } as never),
+    );
+    vi.mocked(agentTemplatesApi).mockReturnValue({
+      list: vi.fn().mockResolvedValue({
+        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+      }),
+    } as never);
+    const createAgentEntity = vi.fn().mockResolvedValue({ success: true, data: {} });
+    observerMock.client.value = { createAgentEntity };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    current.testAgent = { agentId: "old-1", agentName: "test-existing" };
+    await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    await flushPromises();
+    expect(createAgentEntity).toHaveBeenCalledTimes(1);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.testAgent?.agentId).toBe("reborn-1");
+  });
+
+  it("自愈查询失败（网络错误）时按仍有效处理，不重复创建", async () => {
+    const { listProjectAgents } = await import("./workshop-api");
+    vi.mocked(listProjectAgents).mockImplementation(() => Promise.reject(new Error("network down")));
     const createAgentEntity = vi.fn();
     observerMock.client.value = { createAgentEntity };
     const current = makeTask("cur-1", {
