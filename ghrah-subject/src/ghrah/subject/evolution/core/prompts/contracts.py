@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -38,6 +39,8 @@ from ghrah.subject.evolution.core.domain.ports import (
 )
 from ghrah.subject.evolution.core.progress import progress
 from ghrah.subject.evolution.core.prompts.session_view import compact_answer
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "LABEL_SYSTEM_PROMPT",
@@ -561,7 +564,13 @@ class ModelLabelJudge(LabelJudge):
         self._prompt_version = prompt_version
 
     def judge_batch(self, trajectories: Sequence[SessionTrajectory]) -> Mapping[str, Label]:
-        """按 token 预算分批调用模型，合并所有批次的有效结果。"""
+        """按 token 预算分批调用模型，合并所有批次的有效结果。
+
+        模型偶发返回非 JSON / 缺字段（真机 110 条轨迹的任务两次死在这一步）。
+        批级容错：解析失败先同批重采样一次，仍非法则本批判 unknown 丢弃并记
+        日志——标签兜底是「尽力而为的增益层」，丢一批不该炸掉整个进化任务；
+        规则层产出的 label 不受影响。
+        """
         labels: dict[str, Label] = {}
         # 每批独立构造清洗后的文本日志；批与批之间不共享上下文，避免模型串批。
         batches = plan_label_batches(trajectories, token_budget=self._token_budget)
@@ -585,8 +594,24 @@ class ModelLabelJudge(LabelJudge):
                     )
                 )
             except PromptError as exc:
-                # 模型返回非 JSON / 缺字段：整批视为非法，不能静默跳过。
-                raise LabelJudgeError(f"标签判定输出非法: {exc}") from exc
+                # 重采样一次：同一 prompt 换一次采样路径，格式抖动通常一次即愈。
+                logger.warning("标签判定输出非法（本批 %s 条，重试一次）: %s", len(batch), exc)
+                try:
+                    raw = self._completion.complete_messages(messages)
+                    labels.update(
+                        parse_label_decisions(
+                            raw,
+                            expected_ids=[trajectory.traj_id for trajectory in batch],
+                        )
+                    )
+                except Exception as retry_exc:  # noqa: BLE001 - 兜底层
+                    # 重试仍非法：丢批不丢任务。该批轨迹保持规则层 label（unknown），
+                    # 由 derive_labels 的丢弃逻辑处理。
+                    logger.warning(
+                        "标签判定重试仍失败（本批 %s 条，按 unknown 丢弃）: %s",
+                        len(batch),
+                        retry_exc,
+                    )
         return labels
 
 
