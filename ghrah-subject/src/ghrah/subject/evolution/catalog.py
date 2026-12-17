@@ -204,6 +204,16 @@ class EvolutionCatalog:
                 return item
         raise CatalogError(f"ability 不存在: {full_name}")
 
+    def read_uploaded(self, source: Path) -> list[TrajectoryItem]:
+        """解析一个上传的轨迹库文件，返回其中可用的轨迹链。
+
+        与实例内轨迹同一渲染逻辑（``_read_project``）；上传文件没有
+        Project 归属，``project_id`` 用占位 ``uploaded``。调用方创建任务时
+        走显式 ``source_db`` 路径，不走目录选择。
+        """
+
+        return self._read_project(Path(source), project_id="uploaded", project_name="上传轨迹")
+
     def _read_project(
         self, source: Path, *, project_id: str, project_name: str
     ) -> list[TrajectoryItem]:

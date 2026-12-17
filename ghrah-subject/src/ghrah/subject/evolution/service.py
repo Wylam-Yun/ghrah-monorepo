@@ -16,6 +16,7 @@ import binascii
 import hashlib
 import json
 import logging
+import shutil
 import threading
 import time
 import uuid
@@ -361,6 +362,68 @@ class EvolutionService:
     def _store(self) -> TaskStore:
         return TaskStore(self.config.root / "evolution.db")
 
+    @property
+    def uploads_root(self) -> Path:
+        """上传轨迹库的受控落盘目录（``<root>/uploads``），``create`` 白名单放行。"""
+
+        return self.config.root / "uploads"
+
+    def import_trajectory_file(self, data: bytes) -> dict[str, Any]:
+        """接收一份轨迹库字节流，校验、落盘并枚举其中的轨迹链。
+
+        上传文件必须是 ghrah 轨迹库原文件（action-chains sqlite3）：
+        校验复用 :class:`SqliteSessionSource` 的 schema 检查，不合格直接报错，
+        不产生落盘。落盘位置 ``<root>/uploads/<uuid>/action-chains.sqlite3``，
+        返回的 ``source_db`` 可直接传入 :meth:`create`。
+
+        Raises:
+            ValueError: 不是合法 sqlite 文件、缺必要表或没有可用轨迹链
+        """
+
+        if not data:
+            raise ValueError("上传内容为空")
+        upload_id = uuid.uuid4().hex
+        directory = self.uploads_root / upload_id
+        directory.mkdir(parents=True, exist_ok=False)
+        target = directory / "action-chains.sqlite3"
+        try:
+            target.write_bytes(data)
+            # 先用会话源做完整校验（mode=ro 打开，schema 不对即抛错），再枚举轨迹。
+            try:
+                from ghrah.subject.evolution.core.source.sqlite import SqliteSessionSource
+
+                with SqliteSessionSource(target) as _source:  # noqa: F841 - 仅做校验
+                    pass
+            except Exception as exc:  # noqa: BLE001 - 校验失败统一转 400 语义
+                raise ValueError(f"不是合法的 ghrah 轨迹库文件: {exc}") from exc
+            items = self.catalog.read_uploaded(target)
+            if not items:
+                raise ValueError("轨迹库中没有可用轨迹链（缺少带节点的会话分支）")
+        except ValueError:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        return {
+            "source_db": str(target),
+            "sessions": [
+                {
+                    "session_id": item.session_id,
+                    "project_id": item.project_id,
+                    "project_name": item.project_name,
+                    "branch_id": item.branch_id,
+                    "title": item.title,
+                    "node_count": item.node_count,
+                    "started_at": item.started_at,
+                    "updated_at": item.updated_at,
+                    "ability_names": list(item.ability_names),
+                    "source_db": str(item.source_db),
+                }
+                for item in items
+            ],
+        }
+
     def _save_request(
         self,
         task_id: str,
@@ -407,7 +470,9 @@ class EvolutionService:
             raise ValueError(f"source_db 不存在: {source}")
         if not package_root.is_dir():
             raise ValueError(f"ability_root 不存在: {package_root}")
-        source_roots = (self.config.projects_root,) if self.config.projects_root else ()
+        source_roots = tuple(
+            root for root in (self.config.projects_root, self.uploads_root) if root is not None
+        )
         ability_roots = tuple(
             root
             for root in (*self.config.ability_roots, self.config.install_root)

@@ -12,9 +12,9 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -76,6 +76,20 @@ def create_router(
     @router.get("/catalog/abilities")
     async def list_abilities() -> list[dict[str, Any]]:
         return await _call(resolved.list_abilities)
+
+    @router.post("/trajectories/import", status_code=status.HTTP_201_CREATED)
+    async def import_trajectories(
+        file: Annotated[UploadFile, File(description="轨迹库文件")],
+    ) -> dict[str, Any]:
+        """上传一份轨迹库文件（action-chains sqlite3），校验落盘并预览其中轨迹链。
+
+        两步式上传的第一步：返回的 ``source_db`` 传给 ``POST /tasks`` 的
+        显式路径分支（``source_db`` + ``ability_root``）即完成创建。
+        上传内容为空、不是合法 sqlite、缺必要表或没有可用轨迹链时返回 400。
+        """
+
+        data = await file.read()
+        return await _call(resolved.import_trajectory_file, data)
 
     @router.get("/models")
     async def list_models() -> list[dict[str, Any]]:
