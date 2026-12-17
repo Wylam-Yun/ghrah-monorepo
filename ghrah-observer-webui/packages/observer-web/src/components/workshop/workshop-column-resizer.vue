@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 /**
@@ -29,6 +29,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   preview: [width: number];
   commit: [width: number];
+  cancel: [];
   reset: [];
 }>();
 
@@ -39,6 +40,52 @@ const hovering = ref(false);
 const dragging = ref(false);
 const focused = ref(false);
 const gripVisible = computed(() => hovering.value || dragging.value || focused.value);
+
+const rootEl = ref<HTMLElement | null>(null);
+/** separator 报给辅助技术的当前宽度：优先跟实际列宽，而不是无偏好时的名义默认值。 */
+const measuredWidth = ref(props.width);
+let gridObserver: ResizeObserver | null = null;
+
+function measureCurrentWidth() {
+  // 拖拽中不写响应式量：preview 的设计是只改内联 CSS 变量，不触发 Vue 重渲染。
+  if (dragging.value) return;
+  if (rootEl.value) measuredWidth.value = currentWidthRem(rootEl.value);
+}
+
+function scheduleMeasureCurrentWidth() {
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(measureCurrentWidth);
+    return;
+  }
+  measureCurrentWidth();
+}
+
+onMounted(() => {
+  measureCurrentWidth();
+  // 首帧再量一次：嵌入页或测试环境的样式计算可能在 mounted 后才完全落地。
+  scheduleMeasureCurrentWidth();
+  const grid = rootEl.value?.parentElement;
+  if (grid && typeof ResizeObserver === "function") {
+    gridObserver = new ResizeObserver(measureCurrentWidth);
+    gridObserver.observe(grid);
+  }
+});
+
+function cancelActiveDrag() {
+  if (!dragging.value) return;
+  dragging.value = false;
+  // 取消时让父级回到拖拽前的提交态：有偏好回偏好，无偏好回流体默认。
+  emit("cancel");
+  scheduleMeasureCurrentWidth();
+}
+
+onBeforeUnmount(() => {
+  cancelActiveDrag();
+  gridObserver?.disconnect();
+  gridObserver = null;
+});
+
+onDeactivated(cancelActiveDrag);
 
 /** tree 列在左，右移变宽；chat 列在右，左移变宽。 */
 const direction = computed(() => (props.side === "tree" ? 1 : -1));
@@ -53,18 +100,37 @@ function clamp(value: number): number {
   return Math.min(props.max, Math.max(props.min, value));
 }
 
+function commitWidth(width: number) {
+  emit("commit", width);
+  scheduleMeasureCurrentWidth();
+}
+
 /** 1px 折合多少 rem：以根字号为准，字号缩放后拖拽手感保持一致。 */
 function pxToRem(): number {
   const root = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
   return Number.isFinite(root) && root > 0 ? 1 / root : 1 / 16;
 }
 
+/**
+ * 读出父网格此刻的真实列宽。无用户偏好时列宽是容器查询算出来的流体值，
+ * 不能只拿 props 里的名义默认值当拖拽起点，否则手柄一碰就先跳一档。
+ */
+function currentWidthRem(handle: HTMLElement): number {
+  const grid = handle.parentElement;
+  if (!grid) return props.width;
+  const columns = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/);
+  const column = props.side === "tree" ? columns[0] : columns.at(-1);
+  const px = Number.parseFloat(column ?? "");
+  if (!Number.isFinite(px) || px <= 0) return props.width;
+  return clamp(px * pxToRem());
+}
+
 function onPointerDown(event: PointerEvent) {
   if (event.button !== 0) return;
   dragging.value = true;
   startX = event.clientX;
-  startWidth = props.width;
-  pending = props.width;
+  startWidth = currentWidthRem(event.currentTarget as HTMLElement);
+  pending = startWidth;
   (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   // 拖拽时不要选中文本，也不要触发浏览器的原生拖拽。
   event.preventDefault();
@@ -78,51 +144,66 @@ function onPointerMove(event: PointerEvent) {
 
 function onPointerUp(event: PointerEvent) {
   if (!dragging.value) return;
+  const widthChanged = Math.abs(pending - startWidth) >= 0.01;
   dragging.value = false;
   const target = event.currentTarget as HTMLElement;
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
-  emit("commit", pending);
+  if (!widthChanged) {
+    emit("cancel");
+    scheduleMeasureCurrentWidth();
+    return;
+  }
+  commitWidth(pending);
 }
 
 function onPointerCancel(event: PointerEvent) {
   if (!dragging.value) return;
-  dragging.value = false;
   const target = event.currentTarget as HTMLElement;
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
-  // 取消时回落到已提交值，避免停在半途的预览宽度上。
-  emit("preview", props.width);
+  cancelActiveDrag();
+}
+
+function onLostPointerCapture() {
+  cancelActiveDrag();
 }
 
 function onKeydown(event: KeyboardEvent) {
+  const width = currentWidthRem(event.currentTarget as HTMLElement);
   if (event.key === growKey.value) {
     event.preventDefault();
-    emit("commit", clamp(props.width + props.step));
+    commitWidth(clamp(width + props.step));
     return;
   }
   if (event.key === shrinkKey.value) {
     event.preventDefault();
-    emit("commit", clamp(props.width - props.step));
+    commitWidth(clamp(width - props.step));
     return;
   }
   if (event.key === "Home") {
     event.preventDefault();
-    emit("commit", props.min);
+    commitWidth(props.min);
     return;
   }
   if (event.key === "End") {
     event.preventDefault();
-    emit("commit", props.max);
+    commitWidth(props.max);
   }
+}
+
+function onDoubleClick() {
+  emit("reset");
+  scheduleMeasureCurrentWidth();
 }
 </script>
 
 <template>
   <div
+    ref="rootEl"
     :class="['workshop-column-resizer', `is-${side}`, { 'is-active': dragging }]"
     role="separator"
     aria-orientation="vertical"
     :aria-label="t('workshop.ide.resize.handle')"
-    :aria-valuenow="Math.round(width)"
+    :aria-valuenow="Math.round(measuredWidth)"
     :aria-valuemin="min"
     :aria-valuemax="max"
     :title="t('workshop.ide.resize.hint')"
@@ -133,10 +214,11 @@ function onKeydown(event: KeyboardEvent) {
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
     @pointercancel="onPointerCancel"
+    @lostpointercapture="onLostPointerCapture"
     @keydown="onKeydown"
     @focus="focused = true"
     @blur="focused = false"
-    @dblclick="emit('reset')"
+    @dblclick="onDoubleClick"
   >
     <span v-if="gripVisible" class="workshop-column-grip" />
   </div>
@@ -163,14 +245,14 @@ function onKeydown(event: KeyboardEvent) {
 
 .workshop-column-resizer.is-tree {
   left: calc(
-    var(--workshop-tree-width, var(--workshop-tree-width-fallback, 12.5rem)) + var(--spacing-2) /
+    var(--workshop-tree-width, var(--workshop-tree-width-fallback, 10.5rem)) + var(--spacing-2) /
       2 - 0.375rem
   );
 }
 
 .workshop-column-resizer.is-chat {
   right: calc(
-    var(--workshop-chat-width, var(--workshop-chat-width-fallback, 26rem)) + var(--spacing-2) / 2 -
+    var(--workshop-chat-width, var(--workshop-chat-width-fallback, 30rem)) + var(--spacing-2) / 2 -
       0.375rem
   );
 }
@@ -198,8 +280,8 @@ function onKeydown(event: KeyboardEvent) {
   border-radius: 0.25rem;
 }
 
-/* 窄屏单列堆叠时没有列宽可调，手柄隐藏。 */
-@media (max-width: 56rem) {
+/* 窄屏单列堆叠时没有列宽可调，手柄隐藏；断点与 workshop-ide-main 保持一致。 */
+@container workshop-shell (max-width: 54rem) {
   .workshop-column-resizer {
     display: none;
   }

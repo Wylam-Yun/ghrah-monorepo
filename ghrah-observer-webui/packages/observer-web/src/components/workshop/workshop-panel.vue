@@ -37,6 +37,8 @@ import {
   WORKSHOP_COLUMN_WIDTH_STEP_REM,
   WORKSHOP_TREE_WIDTH_MAX_REM,
   WORKSHOP_TREE_WIDTH_MIN_REM,
+  cancelWorkshopChatWidthPreview,
+  cancelWorkshopTreeWidthPreview,
   previewWorkshopChatWidth,
   previewWorkshopTreeWidth,
   resetWorkshopChatWidth,
@@ -2785,6 +2787,7 @@ onMounted(loadLocalState);
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopTreeWidth"
                 @commit="setWorkshopTreeWidth"
+                @cancel="cancelWorkshopTreeWidthPreview"
                 @reset="resetWorkshopTreeWidth"
               />
               <WorkshopColumnResizer
@@ -2795,6 +2798,7 @@ onMounted(loadLocalState);
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopChatWidth"
                 @commit="setWorkshopChatWidth"
+                @cancel="cancelWorkshopChatWidthPreview"
                 @reset="resetWorkshopChatWidth"
               />
               <aside class="workshop-ide-artifacts" :aria-label="t('workshop.ide.artifacts')">
@@ -3793,6 +3797,8 @@ onMounted(loadLocalState);
   display: flex;
   flex-direction: column;
   gap: var(--spacing-2);
+  container-name: workshop-shell;
+  container-type: inline-size;
 }
 
 .workshop-ide-topbar {
@@ -3813,11 +3819,13 @@ onMounted(loadLocalState);
 }
 
 /* StageStepper 是多根 fragment 组件：根节点不继承本组件的 scoped 属性，
- * 普通 scoped 选择器打不中它，必须 :deep() 穿透——否则 flex:1 不生效，
+ * 普通 scoped 选择器打不中它，必须 :deep() 穿透——否则宽度约束不生效，
  * 步骤条缩成内容宽度（350px），六个步骤挤成一团、标签互相叠字。 */
 .workshop-ide-topbar-row :deep(.stage-stepper) {
-  flex: 1;
+  flex: 1 1 auto;
+  max-width: 44rem;
   min-width: 0;
+  margin-inline: auto;
 }
 
 .workshop-ide-status-line {
@@ -3832,10 +3840,10 @@ onMounted(loadLocalState);
   display: grid;
   position: relative;
   /* 左树 | 中间弹性 | 右侧聊天。两列宽度优先取用户拖出来的偏好（--workshop-*-width，
-     挂在根元素上）；没有偏好时回落到容器级 fallback，fallback 随视口宽度响应式收窄，
-     且必须是【定值】——手柄位置的 calc 靠它推算列边缘，minmax 弹性区间会对不上。 */
-  --workshop-tree-width-fallback: 12.5rem;
-  --workshop-chat-width-fallback: 26rem;
+     挂在根元素上）；没有偏好时回落到容器级 fallback，fallback 随工坊自身可用宽度响应式调整，
+     且必须解析为【长度】——手柄位置的 calc 靠它推算列边缘，minmax 弹性区间会对不上。 */
+  --workshop-tree-width-fallback: clamp(10.5rem, 12cqi, 11rem);
+  --workshop-chat-width-fallback: clamp(24rem, 40cqi, 32rem);
   grid-template-columns:
     var(--workshop-tree-width, var(--workshop-tree-width-fallback)) minmax(0, 1fr)
     var(--workshop-chat-width, var(--workshop-chat-width-fallback));
@@ -4055,25 +4063,23 @@ onMounted(loadLocalState);
   color: var(--color-text-muted);
 }
 
-/* 中窄屏收窄默认列宽（只调 fallback，用户拖出的偏好宽度优先） */
-@media (max-width: 75rem) {
-  .workshop-ide-main {
-    --workshop-tree-width-fallback: 10.5rem;
-    --workshop-chat-width-fallback: 20rem;
-  }
-}
-
-/* 仅极窄屏（< 896px）退回单列堆叠 */
-@media (max-width: 56rem) {
+/* 工坊自身过窄时退回单列堆叠；不看视口，收起/展开全局侧栏后判断仍准确。
+   54rem 约等于树列下限 10.5rem + 聊天列下限 24rem + 中间工作区 18rem + 两条间距。 */
+@container workshop-shell (max-width: 54rem) {
   .workshop-ide-main {
     grid-template-columns: 1fr;
     overflow: auto;
   }
 
-  .workshop-ide-artifacts,
+  /* 单列时三块纵向排队。不能把每块都钉到 18rem：1024px 档聊天会完全落到
+     滚动区外，用户看不到还有第三块。树可以矮一些，工作区/聊天保留可操作的最低高度。 */
+  .workshop-ide-artifacts {
+    min-height: 12rem;
+  }
+
   .workshop-main-pane,
   .workshop-ide-chat {
-    min-height: 18rem;
+    min-height: 16rem;
   }
 }
 
