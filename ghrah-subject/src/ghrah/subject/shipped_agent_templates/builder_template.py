@@ -96,6 +96,7 @@ _WORKBENCH_SKILL_MEMBERS: tuple[tuple[str, str], ...] = (
 _KERNEL_MEMBERS: tuple[tuple[str, str], ...] = (
     ("conversation", "ghrah.core.conversation"),
     ("end_task", "ghrah.core.end_task"),
+    ("load_skill", "ghrah.core.load_skill"),
 )
 
 
@@ -137,7 +138,7 @@ def _member_entries() -> list[dict[str, Any]]:
     return members
 
 
-#: 模板 ``available_members`` 出厂值：2 个控制成员 + 15 个构造工具 + 2 个
+#: 模板 ``available_members`` 出厂值：3 个控制/读取成员 + 15 个构造工具 + 2 个
 #: Workbench 开发手册 skill。预装包按版本引用（external）。
 BUILDER_MEMBERS: list[dict[str, Any]] = _member_entries()
 

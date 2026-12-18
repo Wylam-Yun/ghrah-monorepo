@@ -47,6 +47,7 @@ async def test_seed_creates_builder_template(service: AgentTemplateService) -> N
     members = {m.member for m in config.available_members}
     assert "ghrah.core.conversation" in members
     assert "ghrah.core.end_task" in members
+    assert "ghrah.core.load_skill" in members
 
 
 async def test_seed_is_idempotent(service: AgentTemplateService) -> None:
@@ -118,10 +119,14 @@ def test_payload_shape_matches_create_contract() -> None:
         assert member["version"] == "0.1.0"
 
 
-def test_system_prompt_declares_no_skill_members() -> None:
-    """构造 Agent 只预挂两份 Workbench 资料手册：其余 load_skill 习惯仍要堵住。"""
-    assert "除了下面两份资料型 skill" in BUILDER_SYSTEM_PROMPT
-    assert "15 个构造工具" in BUILDER_SYSTEM_PROMPT
-    assert "ghrah.ability_creator.create_draft" in BUILDER_SYSTEM_PROMPT
-    assert "ghrah.workbench_agent_creator.workbench-app-agent" in BUILDER_SYSTEM_PROMPT
-    assert "ghrah.workbench_agent_creator.material-html" in BUILDER_SYSTEM_PROMPT
+def test_system_prompt_requires_workbench_skill_before_spec() -> None:
+    """Workbench 路线在需求节点读手册，失败时停下来，应用 Spec 要说明交付物。"""
+    requirements, spec = BUILDER_SYSTEM_PROMPT.split("## 节点 2 Spec", maxsplit=1)
+    assert "15 个构造工具" in requirements
+    assert "ghrah.ability_creator.create_draft" in requirements
+    assert "ghrah.core.load_skill" in requirements
+    assert 'load_skill(full_name="workbench_agent_creator/workbench-app-agent")' in requirements
+    assert 'load_skill(full_name="workbench_agent_creator/material-html")' in requirements
+    assert "必须在本任务收到对应手册正文后" in requirements
+    assert "并停在需求节点" in requirements
+    assert all(f"`{field}`" in spec for field in ("kind: app", "app.root", "app.entry"))
