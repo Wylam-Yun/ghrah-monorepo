@@ -29,6 +29,7 @@ const observerMock = vi.hoisted(() => ({
   memberMount: vi.fn(),
   memberUnmount: vi.fn(),
   createSession: vi.fn(),
+  listSessions: vi.fn(),
   activateSession: vi.fn(),
   client: { value: null as null | object },
   ready: { value: true },
@@ -64,8 +65,9 @@ vi.mock("@/components/chat/chat-panel.vue", () => ({
 vi.mock("@/components/room/turn-card.vue", () => ({
   default: {
     name: "TurnCard",
-    props: ["agentDisplayName"],
-    template: "<div class='turn-card-stub'>{{ agentDisplayName }}</div>",
+    props: ["agentDisplayName", "turn"],
+    template:
+      "<div class='turn-card-stub' :data-turn-id='turn?.turn_id'>{{ agentDisplayName }}</div>",
   },
 }));
 vi.mock("./workshop-api", () => ({
@@ -117,7 +119,7 @@ beforeEach(() => {
   resetWorkshopStoreState(PROJECT_ID);
   const api = vi.mocked({ readWorkshopDocuments, writeWorkshopDocument });
   api.readWorkshopDocuments.mockReset().mockResolvedValue({ documents: {} });
-  api.writeWorkshopDocument.mockReset().mockResolvedValue(undefined);
+  api.writeWorkshopDocument.mockReset().mockResolvedValue("2026-01-02T00:00:00Z");
 });
 
 /** 取当前任务记录；没有就是测试本身错了，直接炸。 */
@@ -157,6 +159,7 @@ function storeTasks(tasks: WorkshopTaskRecord[], currentTaskId: string | null = 
   saveWorkshopTasks(localStorage, PROJECT_ID, {
     version: 2,
     currentTaskId,
+    currentTaskAt: null,
     tasks: Object.fromEntries(tasks.map((task) => [task.taskId, task])),
   });
 }
@@ -686,6 +689,7 @@ describe("WorkshopPanel 新建能力", () => {
     observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
     observerMock.createSession.mockReset();
+    observerMock.listSessions.mockReset();
     observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
   });
 
@@ -724,12 +728,28 @@ describe("WorkshopPanel 新建能力", () => {
       data: { session_id: "sess-task-1" },
     });
     const wrapper = await mountPanel();
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      {
+        project_id: PROJECT_ID,
+        agent_id: BUILDER.agentId,
+        name: BUILDER.agentName,
+        config: {
+          name: BUILDER.agentName,
+          description: "",
+          system_prompt: "builder revision prompt",
+          max_iterations: 10,
+        },
+      },
+    ]);
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
     expect(observerMock.createSession).toHaveBeenCalledWith(
       { projectId: PROJECT_ID, agentId: BUILDER.agentId, agentName: BUILDER.agentName },
-      { name: expect.stringMatching(/^task-[0-9a-f]{8}$/) },
+      {
+        name: expect.stringMatching(/^task-[0-9a-f]{8}$/),
+        systemPrompt: "builder revision prompt",
+      },
     );
     expect(observerMock.activateSession).toHaveBeenCalledWith({
       projectId: PROJECT_ID,
@@ -739,6 +759,163 @@ describe("WorkshopPanel 新建能力", () => {
     });
     const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(currentRecordOf(index).sessionId).toBe("sess-task-1");
+  });
+
+  it("新会话创建前读取此刻正在用的构造 Agent 提示词", async () => {
+    observerMock.createSession.mockReset().mockResolvedValue({
+      success: true,
+      data: { session_id: "sess-latest-prompt" },
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    let resolveList: ((value: unknown) => void) | undefined;
+    observerMock.listSessions.mockReset().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    const wrapper = await mountPanel();
+    const setPrompt = (prompt: string) =>
+      useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+        {
+          project_id: PROJECT_ID,
+          agent_id: BUILDER.agentId,
+          name: BUILDER.agentName,
+          config: {
+            name: BUILDER.agentName,
+            description: "",
+            system_prompt: prompt,
+            max_iterations: 10,
+          },
+        },
+      ]);
+    setPrompt("old prompt while listing");
+
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    expect(resolveList).toBeDefined();
+
+    setPrompt("prompt active when creating");
+    resolveList?.({ success: true, data: { sessions: [] } });
+    await flushPromises();
+
+    expect(observerMock.createSession).toHaveBeenCalledWith(
+      { projectId: PROJECT_ID, agentId: BUILDER.agentId, agentName: BUILDER.agentName },
+      {
+        name: expect.stringMatching(/^task-[0-9a-f]{8}$/),
+        systemPrompt: "prompt active when creating",
+      },
+    );
+  });
+
+  it("确认 Spec 的异步结果绑定发起时任务，晚回包不推进新任务", async () => {
+    const taskA = makeTask("task-a", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "requirements",
+      furthestNode: "requirements",
+      sessionId: "s-b",
+      title: "B",
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    let resolveSend: (() => void) | undefined;
+    observerMock.roomSend.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSend = resolve;
+      });
+      return { success: true };
+    });
+    const specNodeA = {
+      ...textNode("spec-a", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z"),
+      session_id: "s-a",
+      created_on_branch_id: "b-a",
+    };
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: [specNodeA],
+    });
+    useActionChainsStore().setChain({ ...BUILDER, sessionId: "s-a", branchId: "b-a" }, [
+      specNodeA,
+    ] as never);
+    await flushPromises();
+    const confirm = footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    expect(resolveSend).toBeDefined();
+    resolveSend?.();
+    await confirm;
+    await flushPromises();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.currentNode).toBe("generation");
+    expect(index.tasks["task-a"]?.specConfirmed).toBe(true);
+    expect(index.tasks["task-b"]?.currentNode).toBe("requirements");
+    expect(index.tasks["task-b"]?.specConfirmed).toBe(false);
+  });
+
+  it("会话激活期间切任务，旧任务的确认消息不会发进新会话", async () => {
+    const taskA = makeTask("task-a", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "requirements",
+      furthestNode: "requirements",
+      sessionId: "s-b",
+      title: "B",
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    const specNodeA = {
+      ...textNode("spec-a", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z"),
+      session_id: "s-a",
+      created_on_branch_id: "b-a",
+    };
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: [specNodeA],
+    });
+    useActionChainsStore().setChain({ ...BUILDER, sessionId: "s-a", branchId: "b-a" }, [
+      specNodeA,
+    ] as never);
+    await flushPromises();
+
+    let resolveActivate: (() => void) | undefined;
+    observerMock.activateSession.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveActivate = () => resolve({ success: true });
+        }),
+    );
+    const confirm = footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(resolveActivate).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    resolveActivate?.();
+    await confirm;
+    await flushPromises();
+
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.specConfirmed).toBe(false);
+    expect(index.tasks["task-b"]?.specConfirmed).toBe(false);
   });
 
   it("session 创建失败时不阻塞建任务：记录没有 sessionId，保留旧边界兜底", async () => {
@@ -1271,6 +1448,14 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
     await flushPromises();
     return wrapper;
   }
+
+  it("未知应用型 Spec 给出格式反馈，而不是误报 Skill 缺字段", async () => {
+    const wrapper = await mountAtSpec(specText('{"kind":"app"}'));
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.text()).toContain("This format (“app”) is not a supported formal artifact yet.");
+    expect(pane.text()).not.toContain("Missing required fields");
+    expect(footerPrimary(wrapper).attributes("disabled")).toBeDefined();
+  });
 
   it("Spec 按文档展示：标题、标识、渲染后的 Markdown 正文，不再出现 JSON", async () => {
     const wrapper = await mountAtSpec();
@@ -2156,6 +2341,80 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     await flushPromises();
     expect(detail.mock.calls.length).toBeGreaterThan(before);
   });
+
+  it("A 任务测试轮询晚回包不会覆盖 B 任务右栏", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    let resolveListA: (() => void) | undefined;
+    let resolveDetailA: (() => void) | undefined;
+    let resolveListB: (() => void) | undefined;
+    let resolveDetailB: (() => void) | undefined;
+    list.mockReset().mockImplementation(
+      (_projectId: string, agentId: string) =>
+        new Promise((resolve) => {
+          if (agentId === "test-a") {
+            resolveListA = () =>
+              resolve({
+                agent_id: agentId,
+                items: [{ turn_id: "turn-a", status: "completed", injections: 0 }],
+              } as never);
+          } else {
+            resolveListB = () =>
+              resolve({
+                agent_id: agentId,
+                items: [{ turn_id: "turn-b", status: "completed", injections: 0 }],
+              } as never);
+          }
+        }),
+    );
+    detail.mockReset().mockImplementation(
+      (_projectId: string, agentId: string, turnId: string) =>
+        new Promise((resolve) => {
+          const finish = () => resolve(turnDetail(turnId) as never);
+          if (agentId === "test-a") resolveDetailA = finish;
+          else resolveDetailB = finish;
+        }),
+    );
+    const taskA = makeTask("task-a", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-a",
+      sessionName: "task-a",
+      testAgent: { agentId: "test-a", agentName: "test-a" },
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-b",
+      sessionName: "task-b",
+      testAgent: { agentId: "test-b", agentName: "test-b" },
+    });
+    const wrapper = await mountPanel({ tasks: [taskA, taskB], currentTaskId: "task-a" });
+    await flushPromises();
+    expect(resolveListA).toBeDefined();
+    resolveListA?.();
+    await flushPromises();
+    expect(resolveDetailA).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    expect(resolveListB).toBeDefined();
+    resolveListB?.();
+    await flushPromises();
+    expect(resolveDetailB).toBeDefined();
+    resolveDetailB?.();
+    await flushPromises();
+    expect(wrapper.find(".turn-card-stub").attributes("data-turn-id")).toBe("turn-b");
+
+    resolveDetailA?.();
+    await flushPromises();
+    expect(wrapper.find(".turn-card-stub").attributes("data-turn-id")).toBe("turn-b");
+  });
 });
 
 describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", () => {
@@ -2174,6 +2433,59 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
   afterEach(() => {
     vi.useRealTimers();
     observerMock.client.value = null;
+  });
+
+  it("A 任务测试 Agent 晚回包不会抢走 B 任务当前指针", async () => {
+    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    vi.mocked(agentTemplatesApi).mockReturnValue({
+      list: vi.fn().mockResolvedValue({
+        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+      }),
+    } as never);
+    vi.mocked(listProjectAgents).mockResolvedValue({
+      agents: [
+        {
+          specification: {
+            agent_id: "task-a-agent",
+            // 本场景没有安装回执，自动命名回落到 test-<taskId 片段>。
+            name: "test-taska",
+          },
+        },
+      ],
+    } as never);
+    let resolveCreate!: () => void;
+    const createAgentEntity = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = () => resolve({ success: true, data: {} });
+        }),
+    );
+    observerMock.client.value = { createAgentEntity };
+    const taskA = makeTask("task-a", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-a",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-b",
+    });
+    const wrapper = await mountPanel({ tasks: [taskA, taskB], currentTaskId: "task-a" });
+    await flushPromises();
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    // 切到 B 之后才返回创建结果：回包只补 A 自己的记录，不能抢当前指针。
+    resolveCreate();
+    await flushPromises();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.testAgent?.agentId).toBe("task-a-agent");
+    expect(index.tasks["task-b"]?.testAgent?.agentId).toBeUndefined();
   });
 
   function chainWithRecords() {
@@ -3215,6 +3527,89 @@ describe("WorkshopPanel IDE Shell", () => {
     await flushPromises();
     expect(read.mock.calls.length).toBeGreaterThan(before);
     expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("v2");
+  });
+
+  it("A 任务的文件读取晚回包不会覆盖 B 任务预览", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    const pending = new Map<string, Array<(content: string) => void>>();
+    vi.mocked(readDraftFile)
+      .mockReset()
+      .mockImplementation(
+        (draftId: string) =>
+          new Promise((resolve) => {
+            const waiters = pending.get(draftId) ?? [];
+            waiters.push((content) => resolve({ path: "skills/x/SKILL.md", content } as never));
+            pending.set(draftId, waiters);
+          }),
+      );
+    const resolveDraft = (draftId: string, content: string) => {
+      for (const resolve of pending.get(draftId) ?? []) resolve(content);
+    };
+    const chainFor = (sessionId: string, branchId: string, draftId: string) =>
+      installableChain().map((node, index) => ({
+        ...node,
+        id: `${sessionId}-${index}`,
+        parent_id: index === 0 ? null : `${sessionId}-${index - 1}`,
+        session_id: sessionId,
+        created_on_branch_id: branchId,
+        action_results: node.action_results.map((result) => {
+          const actionResult = result.action_result as {
+            outcome: string;
+            data: Record<string, unknown>;
+            next_action_hint: null;
+          };
+          return {
+            ...result,
+            action_result: {
+              ...actionResult,
+              data: {
+                ...actionResult.data,
+                ...(actionResult.data.draft_id ? { draft_id: draftId } : {}),
+              },
+            },
+          };
+        }),
+      }));
+    const taskA = makeTask("task-a", {
+      currentNode: "review",
+      furthestNode: "review",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "review",
+      furthestNode: "review",
+      sessionId: "s-b",
+      title: "B",
+    });
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: chainFor("s-a", "b-a", "draft-a"),
+    });
+    useActionChainsStore().setChain(
+      { ...BUILDER, sessionId: "s-b", branchId: "b-b" },
+      chainFor("s-b", "b-b", "draft-b") as never,
+    );
+    await flushPromises();
+    expect(pending.get("draft-a")).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    expect(pending.get("draft-b")).toBeDefined();
+
+    resolveDraft("draft-b", "B file content");
+    await flushPromises();
+    expect(wrapper.find(".workshop-main-pane").text()).toContain("B file content");
+
+    resolveDraft("draft-a", "A file content");
+    await flushPromises();
+    expect(wrapper.find(".workshop-main-pane").text()).toContain("B file content");
+    expect(wrapper.find(".workshop-main-pane").text()).not.toContain("A file content");
   });
 
   it("Markdown 文件按文档渲染，编辑时仍显示源码", async () => {

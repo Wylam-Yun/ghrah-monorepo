@@ -62,7 +62,7 @@ describe("workshop task storage", () => {
 
   it("没有记录时返回空索引", () => {
     const index = loadWorkshopTasks(storage, PROJECT);
-    expect(index).toEqual({ version: 2, currentTaskId: null, tasks: {} });
+    expect(index).toEqual({ version: 2, currentTaskId: null, currentTaskAt: null, tasks: {} });
   });
 
   it("保存多个任务后全部保留，最后一个设为当前任务", () => {
@@ -142,6 +142,7 @@ describe("workshop task storage", () => {
     saveWorkshopTasks(storage, PROJECT, {
       version: 2,
       currentTaskId: "new-1",
+      currentTaskAt: null,
       tasks: { "new-1": newTask("new-1") },
     });
     storage.setItem(workshopTaskStorageKey(PROJECT), JSON.stringify(newTask("legacy-1")));
@@ -155,6 +156,7 @@ describe("workshop task storage", () => {
     saveWorkshopTasks(storage, PROJECT, {
       version: 2,
       currentTaskId: "ghost",
+      currentTaskAt: null,
       tasks: { t1: newTask("t1") },
     });
     expect(loadWorkshopTasks(storage, PROJECT).currentTaskId).toBeNull();
@@ -179,6 +181,7 @@ describe("workshop task storage", () => {
     expect(loadWorkshopTasks(storage, PROJECT)).toEqual({
       version: 2,
       currentTaskId: null,
+      currentTaskAt: null,
       tasks: {},
     });
   });
@@ -259,7 +262,11 @@ describe("workshop snapshot storage", () => {
  * ══════════════════════════════════════════════════════════════════ */
 
 function mockIo(serverDocuments: Record<string, unknown> = {}) {
-  const writes: Array<{ docKey: string; payload: unknown }> = [];
+  const writes: Array<{
+    docKey: string;
+    payload: unknown;
+    expectedUpdatedAt: string | null;
+  }> = [];
   const io: WorkshopStoreIO = {
     readDocuments: vi.fn(async () => ({
       documents: Object.fromEntries(
@@ -269,9 +276,17 @@ function mockIo(serverDocuments: Record<string, unknown> = {}) {
         ]),
       ),
     })),
-    writeDocument: vi.fn(async (_project: string, docKey: string, payload: unknown) => {
-      writes.push({ docKey, payload });
-    }),
+    writeDocument: vi.fn(
+      async (
+        _project: string,
+        docKey: string,
+        payload: unknown,
+        expectedUpdatedAt: string | null,
+      ) => {
+        writes.push({ docKey, payload, expectedUpdatedAt });
+        return "2026-01-02T00:00:00Z";
+      },
+    ),
   };
   return { io, writes };
 }
@@ -297,7 +312,12 @@ describe("workshop store server sync", () => {
 
   it("迁移：服务端空 + 本地有 → 上传合并、删除本地键", async () => {
     const task = newTask("t-local");
-    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    upsertWorkshopTask(
+      storage,
+      PROJECT,
+      { version: 2, currentTaskId: null, currentTaskAt: null, tasks: {} },
+      task,
+    );
     saveWorkshopSnapshots(storage, PROJECT, { "t-local": blankTaskSnapshots("t-local") });
     const { io, writes } = mockIo();
     await hydrateWorkshopStore(storage, PROJECT, io);
@@ -315,6 +335,55 @@ describe("workshop store server sync", () => {
     expect(loadWorkshopTasks(storage, PROJECT).tasks["t-local"]).toBeDefined();
   });
 
+  it("水合迁移写入遇到 409：镜像保留冲突重合并后的服务端任务", async () => {
+    const localTask = newTask("t-local");
+    const serverTask = newTask("t-server-during-migration");
+    upsertWorkshopTask(
+      storage,
+      PROJECT,
+      { version: 2, currentTaskId: null, currentTaskAt: null, tasks: {} },
+      localTask,
+    );
+    let documents: Record<string, { payload: unknown; updated_at: string }> = {};
+    let injectedExternalWrite = false;
+    const conflictError = Object.assign(new Error("workshop document conflict"), { status: 409 });
+    const io: WorkshopStoreIO = {
+      readDocuments: vi.fn(async () => ({ documents })),
+      writeDocument: vi.fn(async (_project, key, payload, expectedUpdatedAt) => {
+        if (key === "tasks" && !injectedExternalWrite) {
+          injectedExternalWrite = true;
+          documents = {
+            ...documents,
+            tasks: {
+              payload: {
+                version: 2,
+                currentTaskId: "t-server-during-migration",
+                currentTaskAt: "2999-01-01T00:00:00.000Z",
+                tasks: { "t-server-during-migration": serverTask },
+              },
+              updated_at: "2026-01-04T00:00:00Z",
+            },
+          };
+        }
+        const currentUpdatedAt = documents[key]?.updated_at ?? null;
+        if (currentUpdatedAt !== expectedUpdatedAt) throw conflictError;
+        const updatedAt = `2026-01-05T00:00:0${key === "tasks" ? 1 : 2}Z`;
+        documents = { ...documents, [key]: { payload, updated_at: updatedAt } };
+        return updatedAt;
+      }),
+    };
+
+    await hydrateWorkshopStore(storage, PROJECT, io);
+
+    const index = loadWorkshopTasks(storage, PROJECT);
+    expect(index.tasks["t-local"]).toBeDefined();
+    expect(index.tasks["t-server-during-migration"]).toBeDefined();
+    expect(index.currentTaskId).toBe("t-server-during-migration");
+    const written = documents.tasks.payload as { tasks: Record<string, unknown> };
+    expect(written.tasks["t-local"]).toBeDefined();
+    expect(written.tasks["t-server-during-migration"]).toBeDefined();
+  });
+
   it("冲突合并：同任务按 updatedAt 取新；本地独有任务补传不丢", async () => {
     const older = { ...newTask("t-both"), title: "旧", updatedAt: "2026-01-01T00:00:00Z" };
     const newer = { ...newTask("t-both"), title: "新", updatedAt: "2026-06-01T00:00:00Z" };
@@ -322,6 +391,7 @@ describe("workshop store server sync", () => {
     saveWorkshopTasks(storage, PROJECT, {
       version: 2,
       currentTaskId: null,
+      currentTaskAt: null,
       tasks: { "t-both": newer, "t-local-only": localOnly },
     });
     const { io, writes } = mockIo({
@@ -342,6 +412,7 @@ describe("workshop store server sync", () => {
     saveWorkshopTasks(storage, PROJECT, {
       version: 2,
       currentTaskId: null,
+      currentTaskAt: null,
       tasks: { "t-both": older },
     });
     const { io } = mockIo({
@@ -374,7 +445,12 @@ describe("workshop store server sync", () => {
     const { io } = mockIo();
     // 注意：故意不水合，直接把 io 注入无路——state.io 为 null，写穿无从谈起。
     const task = newTask("t-gate");
-    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    upsertWorkshopTask(
+      storage,
+      PROJECT,
+      { version: 2, currentTaskId: null, currentTaskAt: null, tasks: {} },
+      task,
+    );
     expect(io.writeDocument ?? vi.fn()).not.toHaveBeenCalled();
     expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).not.toBeNull();
   });
@@ -384,13 +460,18 @@ describe("workshop store server sync", () => {
       readDocuments: vi.fn(async () => {
         throw new Error("network down");
       }),
-      writeDocument: vi.fn(async () => {}),
+      writeDocument: vi.fn(async () => "2026-01-02T00:00:00Z"),
     };
     const ok = await hydrateWorkshopStore(storage, PROJECT, io);
     expect(ok).toBe(false);
     // 降级：写仍走 localStorage。
     const task = newTask("t-degraded");
-    upsertWorkshopTask(storage, PROJECT, { version: 2, currentTaskId: null, tasks: {} }, task);
+    upsertWorkshopTask(
+      storage,
+      PROJECT,
+      { version: 2, currentTaskId: null, currentTaskAt: null, tasks: {} },
+      task,
+    );
     expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).not.toBeNull();
     expect(io.writeDocument).not.toHaveBeenCalled();
   });
@@ -399,11 +480,13 @@ describe("workshop store server sync", () => {
     vi.useFakeTimers();
     try {
       const io: WorkshopStoreIO = {
-        readDocuments: vi.fn(async () => ({ documents: {} })),
+        readDocuments: vi.fn(async () => ({
+          documents: {} as Record<string, { payload: unknown; updated_at: string }>,
+        })),
         writeDocument: vi
           .fn()
           .mockRejectedValueOnce(new Error("server exploded"))
-          .mockResolvedValue(undefined),
+          .mockResolvedValue("2026-01-02T00:00:00Z"),
       };
       await hydrateWorkshopStore(storage, PROJECT, io);
       upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t1"));
@@ -429,5 +512,212 @@ describe("workshop store server sync", () => {
     const snaps = loadWorkshopSnapshots(storage, PROJECT);
     expect((snaps["t-both"].delivery as { by: string }).by).toBe("server");
     expect(snaps["t-local-only"]).toBeDefined();
+  });
+
+  it("写穿 409：重读合并，不抹掉其他客户端新增的任务和快照", async () => {
+    vi.useFakeTimers();
+    try {
+      const serverTask = newTask("server-task");
+      const localTask = newTask("local-task");
+      const serverSnap = {
+        ...blankTaskSnapshots("server-task"),
+        delivery: { by: "server" },
+      };
+      const localSnap = {
+        ...blankTaskSnapshots("local-task"),
+        delivery: { by: "local" },
+      };
+      let documents: Record<string, { payload: unknown; updated_at: string }> = {};
+      const conflictError = Object.assign(new Error("workshop document conflict"), {
+        status: 409,
+      });
+      const io: WorkshopStoreIO = {
+        readDocuments: vi.fn(async () => ({ documents })),
+        writeDocument: vi.fn(async (_project, key, payload, expectedUpdatedAt) => {
+          const currentUpdatedAt = documents[key]?.updated_at ?? null;
+          if (currentUpdatedAt !== expectedUpdatedAt) throw conflictError;
+          const updatedAt = `2026-01-03T00:00:0${key === "tasks" ? 1 : 2}Z`;
+          documents = { ...documents, [key]: { payload, updated_at: updatedAt } };
+          return updatedAt;
+        }),
+      };
+      await hydrateWorkshopStore(storage, PROJECT, io);
+      // 水合完成后另一个客户端抢先写入：本端随后的写穿必须 409 后重读合并，
+      // 而不是用本地全量快照把对方的新任务/新快照盖掉。
+      documents = {
+        tasks: {
+          payload: {
+            version: 2,
+            currentTaskId: "server-task",
+            tasks: { "server-task": serverTask },
+          },
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+        snapshots: {
+          payload: { "server-task": serverSnap },
+          updated_at: "2026-01-01T00:00:01Z",
+        },
+      };
+      saveWorkshopSnapshots(storage, PROJECT, {
+        ...loadWorkshopSnapshots(storage, PROJECT),
+        "local-task": localSnap,
+      });
+      upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), localTask);
+      await vi.advanceTimersByTimeAsync(400);
+
+      const tasks = documents.tasks.payload as { tasks: Record<string, unknown> };
+      expect(tasks.tasks["server-task"]).toBeDefined();
+      expect(tasks.tasks["local-task"]).toBeDefined();
+      const snapshots = documents.snapshots.payload as Record<string, unknown>;
+      expect(snapshots["server-task"]).toBeDefined();
+      expect(snapshots["local-task"]).toBeDefined();
+      const index = loadWorkshopTasks(storage, PROJECT);
+      // 本地这次 upsert 是显式切到 local-task，带切换时间戳；服务端那条
+      // 没有时间戳的旧指针没有证据能力，不能把它盖掉。两个客户端的任务都保留。
+      expect(index.currentTaskId).toBe("local-task");
+      expect(index.currentTaskAt).toBeTruthy();
+      expect(index.tasks["local-task"]).toBeDefined();
+      expect(index.tasks["server-task"]).toBeDefined();
+
+      // 反向分支：服务端带着更新的显式切换时间进来时，本端刚发起的切换也不能赢。
+      const mergedTasks = (documents.tasks.payload as { tasks: Record<string, unknown> }).tasks;
+      documents = {
+        ...documents,
+        tasks: {
+          payload: {
+            version: 2,
+            currentTaskId: "server-task",
+            currentTaskAt: "2999-01-01T00:00:00.000Z",
+            tasks: mergedTasks,
+          },
+          updated_at: "2026-01-04T00:00:00Z",
+        },
+      };
+      upsertWorkshopTask(
+        storage,
+        PROJECT,
+        loadWorkshopTasks(storage, PROJECT),
+        newTask("local-newer"),
+      );
+      await vi.advanceTimersByTimeAsync(400);
+      const reversed = loadWorkshopTasks(storage, PROJECT);
+      expect(reversed.currentTaskId).toBe("server-task");
+      expect(reversed.currentTaskAt).toBe("2999-01-01T00:00:00.000Z");
+      expect(reversed.tasks["local-newer"]).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("写穿 409 同任务快照：追加历史求并集，本地当前态不被服务端旧值盖掉", async () => {
+    vi.useFakeTimers();
+    try {
+      const serverSnap = {
+        ...blankTaskSnapshots("t1"),
+        specVersions: [
+          {
+            id: "server-spec",
+            createdAt: "2026-01-01T00:00:00Z",
+            source: "agent" as const,
+            raw: "server",
+            valid: true,
+          },
+        ],
+        testRounds: [
+          {
+            id: "server-round",
+            createdAt: "2026-01-01T00:00:01Z",
+            cases: [],
+          },
+        ],
+        caseBook: {
+          cases: [],
+          suppressedContents: [],
+          updatedAt: "2026-01-01T00:00:03Z",
+        },
+        envMounts: [
+          {
+            member: "research.paper_watch.watch-papers",
+            version: "0.1.0",
+            status: "mounted",
+            error: "",
+            at: "2026-01-01T00:00:04Z",
+            agentId: "test-1",
+          },
+        ],
+        delivery: { by: "server" },
+      };
+      const localSnap = {
+        ...blankTaskSnapshots("t1"),
+        specVersions: [
+          {
+            id: "local-spec",
+            createdAt: "2026-01-02T00:00:00Z",
+            source: "user" as const,
+            raw: "local",
+            valid: true,
+          },
+        ],
+        testRounds: [
+          {
+            id: "local-round",
+            createdAt: "2026-01-02T00:00:01Z",
+            cases: [],
+          },
+        ],
+        caseBook: {
+          cases: [],
+          suppressedContents: [],
+          updatedAt: "2026-01-02T00:00:03Z",
+        },
+        envMounts: [
+          {
+            member: "research.paper_watch.watch-papers",
+            version: "0.1.2",
+            status: "mounted",
+            error: "",
+            at: "2026-01-02T00:00:04Z",
+            agentId: "test-1",
+          },
+        ],
+        delivery: { by: "local" },
+      };
+      let documents: Record<string, { payload: unknown; updated_at: string }> = {};
+      const conflictError = Object.assign(new Error("workshop document conflict"), {
+        status: 409,
+      });
+      const io: WorkshopStoreIO = {
+        readDocuments: vi.fn(async () => ({ documents })),
+        writeDocument: vi.fn(async (_project, key, payload, expectedUpdatedAt) => {
+          const currentUpdatedAt = documents[key]?.updated_at ?? null;
+          if (currentUpdatedAt !== expectedUpdatedAt) throw conflictError;
+          const updatedAt = "2026-01-03T00:00:02Z";
+          documents = { ...documents, [key]: { payload, updated_at: updatedAt } };
+          return updatedAt;
+        }),
+      };
+      await hydrateWorkshopStore(storage, PROJECT, io);
+      documents = {
+        snapshots: {
+          payload: { t1: serverSnap },
+          updated_at: "2026-01-01T00:00:05Z",
+        },
+      };
+      saveWorkshopSnapshots(storage, PROJECT, { t1: localSnap });
+      await vi.advanceTimersByTimeAsync(400);
+
+      const merged = (documents.snapshots.payload as Record<string, typeof serverSnap>).t1;
+      expect(merged.specVersions.map((item) => item.id)).toEqual(["server-spec", "local-spec"]);
+      expect(merged.testRounds.map((item) => item.id)).toEqual(["server-round", "local-round"]);
+      expect(merged.caseBook?.updatedAt).toBe("2026-01-02T00:00:03Z");
+      expect(merged.envMounts).toHaveLength(1);
+      expect(merged.envMounts[0]?.version).toBe("0.1.2");
+      expect((merged.delivery as { by: string }).by).toBe("local");
+      const mirror = loadWorkshopSnapshots(storage, PROJECT);
+      expect((mirror.t1?.delivery as { by: string }).by).toBe("local");
+      expect(mirror.t1?.specVersions.map((item) => item.id)).toEqual(["server-spec", "local-spec"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

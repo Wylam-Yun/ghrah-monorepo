@@ -456,6 +456,8 @@ export default {
       title: "Spec 文档",
       empty: "构造 Agent 还没有起草 Spec。",
       invalid: "Spec 格式不对：{error}。请让构造 Agent 重新输出。",
+      unsupportedKind:
+        "这个格式（“{kind}”）还不是正式支持的产物。请在同一任务里继续和构造 Agent 对话，修正 Spec。",
       edit: "编辑",
       save: "保存并发给构造 Agent",
       example: "输入输出例子",

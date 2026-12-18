@@ -574,6 +574,17 @@ describe("ghrah-spec parsing", () => {
     expect(result.status).toBe("invalid");
     if (result.status === "invalid") expect(result.missing).toContain("package");
   });
+
+  it.each(["app", "workbench-app-agent"])("%s is not coerced into the Skill format", (kind) => {
+    const block = `\`\`\`ghrah-spec\n{"kind":"${kind}"}\n\`\`\``;
+    const result = parseGhrahSpecTexts([block]);
+    expect(result.status).toBe("invalid");
+    if (result.status === "invalid") {
+      expect(result.missing).toEqual([kind]);
+      expect(result.unsupportedKind).toBe(kind);
+      expect(result.error).toBe(`Unsupported Spec kind: ${kind}`);
+    }
+  });
 });
 
 describe("test cases: one ```test-case block per case", () => {

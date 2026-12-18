@@ -50,7 +50,13 @@ export interface DeriveWorkshopStateInput {
 
 export type SpecParseResult =
   | { status: "none" }
-  | { status: "invalid"; raw: string; error: string; missing: string[] }
+  | {
+      status: "invalid";
+      raw: string;
+      error: string;
+      missing: string[];
+      unsupportedKind?: string;
+    }
   | { status: "valid"; raw: string; value: Record<string, unknown>; kind: WorkshopArtifactKind };
 
 export interface ValidationCheck {
@@ -212,8 +218,23 @@ function specBlocks(text: string): string[] {
 function missingSpecFields(value: Record<string, unknown>): {
   kind: WorkshopArtifactKind;
   missing: string[];
+  unsupportedKind?: string;
 } {
   const rawKind = typeof value.kind === "string" ? value.kind : "";
+  const knownKinds = new Set([
+    "skill",
+    "operation",
+    "agent_template",
+    "agent-template",
+    "template",
+  ]);
+  if (rawKind && !knownKinds.has(rawKind)) {
+    return {
+      kind: "skill",
+      missing: [rawKind],
+      unsupportedKind: rawKind,
+    };
+  }
   const isTemplate =
     rawKind === "agent_template" ||
     rawKind === "agent-template" ||
@@ -486,8 +507,11 @@ export function parseGhrahSpecTexts(texts: readonly string[]): SpecParseResult {
       return {
         status: "invalid",
         raw: latest,
-        error: `Missing required fields: ${shape.missing.join(", ")}`,
+        error: shape.unsupportedKind
+          ? `Unsupported Spec kind: ${shape.unsupportedKind}`
+          : `Missing required fields: ${shape.missing.join(", ")}`,
         missing: shape.missing,
+        ...(shape.unsupportedKind ? { unsupportedKind: shape.unsupportedKind } : {}),
       };
     }
     return { status: "valid", raw: latest, value: record, kind: shape.kind };

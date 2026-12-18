@@ -481,6 +481,8 @@ export default {
       title: "Spec document",
       empty: "The builder agent has not drafted a Spec yet.",
       invalid: "Spec format is invalid: {error}. Ask the builder agent to output it again.",
+      unsupportedKind:
+        "This format (“{kind}”) is not a supported formal artifact yet. Keep chatting with the builder agent on this task to revise the Spec.",
       edit: "Edit",
       save: "Save and send to builder",
       example: "Input / output example",

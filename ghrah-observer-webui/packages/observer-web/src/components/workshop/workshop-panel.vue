@@ -216,6 +216,7 @@ const specEditError = ref("");
 const fileContent = ref("");
 const fileLoading = ref(false);
 const fileError = ref("");
+let fileReadGeneration = 0;
 const editingFile = ref(false);
 const fileDraft = ref("");
 const agentName = ref("");
@@ -357,23 +358,36 @@ const storeSyncError = computed(() => workshopStoreSyncErrors[props.projectId] ?
 const storeReady = ref(false);
 
 /** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
-const taskIndex = ref<WorkshopTaskIndex>({ version: 2, currentTaskId: null, tasks: {} });
+const taskIndex = ref<WorkshopTaskIndex>({
+  version: 2,
+  currentTaskId: null,
+  currentTaskAt: null,
+  tasks: {},
+});
 
-function persistTask(next: WorkshopTaskRecord) {
+function persistTask(next: WorkshopTaskRecord, options: { setCurrent?: boolean } = {}) {
   const saved = { ...next, updatedAt: new Date().toISOString() };
-  task.value = saved;
-  // 旧任务不会被新任务挤掉：这里只更新它自己那一条。
-  taskIndex.value = upsertWorkshopTask(storage(), props.projectId, taskIndex.value, saved);
+  // 默认绝不移动当前指针。只有用户显式新建/打开任务时才传 setCurrent；
+  // 这样任何异步晚回包即使误用了 persistTask，也不能把页面抢回旧任务。
+  const setCurrent = options.setCurrent ?? false;
+  if (setCurrent || task.value?.taskId === saved.taskId) task.value = saved;
+  taskIndex.value = upsertWorkshopTask(storage(), props.projectId, taskIndex.value, saved, {
+    setCurrent,
+  });
 }
 
 function persistSnapshots() {
   saveWorkshopSnapshots(storage(), props.projectId, snapshots.value);
 }
 
+function snapshotsForTask(taskId: string) {
+  snapshots.value[taskId] ??= blankTaskSnapshots(taskId);
+  return snapshots.value[taskId];
+}
+
 function taskSnapshots() {
   if (!task.value) return null;
-  snapshots.value[task.value.taskId] ??= blankTaskSnapshots(task.value.taskId);
-  return snapshots.value[task.value.taskId];
+  return snapshotsForTask(task.value.taskId);
 }
 
 function loadLocalState() {
@@ -677,22 +691,59 @@ async function prepareWorkshopChatSend(targets: readonly string[] = []): Promise
   }
 }
 
-async function sendWorkshopMessage(content: string) {
+async function sendWorkshopMessage(
+  content: string,
+  owner: WorkshopTaskRecord | null = task.value,
+): Promise<boolean> {
   const target = roomTarget.value;
   const current = builder.value;
+  const ownerTaskId = owner?.taskId ?? null;
   if (!target) throw new Error(t("workshop.errors.noRoom"));
   if (!current) throw new Error(t("workshop.noBuilder"));
-  if (taskSessionPending(task.value)) {
-    if (task.value) void ensureTaskSession(task.value);
+  if (ownerTaskId && task.value?.taskId !== ownerTaskId) return false;
+  const ownerRecord = ownerTaskId ? (taskIndex.value.tasks[ownerTaskId] ?? owner) : owner;
+  if (taskSessionPending(ownerRecord)) {
+    if (ownerRecord) void ensureTaskSession(ownerRecord);
     throw new Error(t("workshop.errors.sessionPending"));
-  }
-  if (task.value?.sessionId && !(await activateTaskSession())) {
-    throw new Error(t("workshop.errors.sessionActivateFailed"));
   }
   // 工坊消息只发给构造 Agent。Room 里后续还会有测试 Agent / 业务 Agent，
   // 不传 targets 时后端会默认投递给整室 Agent，造成串任务和误触发。
-  const result = await observer.roomSend(target, Date.now(), content, [current.agentId]);
+  const send = () => observer.roomSend(target, Date.now(), content, [current.agentId]);
+  let result: Awaited<ReturnType<typeof observer.roomSend>>;
+  if (ownerRecord?.sessionId) {
+    const activation = beginActivation(
+      {
+        projectId: current.projectId,
+        agentId: current.agentId,
+        agentName: current.agentName,
+      },
+      ownerRecord.sessionId,
+    );
+    // 激活与发送必须占同一条会话队列：否则切任务触发的 activate 可能插在
+    // 两者之间，把旧任务的确认消息发进新任务的激活 session。
+    const outcome = await queuedSessionCommand(async () => {
+      if (task.value?.taskId !== ownerTaskId) return { kind: "switched" as const };
+      const active = await runActivation(activation);
+      if (
+        task.value?.taskId !== ownerTaskId ||
+        activation.generation !== activationGeneration ||
+        activation.key !== activationKey
+      ) {
+        return { kind: "switched" as const };
+      }
+      if (!active) return { kind: "failed" as const };
+      return { kind: "sent" as const, result: await send() };
+    });
+    if (outcome.kind === "switched") return false;
+    if (outcome.kind === "failed") {
+      throw new Error(t("workshop.errors.sessionActivateFailed"));
+    }
+    result = outcome.result;
+  } else {
+    result = await send();
+  }
   if (!result?.success) throw new Error(result?.error || t("workshop.errors.sendFailed"));
+  return true;
 }
 
 let roomSetup: Promise<void> | undefined;
@@ -794,6 +845,12 @@ let activationGeneration = 0;
 let activationKey = "";
 let activationInFlight: Promise<boolean> | null = null;
 let activationCallChain: Promise<void> = Promise.resolve();
+interface ActivationState {
+  target: AgentTarget;
+  sessionId: string;
+  key: string;
+  generation: number;
+}
 
 function sessionFailureIsBusy(value: unknown): boolean {
   let text: string;
@@ -822,8 +879,35 @@ function queuedSessionCommand<T>(operation: () => Promise<T>): Promise<T> {
   return call;
 }
 
-function queuedActivateSession(target: Parameters<typeof observer.activateSession>[0]) {
-  return queuedSessionCommand(() => observer.activateSession(target));
+function beginActivation(target: AgentTarget, sessionId: string): ActivationState {
+  const key = `${target.projectId}:${target.agentId}:${sessionId}`;
+  activationGeneration += 1;
+  activationKey = key;
+  return { target, sessionId, key, generation: activationGeneration };
+}
+
+async function runActivation(state: ActivationState): Promise<boolean> {
+  while (activationGeneration === state.generation && activationKey === state.key) {
+    let busy: boolean;
+    try {
+      const result = await observer.activateSession({
+        projectId: state.target.projectId,
+        agentId: state.target.agentId,
+        agentName: state.target.agentName,
+        sessionId: state.sessionId,
+      });
+      // useObserver 的 withClient 在传输失败时返回 null；这不是激活成功。
+      if (result && result.success !== false) {
+        return activationGeneration === state.generation && activationKey === state.key;
+      }
+      busy = sessionFailureIsBusy(result);
+    } catch (error) {
+      busy = sessionFailureIsBusy(error);
+    }
+    if (!busy) return false;
+    await sleep(ACTIVATE_RETRY_MS);
+  }
+  return false;
 }
 
 /** 激活当前任务绑定的构造 Agent session；busy 时排队重试，直到任务切换/组件卸载取消。 */
@@ -835,30 +919,8 @@ async function activateTaskSession(
   if (!target || !sessionId) return true;
   const key = `${target.projectId}:${target.agentId}:${sessionId}`;
   if (activationInFlight && activationKey === key) return activationInFlight;
-  activationGeneration += 1;
-  const generation = activationGeneration;
-  activationKey = key;
-  const promise = (async () => {
-    while (activationGeneration === generation && activationKey === key) {
-      let busy: boolean;
-      try {
-        const result = await queuedActivateSession({
-          projectId: target.projectId,
-          agentId: target.agentId,
-          agentName: target.agentName,
-          sessionId,
-        });
-        // useObserver 的 withClient 在传输失败时返回 null；这不是激活成功。
-        if (result && result.success !== false) return true;
-        busy = sessionFailureIsBusy(result);
-      } catch (error) {
-        busy = sessionFailureIsBusy(error);
-      }
-      if (!busy) return false;
-      await sleep(ACTIVATE_RETRY_MS);
-    }
-    return false;
-  })();
+  const state = beginActivation(target, sessionId);
+  const promise = queuedSessionCommand(() => runActivation(state));
   activationInFlight = promise;
   void promise.finally(() => {
     if (activationInFlight === promise) activationInFlight = null;
@@ -890,6 +952,7 @@ function patchTaskRecord(
   taskIndex.value = {
     version: 2,
     currentTaskId: taskIndex.value.currentTaskId,
+    currentTaskAt: taskIndex.value.currentTaskAt,
     tasks: { ...taskIndex.value.tasks, [taskId]: next },
   };
   saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
@@ -950,10 +1013,28 @@ async function ensureTaskSession(record: WorkshopTaskRecord): Promise<void> {
         } catch {
           sessionId = null;
         }
+        if (builder.value?.agentId !== target.agentId) continue;
         if (!sessionId) {
+          const createTarget = builder.value;
+          if (!createTarget || createTarget.agentId !== target.agentId) continue;
+          // 真正发起创建前再读当前构造 Agent 的提示词，避免 listSessions 期间
+          // 模板热更新后仍把旧提示词带进新 session。
+          const builderSystemPrompt = createTarget.config?.system_prompt;
           try {
             const created = await queuedSessionCommand(() =>
-              observer.createSession(agentTarget, { name: sessionName }),
+              observer.createSession(
+                {
+                  projectId: createTarget.projectId,
+                  agentId: createTarget.agentId,
+                  agentName: createTarget.agentName,
+                },
+                {
+                  name: sessionName,
+                  ...(typeof builderSystemPrompt === "string"
+                    ? { systemPrompt: builderSystemPrompt }
+                    : {}),
+                },
+              ),
             );
             sessionId = sessionIdFromCreateResult(created);
           } catch {
@@ -1051,6 +1132,7 @@ async function startTask(kind?: WorkshopArtifactKind) {
     taskIndex.value = {
       version: 2,
       currentTaskId: taskIndex.value.currentTaskId,
+      currentTaskAt: taskIndex.value.currentTaskAt,
       tasks: { ...taskIndex.value.tasks, [closed.taskId]: closed },
     };
     saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
@@ -1068,7 +1150,7 @@ async function startTask(kind?: WorkshopArtifactKind) {
     now,
   });
   kindPending.value = !kind;
-  persistTask(next);
+  persistTask(next, { setCurrent: true });
   taskSnapshots();
   persistSnapshots();
   // 换任务清空编辑残留与上一任务的选中对象：不能把旧任务的文件或 Spec 视图带过来。
@@ -1084,6 +1166,10 @@ async function startTask(kind?: WorkshopArtifactKind) {
 }
 
 /** Spec 页给人看的部分：Skill 是文档，Operation 是字段表，Agent 模板保持原样。 */
+const unsupportedSpecKind = computed(() =>
+  derived.value.spec.status === "invalid" ? (derived.value.spec.unsupportedKind ?? "") : "",
+);
+const isUnsupportedSpecKind = computed(() => Boolean(unsupportedSpecKind.value));
 const specDoc = computed(() =>
   derived.value.spec.status === "valid"
     ? specDocument(derived.value.spec.value, derived.value.spec.kind)
@@ -1103,6 +1189,13 @@ const specKind = computed<WorkshopArtifactKind | null>(() => {
   const spec = derived.value.spec;
   return spec.status === "valid" ? spec.kind : null;
 });
+const specError = computed(() =>
+  isUnsupportedSpecKind.value
+    ? t("workshop.spec.unsupportedKind", { kind: unsupportedSpecKind.value })
+    : derived.value.spec.status === "invalid"
+      ? t("workshop.spec.invalid", { error: derived.value.spec.error })
+      : "",
+);
 
 /**
  * Spec 出来或被修改后，同步两样东西到任务记录：
@@ -1190,18 +1283,20 @@ function beginEditSpec() {
 
 async function saveSpecEdit() {
   const spec = derived.value.spec;
-  if (spec.status !== "valid") return;
+  const current = task.value;
+  if (spec.status !== "valid" || !current) return;
   try {
     // 只覆盖用户改了的字段，Spec 里其余内容原样保留。
     const next = applySpecEdits(spec.value, specForm.value);
     const compact = JSON.stringify(next, null, 2);
-    await sendWorkshopMessage(
+    const sent = await sendWorkshopMessage(
       `${t("workshop.messages.revisedSpec")}\n\n\`\`\`ghrah-spec\n${compact}\n\`\`\``,
+      current,
     );
-    // 发送成功才落快照、关表单：失败时用户的修改还在表单里，记录页也不会多一条
-    // 构造 Agent 从没收到过的「用户手改版」。
-    const snap = taskSnapshots();
-    snap?.specVersions.push({
+    if (!sent) return;
+    // 发送成功才落快照、关表单：快照和节点推进都绑定发起时的 taskId。
+    // 用户中途切走时只补旧任务自己的记录，不把新任务的数据或当前指针抢走。
+    snapshotsForTask(current.taskId).specVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `spec-${Date.now()}`,
       createdAt: new Date().toISOString(),
       source: "user",
@@ -1209,16 +1304,19 @@ async function saveSpecEdit() {
       valid: true,
     });
     persistSnapshots();
-    editingSpec.value = false;
-    // 保存即确认：构造侧把用户回传的 ghrah-spec 块当最终稿直接生成（SKILL.md 协议），
-    // 页面停在 Spec 页就是状态错位（2026-12-14 真机反馈）。推进到生成节点与构造进度对齐；
-    // 之后还想改走聊天自然语言，构造 Agent 会重起草。
-    if (task.value) {
-      persistTask(advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"));
+    const latest = taskIndex.value.tasks[current.taskId] ?? current;
+    patchTaskRecord(
+      current.taskId,
+      advanceTaskNode({ ...latest, specConfirmed: true }, "generation"),
+    );
+    if (task.value?.taskId === current.taskId) {
+      editingSpec.value = false;
       navigateToNode("generation");
     }
   } catch (error) {
-    specEditError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      specEditError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1228,17 +1326,24 @@ function cancelEditSpec() {
 }
 
 async function confirmSpec() {
-  if (derived.value.spec.status !== "valid" || !task.value) return;
+  const current = task.value;
+  if (derived.value.spec.status !== "valid" || !current) return;
+  if (isUnsupportedSpecKind.value) return;
   actionError.value = "";
   try {
-    await sendWorkshopMessage("\u786e\u8ba4 Spec");
-    persistTask({
-      ...advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"),
-      specConfirmed: true,
-    });
-    navigateToNode("generation");
+    const sent = await sendWorkshopMessage("\u786e\u8ba4 Spec", current);
+    if (!sent) return;
+    // 确认已经发给旧任务时，节点推进也记在旧任务上；只有还停在旧任务才搬动中间面板。
+    const latest = taskIndex.value.tasks[current.taskId] ?? current;
+    patchTaskRecord(
+      current.taskId,
+      advanceTaskNode({ ...latest, specConfirmed: true }, "generation"),
+    );
+    if (task.value?.taskId === current.taskId) navigateToNode("generation");
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1267,23 +1372,44 @@ watch(
 
 /** 文件内容加载：以选中 file 对象 + draftId 为前提；构造 Agent 再次写文件/打包后也重新读取。 */
 watch(
-  () => [selectedPath.value, derived.value.artifacts.draftId, latestFileWriteKey.value] as const,
-  async ([path, draftId]) => {
+  () =>
+    [
+      task.value?.taskId ?? "",
+      selectedPath.value,
+      derived.value.artifacts.draftId,
+      latestFileWriteKey.value,
+    ] as const,
+  async ([taskId, path, draftId]) => {
+    const generation = ++fileReadGeneration;
     fileError.value = "";
     if (!path || !draftId || task.value?.kind === "agent_template") {
       fileContent.value = "";
+      fileLoading.value = false;
       return;
     }
     // 正在手改时不用后台生成内容覆盖用户草稿；保存/取消后下次依赖变化仍会刷新。
-    if (editingFile.value) return;
+    if (editingFile.value) {
+      fileLoading.value = false;
+      return;
+    }
     fileLoading.value = true;
     try {
       const result = await readDraftFile(draftId, path);
-      if (selectedPath.value === path && !editingFile.value) fileContent.value = result.content;
+      if (
+        generation === fileReadGeneration &&
+        task.value?.taskId === taskId &&
+        selectedPath.value === path &&
+        derived.value.artifacts.draftId === draftId &&
+        !editingFile.value
+      ) {
+        fileContent.value = result.content;
+      }
     } catch (error) {
-      fileError.value = error instanceof Error ? error.message : String(error);
+      if (generation === fileReadGeneration && task.value?.taskId === taskId) {
+        fileError.value = error instanceof Error ? error.message : String(error);
+      }
     } finally {
-      fileLoading.value = false;
+      if (generation === fileReadGeneration) fileLoading.value = false;
     }
   },
   { immediate: true },
@@ -1316,11 +1442,16 @@ watch(
     for (const path of files) {
       try {
         const result = await readDraftFile(draftId, path);
-        // 异步读完可能已经换了任务，不再写回。
-        if (task.value?.taskId !== currentTask.taskId) return;
-        const snap = taskSnapshots();
-        const latest = snap?.fileVersions.filter((item) => item.path === path).at(-1);
-        if (snap && latest?.content !== result.content) {
+        // 异步读完可能已经换了任务或草稿，不再写回。
+        if (
+          task.value?.taskId !== currentTask.taskId ||
+          derived.value.artifacts.draftId !== draftId
+        ) {
+          return;
+        }
+        const snap = snapshotsForTask(currentTask.taskId);
+        const latest = snap.fileVersions.filter((item) => item.path === path).at(-1);
+        if (latest?.content !== result.content) {
           snap.fileVersions.push({
             id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
             path,
@@ -1339,31 +1470,48 @@ watch(
 );
 
 async function saveFileEdit() {
-  if (!task.value || !selectedPath.value || !derived.value.artifacts.draftId) return;
+  const current = task.value;
+  const path = selectedPath.value;
+  const draftId = derived.value.artifacts.draftId;
+  if (!current || !path || !draftId) return;
+  const content = fileDraft.value;
+  const invalidateAfterNodeId = latestNodeId.value;
   try {
-    await writeDraftFile(derived.value.artifacts.draftId, selectedPath.value, fileDraft.value);
-    taskSnapshots()?.fileVersions.push({
+    await writeDraftFile(draftId, path, content);
+    snapshotsForTask(current.taskId).fileVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
-      path: selectedPath.value,
+      path,
       createdAt: new Date().toISOString(),
       source: "user",
-      content: fileDraft.value,
+      content,
     });
     persistSnapshots();
-    fileContent.value = fileDraft.value;
+    patchTaskRecord(current.taskId, { invalidateAfterNodeId });
+    if (task.value?.taskId !== current.taskId) {
+      // 文件已经按旧任务的 draft 写进去了，但通知消息不能再发：此刻发送会激活
+      // 新任务 session，反而把「我改了旧任务文件」说成新任务的输入。用户回到
+      // 旧任务后仍可显式要求重校验。
+      return;
+    }
+    fileContent.value = content;
     editingFile.value = false;
-    persistTask({ ...task.value, invalidateAfterNodeId: latestNodeId.value });
-    await sendWorkshopMessage(t("workshop.messages.fileEdited", { path: selectedPath.value }));
+    await sendWorkshopMessage(t("workshop.messages.fileEdited", { path }), current);
   } catch (error) {
-    fileError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      fileError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
 async function requestRevalidation() {
+  const current = task.value;
+  if (!current) return;
   try {
-    await sendWorkshopMessage(t("workshop.messages.revalidate"));
+    await sendWorkshopMessage(t("workshop.messages.revalidate"), current);
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1402,11 +1550,12 @@ const awaitedInstallDraftId = ref<string | null>(null);
 const autoApproveTemplateSteps = ref({ save: false, instantiate: false });
 
 async function confirmReviewAction() {
-  if (!task.value) return;
+  const current = task.value;
+  if (!current) return;
   actionError.value = "";
   agentNameError.value = "";
   try {
-    if (task.value.kind === "agent_template") {
+    if (current.kind === "agent_template") {
       if (!agentName.value.trim()) {
         // 报错就近：名字输入框旁显示并聚焦，不再只挤在页面顶部（真机上根本找不到输入框）。
         agentNameError.value = t("workshop.errors.agentNameRequired");
@@ -1414,26 +1563,30 @@ async function confirmReviewAction() {
         return;
       }
       autoApproveTemplateSteps.value = { save: true, instantiate: true };
-      await sendWorkshopMessage(t("workshop.messages.confirmSave"));
+      const sent = await sendWorkshopMessage(t("workshop.messages.confirmSave"), current);
+      if (!sent) return;
     } else {
       const draftId = derived.value.artifacts.draftId;
       // 先记下要等的草稿再发消息：构造 Agent 可能在消息回执返回前就触发审批。
       if (draftId) awaitedInstallDraftId.value = draftId;
-      await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5");
+      const sent = await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5", current);
+      if (!sent) return;
     }
     // 模板链路把最终采用的名字写进任务记录：刷新后「确认创建」自动补发仍用同一个名字。
-    const confirmedName = task.value.kind === "agent_template" ? agentName.value.trim() : null;
-    persistTask({
-      ...task.value,
+    // 用户中途切任务时也只补发起任务自己的记录，不抢当前指针。
+    const confirmedName = current.kind === "agent_template" ? agentName.value.trim() : null;
+    patchTaskRecord(current.taskId, {
       reviewActionRequested: true,
       ...(confirmedName ? { agentName: confirmedName } : {}),
     });
   } catch (error) {
-    awaitedInstallDraftId.value = null;
-    // 发送失败 = 用户那次「确认」没生效，one-shot 代批旗标一并复位：
-    // 否则日后构造 Agent 的任何保存/创建审批会被页面在用户没点过确认的情况下静默代批。
-    autoApproveTemplateSteps.value = { save: false, instantiate: false };
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      awaitedInstallDraftId.value = null;
+      // 发送失败 = 用户那次「确认」没生效，one-shot 代批旗标一并复位：
+      // 否则日后构造 Agent 的任何保存/创建审批会被页面在用户没点过确认的情况下静默代批。
+      autoApproveTemplateSteps.value = { save: false, instantiate: false };
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1485,20 +1638,27 @@ watch(
 
 /** 发「确认创建」：停止点协议靠前缀咬合，名字只能后缀拼接；Builder 按它填 instantiate 的 name。 */
 async function sendCreateConfirmation() {
+  const current = task.value;
   createConfirmationSent.value = true;
   const createdName = agentName.value.trim();
   // 用的是哪个名字就持久化哪个：用户点了「保存并创建」之后又改名的，
   // 刷新后自动补发要用这条真正发出去的名字，不是点按钮那一刻的旧名。
-  if (task.value && createdName && task.value.agentName !== createdName) {
-    persistTask({ ...task.value, agentName: createdName });
+  if (current && createdName && current.agentName !== createdName) {
+    patchTaskRecord(current.taskId, { agentName: createdName });
   }
   const confirmMessage = createdName
     ? `\u786e\u8ba4\u521b\u5efa\u3002\u65b0 Agent \u540d\u5b57\u53eb\u300c${createdName}\u300d\u3002`
     : "\u786e\u8ba4\u521b\u5efa";
-  await sendWorkshopMessage(confirmMessage).catch((error: unknown) => {
-    createConfirmationSent.value = false;
-    actionError.value = error instanceof Error ? error.message : String(error);
-  });
+  await sendWorkshopMessage(confirmMessage, current)
+    .then((sent) => {
+      if (!sent && task.value?.taskId === current?.taskId) createConfirmationSent.value = false;
+    })
+    .catch((error: unknown) => {
+      if (task.value?.taskId === current?.taskId) {
+        createConfirmationSent.value = false;
+        actionError.value = error instanceof Error ? error.message : String(error);
+      }
+    });
 }
 
 /** 构造 Agent 当前有没有挂起的保存/创建审批（按能力后缀精确匹配，与 matchedTemplateApproval 同规则）。 */
@@ -1641,16 +1801,26 @@ watch(
  * 进入先鲜查项目 Agent 列表——确认不在就清掉记录重建；查不到（网络错误等
  * 不确定情况）按仍有效处理，避免抖动网络下重复建 Agent。
  */
-const testAgentCreating = ref(false);
+const testAgentsCreating = ref<Set<string>>(new Set());
+const testAgentCreating = computed(() =>
+  task.value ? testAgentsCreating.value.has(task.value.taskId) : false,
+);
 
-function testAgentBaseName(): string {
+function markTestAgentCreating(taskId: string, creating: boolean) {
+  const next = new Set(testAgentsCreating.value);
+  if (creating) next.add(taskId);
+  else next.delete(taskId);
+  testAgentsCreating.value = next;
+}
+
+function testAgentBaseName(record: WorkshopTaskRecord | null = task.value): string {
   const member = artifactMemberRecords()[0]?.member ?? "";
   const key = (member.split(".").pop() ?? "")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   if (key) return `test-${key}`.slice(0, 48);
-  return `test-${(task.value?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
+  return `test-${(record?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
 }
 
 /** 鲜查项目 Agent 列表确认测试 Agent 是否仍在：true 在 / false 确认不在 / null 查不准。 */
@@ -1663,24 +1833,28 @@ async function testAgentExists(agentId: string): Promise<boolean | null> {
 async function ensureTestAgent() {
   const record = task.value;
   if (!record || record.kind === "agent_template") return;
-  if (testAgentCreating.value) return;
+  if (testAgentsCreating.value.has(record.taskId)) return;
   const client = observer.client.value;
   if (!client) return;
-  if (record.testAgent?.agentId) {
-    const exists = await testAgentExists(record.testAgent.agentId);
-    if (exists !== false) return;
-    // 确认已被删除/实例已重置：清掉 stale 记录后走创建。
-    persistTask({ ...record, testAgent: null });
-  }
-  testAgentCreating.value = true;
+  const draftIdAtStart = derived.value.artifacts.draftId;
+  const base = testAgentBaseName(record);
+  const reportError = (message: string) => {
+    if (task.value?.taskId === record.taskId) testingError.value = message;
+  };
+  markTestAgentCreating(record.taskId, true);
   try {
+    if (record.testAgent?.agentId) {
+      const exists = await testAgentExists(record.testAgent.agentId);
+      if (exists !== false) return;
+      // 确认已被删除/实例已重置：只清本任务这一个字段，不能用开始时的整份旧记录回写。
+      patchTaskRecord(record.taskId, { testAgent: null });
+    }
     const list = await agentTemplatesApi().list({ namespace: "ghrah", name: "ability_tester" });
     const tpl = list.templates.find((item) => item.is_latest) ?? list.templates[0];
     if (!tpl) {
-      testingError.value = t("workshop.testing.noTestTemplate");
+      reportError(t("workshop.testing.noTestTemplate"));
       return;
     }
-    const base = testAgentBaseName();
     const existing = new Set(
       agents.agentsForProject(props.projectId).map((agent) => agent.agentName),
     );
@@ -1693,9 +1867,11 @@ async function ensureTestAgent() {
       revision: tpl.revision,
     });
     if (!created?.success) {
-      testingError.value = t("workshop.testing.createAgentFailed", {
-        detail: created?.error ?? t("workshop.testing.notRun.noReceipt"),
-      });
+      reportError(
+        t("workshop.testing.createAgentFailed", {
+          detail: created?.error ?? t("workshop.testing.notRun.noReceipt"),
+        }),
+      );
       return;
     }
     // 创建回执不直接给 agent_id：按名字从项目 agents 里认领（创建后即刻可查）。
@@ -1708,14 +1884,16 @@ async function ensureTestAgent() {
       if (!found) await sleep(500);
     }
     if (!found) {
-      testingError.value = t("workshop.testing.createAgentFailed", {
-        detail: t("workshop.testing.createAgentNotVisible"),
-      });
+      reportError(
+        t("workshop.testing.createAgentFailed", {
+          detail: t("workshop.testing.createAgentNotVisible"),
+        }),
+      );
       return;
     }
     // 登记被测对象到草稿：构造 Agent 的 read_trace 不填 agent_id 时由宿主
     // 代填这里记录的测试 Agent——不依赖浏览器，构造 Agent 不用猜名字。
-    const draftId = derived.value.artifacts.draftId;
+    const draftId = draftIdAtStart;
     if (draftId) {
       try {
         await registerTestTarget(draftId, {
@@ -1727,13 +1905,15 @@ async function ensureTestAgent() {
         console.warn("workshop: register test target failed", error);
       }
     }
-    persistTask({ ...record, testAgent: found });
+    patchTaskRecord(record.taskId, { testAgent: found });
   } catch (error) {
-    testingError.value = t("workshop.testing.createAgentFailed", {
-      detail: error instanceof Error ? error.message : String(error),
-    });
+    reportError(
+      t("workshop.testing.createAgentFailed", {
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
   } finally {
-    testAgentCreating.value = false;
+    markTestAgentCreating(record.taskId, false);
   }
 }
 
@@ -1845,26 +2025,39 @@ function packageOfMember(member: string): string {
  * 取自本页面自己的挂载回执快照——同一测试 Agent 的挂载本来就由这里发起，
  * 它是唯一覆盖主路径的数据源（实体快照不暴露成员版本）。
  */
-async function prepareTestEnv() {
-  if (prepareEnvBusy.value) return;
+async function prepareTestEnv(): Promise<AgentTarget | null> {
+  if (prepareEnvBusy.value) return null;
+  const current = task.value;
+  if (!current) return null;
   const members = artifactMemberRecords();
+  const initialTarget = testTarget.value;
+  const envMountsAtStart = [...envMounts.value];
+  const eventsAtStart = [...derived.value.events];
   if (members.length === 0) {
     actionError.value = t("workshop.testing.envNoMembers");
-    return;
+    return null;
   }
   // 自愈（用户 2026-12-17 决定）：没有测试 Agent、或记录里的已被删除时，
   // 先补建再挂载——不再出现「点了没反应」。ensureTestAgent 幂等且含 stale
   // 校验；创建失败时具体原因已写进 testingError，这里只兜底一句。
   await ensureTestAgent();
-  const target = testTarget.value;
+  // 挂载可能跨越用户切任务：目标必须仍属于发起任务。优先读发起任务记录里
+  // ensure 刚补建好的 per-task Agent；模板链路或补建失败才退回开始时的目标。
+  const latestRecord = taskIndex.value.tasks[current.taskId] ?? current;
+  const perTask = latestRecord.testAgent;
+  const target = perTask?.agentId
+    ? { projectId: props.projectId, agentId: perTask.agentId, agentName: perTask.agentName }
+    : initialTarget;
   if (!target) {
-    if (!testingError.value) actionError.value = t("workshop.testing.envNoTestAgent");
-    return;
+    if (!testingError.value && task.value?.taskId === current.taskId) {
+      actionError.value = t("workshop.testing.envNoTestAgent");
+    }
+    return null;
   }
   const client = observer.client.value;
   if (!client) {
-    actionError.value = t("workshop.errors.noRoom");
-    return;
+    if (task.value?.taskId === current.taskId) actionError.value = t("workshop.errors.noRoom");
+    return null;
   }
   prepareEnvBusy.value = true;
   actionError.value = "";
@@ -1892,10 +2085,10 @@ async function prepareTestEnv() {
       set.add(version);
       candidateVersions.set(member, set);
     };
-    for (const mount of envMounts.value) {
+    for (const mount of envMountsAtStart) {
       if (mount.agentId === target.agentId) noteVersion(mount.member, mount.version);
     }
-    for (const event of derived.value.events) {
+    for (const event of eventsAtStart) {
       const records = (event.data as { member_records?: unknown }).member_records;
       if (!Array.isArray(records)) continue;
       for (const record of records) {
@@ -1951,21 +2144,30 @@ async function prepareTestEnv() {
     }
     // 按 member 去重写入快照：同成员的旧记录被本次覆盖，刷新页面后状态还在。
     // 被卸载的旧版本记录一并清除，否则刷新后快照还声称旧版本挂着。
-    const snap = taskSnapshots();
-    if (snap) {
-      const rest = snap.envMounts.filter(
-        (old) =>
-          !results.some((item) => item.member === old.member) &&
-          !unmountedKeys.has(`${old.member}@${old.version}`),
-      );
-      snap.envMounts = [...rest, ...results];
-      persistSnapshots();
-    }
-    if (failures.length > 0) {
+    const snap = snapshotsForTask(current.taskId);
+    const rest = snap.envMounts.filter(
+      (old) =>
+        !results.some((item) => item.member === old.member) &&
+        !unmountedKeys.has(`${old.member}@${old.version}`),
+    );
+    snap.envMounts = [...rest, ...results];
+    persistSnapshots();
+    if (failures.length > 0 && task.value?.taskId === current.taskId) {
       actionError.value = t("workshop.testing.envMountFailed", {
         detail: failures.join("; "),
       });
     }
+    const ok = new Set(["mounted", "already_mounted", "mounted_unbound"]);
+    const ready = members.every((item) =>
+      results.some(
+        (receipt) =>
+          receipt.member === item.member &&
+          receipt.version === item.version &&
+          receipt.error === "" &&
+          ok.has(receipt.status),
+      ),
+    );
+    return ready ? target : null;
   } finally {
     prepareEnvBusy.value = false;
   }
@@ -2018,7 +2220,8 @@ function removeCase(id: string) {
 async function uploadCases(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file) return;
+  const current = task.value;
+  if (!file || !current) return;
   const text = await file.text();
   const parsed = parseTestCasesFile(text);
   const imported: WorkshopTestCase[] = parsed.cases.map((item) => ({
@@ -2026,7 +2229,19 @@ async function uploadCases(event: Event) {
     id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
     origin: "upload",
   }));
-  cases.value = [...cases.value, ...imported];
+  if (task.value?.taskId === current.taskId) {
+    cases.value = [...cases.value, ...imported];
+  } else if (imported.length > 0) {
+    // 文件读取可能跨越切任务：上传动作属于发起任务，不能把用例倒进新任务。
+    const snap = snapshotsForTask(current.taskId);
+    const book = snap.caseBook;
+    snap.caseBook = {
+      cases: [...(book?.cases ?? []), ...imported],
+      suppressedContents: book?.suppressedContents ?? [],
+      updatedAt: new Date().toISOString(),
+    };
+    persistSnapshots();
+  }
   const reasons = parsed.errors.map((error) => {
     switch (error.code) {
       case "row-empty":
@@ -2038,7 +2253,9 @@ async function uploadCases(event: Event) {
     }
   });
   // 读出了用例就只报具体哪几条有问题；一条都没读出来才说文件读不懂。
-  testingError.value = imported.length ? reasons.join("; ") : (reasons[0] ?? "");
+  if (task.value?.taskId === current.taskId) {
+    testingError.value = imported.length ? reasons.join("; ") : (reasons[0] ?? "");
+  }
   input.value = "";
 }
 
@@ -2135,18 +2352,18 @@ const CASE_POLL_BUDGET_MS = 120_000;
  * 一条用例这次没跑成的原因。页面不判通过或失败（那是用户的结论），这里只记
  * 「页面自己没把这条跑起来」的客观情况：发送失败、找不到对应的执行过程、超时。
  */
-function noteCaseNotRun(item: WorkshopTestCase, reason: string) {
-  testingError.value = `${item.id}：${reason}`;
+function noteCaseNotRun(item: WorkshopTestCase, reason: string, ownerTaskId: string) {
+  if (task.value?.taskId === ownerTaskId) {
+    testingError.value = `${item.id}：${reason}`;
+  }
 }
 
 /** 每跑完一轮就把当轮的用例和各自对应的轮次追加进 testRounds 快照，刷新页面不丢。 */
-function appendTestRoundSnapshot() {
-  if (!task.value) return;
-  const ran = cases.value.some((item) => item.turnId);
+function appendTestRoundSnapshot(taskId: string, roundCases: readonly WorkshopTestCase[]) {
+  const ran = roundCases.some((item) => item.turnId);
   if (!ran) return;
-  const serialized = JSON.parse(JSON.stringify(cases.value)) as WorkshopTestCase[];
-  const snap = taskSnapshots();
-  if (!snap) return;
+  const serialized = JSON.parse(JSON.stringify(roundCases)) as WorkshopTestCase[];
+  const snap = snapshotsForTask(taskId);
   const last = snap.testRounds.at(-1);
   if (last && JSON.stringify(last.cases) === JSON.stringify(serialized)) return;
   snap.testRounds.push({
@@ -2172,6 +2389,7 @@ async function runOneCase(
   target: AgentTarget,
   item: WorkshopTestCase,
   consumedTurnIds: Set<string>,
+  ownerTaskId: string,
 ) {
   // 每次重跑都先清掉上一轮的轮次：没跑成就不该还指着旧的执行过程。
   item.turnId = undefined;
@@ -2186,6 +2404,7 @@ async function runOneCase(
       t("workshop.testing.notRun.baseline", {
         detail: error instanceof Error ? error.message : String(error),
       }),
+      ownerTaskId,
     );
     return;
   }
@@ -2194,7 +2413,7 @@ async function runOneCase(
   //    轮次可能已在服务端正常执行，继续走归属核验，核验不上再报。
   let sendInconclusive = false;
   if (!roomId.value) {
-    noteCaseNotRun(item, t("workshop.errors.noRoom"));
+    noteCaseNotRun(item, t("workshop.errors.noRoom"), ownerTaskId);
     return;
   }
   try {
@@ -2213,6 +2432,7 @@ async function runOneCase(
         t("workshop.testing.notRun.sendFailed", {
           detail: sent?.error ?? t("workshop.testing.notRun.noReceipt"),
         }),
+        ownerTaskId,
       );
       return;
     }
@@ -2257,6 +2477,7 @@ async function runOneCase(
       sendInconclusive
         ? t("workshop.testing.notRun.notFoundInconclusive")
         : t("workshop.testing.notRun.notFound"),
+      ownerTaskId,
     );
     return;
   }
@@ -2271,48 +2492,55 @@ async function runOneCase(
   }
   item.turnId = attributedTurnId;
   try {
-    turnDetails.value = { ...turnDetails.value, [item.id]: detail };
-    selectedCaseId.value = item.id;
-    // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
-    selectedArtifactId.value = "testing:trace";
-    artifactUserPicked.value = true;
+    if (task.value?.taskId === ownerTaskId) {
+      turnDetails.value = { ...turnDetails.value, [item.id]: detail };
+      selectedCaseId.value = item.id;
+      // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
+      selectedArtifactId.value = "testing:trace";
+      artifactUserPicked.value = true;
+    }
   } catch {
     // 轮次已记下，右栏读不到详情时仍可重试。
   }
 }
 
 async function runTests() {
-  const target = testTarget.value;
-  if (!target || testingBusy.value) return;
+  const current = task.value;
+  if (!current || testingBusy.value) return;
+  const roundCases = cases.value;
   testingError.value = "";
-  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。未就绪时自动先准备一次：
-  // 用户改完产物升版后不该被要求记得多点一个按钮；准备失败则宁可不跑也不测错的。
-  if (!envReady.value) {
-    await prepareTestEnv();
-    if (!envReady.value) {
+  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。准备是否成功用本次调用的
+  // 返回值判断：用户中途切走时，不能拿新任务的 envReady 误杀/误放行旧任务这一轮。
+  const target = envReady.value ? testTarget.value : await prepareTestEnv();
+  if (!target) {
+    if (task.value?.taskId === current.taskId) {
       testingError.value = t("workshop.testing.envBlockedRun");
-      return;
     }
+    return;
   }
   testingBusy.value = true;
   // 右栏视角切到被测 Agent：测试问答以它为收件人，而聚焦过滤下构造视角里它们不可见——
   // 用户点了「运行」就是要看测试过程，不该让右栏看起来什么都没发生。
   // 发送目标随视角一起切合乎测试工作流语义；用户想跟构造说话可随时切回。
-  if (target.agentId) chatTargets.value = [target.agentId];
+  if (task.value?.taskId === current.taskId) chatTargets.value = [target.agentId];
   // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
   const consumedTurnIds = new Set<string>();
   try {
-    for (const item of cases.value) {
+    for (const item of roundCases) {
       if (!item.content.trim()) continue;
       try {
-        await runOneCase(target, item, consumedTurnIds);
+        await runOneCase(target, item, consumedTurnIds, current.taskId);
       } catch (error) {
-        noteCaseNotRun(item, error instanceof Error ? error.message : String(error));
+        noteCaseNotRun(
+          item,
+          error instanceof Error ? error.message : String(error),
+          current.taskId,
+        );
       }
     }
   } finally {
     testingBusy.value = false;
-    appendTestRoundSnapshot();
+    appendTestRoundSnapshot(current.taskId, roundCases);
   }
 }
 
@@ -2337,14 +2565,22 @@ const selectedTurnDetail = computed(() =>
  */
 const latestTurnDetail = ref<TurnDetailView | null>(null);
 let tracePollTimer: ReturnType<typeof setInterval> | null = null;
-let tracePollInFlight = false;
+let tracePollKey = "";
 
 async function pollLatestTurn() {
   const target = testTarget.value;
-  if (!target || tracePollInFlight) return;
-  tracePollInFlight = true;
+  const ownerTaskId = task.value?.taskId ?? null;
+  if (!target || !ownerTaskId) return;
+  const pollKey = `${ownerTaskId}:${target.projectId}:${target.agentId}`;
+  if (tracePollKey === pollKey) return;
+  const stillCurrent = () =>
+    task.value?.taskId === ownerTaskId &&
+    testTarget.value?.projectId === target.projectId &&
+    testTarget.value?.agentId === target.agentId;
+  tracePollKey = pollKey;
   try {
     const page = await listAgentTurns(target.projectId, target.agentId, 1);
+    if (!stillCurrent()) return;
     const latest = page.items[0];
     if (!latest) {
       latestTurnDetail.value = null;
@@ -2358,15 +2594,12 @@ async function pollLatestTurn() {
       isTerminalTurnStatus(current.turn.status)
     )
       return;
-    latestTurnDetail.value = await readAgentTurnDetail(
-      target.projectId,
-      target.agentId,
-      latest.turn_id,
-    );
+    const detail = await readAgentTurnDetail(target.projectId, target.agentId, latest.turn_id);
+    if (stillCurrent()) latestTurnDetail.value = detail;
   } catch {
     // 单次轮询失败静默：被测 Agent 可能还没跑过任何轮次，下一轮再试。
   } finally {
-    tracePollInFlight = false;
+    if (tracePollKey === pollKey) tracePollKey = "";
   }
 }
 
@@ -2383,8 +2616,12 @@ function stopTracePolling() {
 }
 
 watch(
-  () => [viewNode.value, testTarget.value?.agentId ?? null] as const,
-  ([node, agentId]) => {
+  () => [task.value?.taskId ?? null, viewNode.value, testTarget.value?.agentId ?? null] as const,
+  ([taskId, node, agentId], previous) => {
+    if (previous && previous[0] !== taskId) {
+      latestTurnDetail.value = null;
+      stopTracePolling();
+    }
     if (node === "testing" && agentId) startTracePolling();
     else stopTracePolling();
   },
@@ -2426,8 +2663,9 @@ function stepPinnedCase(direction: -1 | 1) {
   selectedCaseId.value = list[next].id;
 }
 watch(
-  () => [selectedCaseId.value, selectedCase.value?.turnId],
+  () => [task.value?.taskId ?? null, selectedCaseId.value, selectedCase.value?.turnId],
   async () => {
+    const taskId = task.value?.taskId ?? null;
     const item = selectedCase.value;
     const target = testTarget.value;
     const turnId = item?.turnId;
@@ -2435,7 +2673,9 @@ watch(
     try {
       const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
       // 异步读完可能已经换了选中项；只在仍是这条时写回。
-      if (selectedCaseId.value === item.id) turnDetails.value[item.id] = detail;
+      if (task.value?.taskId === taskId && selectedCaseId.value === item.id) {
+        turnDetails.value[item.id] = detail;
+      }
     } catch {
       // 读不到就让右栏显示「没有执行过程」，不弹错。
     }
@@ -2509,7 +2749,7 @@ function finishTesting() {
   }
   // runTests 每轮已追加快照；这里兜底（用户跑完后又手改了用例）。
   // appendTestRoundSnapshot 按内容去重，不会重复记录同一轮。
-  appendTestRoundSnapshot();
+  appendTestRoundSnapshot(task.value.taskId, cases.value);
   persistTask(advanceTaskNode({ ...task.value, testingFinished: true }, "delivery"));
   navigateToNode("delivery");
 }
@@ -2569,14 +2809,17 @@ const exportTarget = computed(() => {
 
 async function downloadExport() {
   const target = exportTarget.value;
-  if (!target || !task.value || downloadBusy.value) return;
+  const current = task.value;
+  if (!target || !current || downloadBusy.value) return;
   downloadBusy.value = true;
   actionError.value = "";
   try {
     await downloadWorkshopExport(target.path, target.filename);
-    persistTask({ ...task.value, packageDownloaded: true });
+    patchTaskRecord(current.taskId, { packageDownloaded: true });
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   } finally {
     downloadBusy.value = false;
   }
@@ -2756,7 +2999,7 @@ const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
   const key = viewNode.value;
   if (key === "requirements") return derived.value.spec.status !== "none";
-  if (key === "spec") return derived.value.spec.status === "valid";
+  if (key === "spec") return derived.value.spec.status === "valid" && !isUnsupportedSpecKind.value;
   if (key === "generation") return derived.value.validation.passed;
   if (key === "review") return !hitlWaiting.value;
   if (key === "testing") return testingComplete.value;
@@ -2867,11 +3110,15 @@ function openRecord(taskId: string) {
   taskIndex.value = {
     version: 2,
     currentTaskId: record.taskId,
+    currentTaskAt: new Date().toISOString(),
     tasks: { ...taskIndex.value.tasks, [record.taskId]: next },
   };
   saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
   task.value = next;
   resetTaskEditingState();
+  awaitedInstallDraftId.value = null;
+  autoApproveTemplateSteps.value = { save: false, instantiate: false };
+  createConfirmationSent.value = false;
   navigateToNode(next.currentNode);
   if (next.sessionName && !next.sessionId) void ensureTaskSession(next);
   void activateTaskSession(next);
@@ -3198,7 +3445,7 @@ onMounted(async () => {
                   </p>
                   <template v-else-if="derived.spec.status === 'invalid'">
                     <p class="workshop-error" role="alert">
-                      {{ t("workshop.spec.invalid", { error: derived.spec.error }) }}
+                      {{ specError }}
                     </p>
                     <pre>{{ derived.spec.raw }}</pre>
                   </template>
@@ -3744,6 +3991,7 @@ onMounted(async () => {
               <button
                 type="button"
                 class="workshop-record-resume"
+                :data-task-id="row.task.taskId"
                 @click="openRecord(row.task.taskId)"
               >
                 <span class="workshop-record-main">

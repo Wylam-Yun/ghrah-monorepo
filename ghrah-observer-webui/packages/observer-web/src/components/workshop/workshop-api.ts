@@ -183,14 +183,16 @@ export async function readWorkshopDocuments(projectId: string): Promise<{
   );
 }
 
-/** 工坊记录服务端存储：全量替换一个文档（opaque payload）。 */
+/** 工坊记录服务端存储：带版本替换一个文档（opaque payload）。 */
 export async function writeWorkshopDocument(
   projectId: string,
   docKey: string,
   payload: unknown,
-): Promise<void> {
-  await workshopHttpClient().put(
+  expectedUpdatedAt: string | null,
+): Promise<string> {
+  const receipt = await workshopHttpClient().put<{ updated_at: string }>(
     `/api/v1/workshop-store/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(docKey)}`,
-    { payload },
+    { payload, expected_updated_at: expectedUpdatedAt },
   );
+  return receipt.updated_at;
 }

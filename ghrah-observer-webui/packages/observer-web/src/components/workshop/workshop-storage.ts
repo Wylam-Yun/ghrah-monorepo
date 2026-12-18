@@ -43,6 +43,8 @@ export interface WorkshopTaskRecord {
 export interface WorkshopTaskIndex {
   version: 2;
   currentTaskId: string | null;
+  /** 当前任务指针最近一次由用户显式切换的时间；普通任务更新绝不能刷新它。 */
+  currentTaskAt: string | null;
   tasks: Record<string, WorkshopTaskRecord>;
 }
 
@@ -190,7 +192,12 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
   };
 }
 
-const emptyTaskIndex = (): WorkshopTaskIndex => ({ version: 2, currentTaskId: null, tasks: {} });
+const emptyTaskIndex = (): WorkshopTaskIndex => ({
+  version: 2,
+  currentTaskId: null,
+  currentTaskAt: null,
+  tasks: {},
+});
 
 function parseTaskIndex(value: unknown, projectId: string): WorkshopTaskIndex {
   const index = emptyTaskIndex();
@@ -205,6 +212,8 @@ function parseTaskIndex(value: unknown, projectId: string): WorkshopTaskIndex {
   }
   const current = typeof row.currentTaskId === "string" ? row.currentTaskId : null;
   index.currentTaskId = current !== null && index.tasks[current] ? current : null;
+  index.currentTaskAt =
+    index.currentTaskId && typeof row.currentTaskAt === "string" ? row.currentTaskAt : null;
   return index;
 }
 
@@ -343,11 +352,14 @@ export function upsertWorkshopTask(
   projectId: string,
   index: WorkshopTaskIndex,
   task: WorkshopTaskRecord,
+  options: { setCurrent: boolean } = { setCurrent: true },
 ): WorkshopTaskIndex {
+  const now = new Date().toISOString();
   const next: WorkshopTaskIndex = {
     version: 2,
-    currentTaskId: task.taskId,
-    tasks: { ...index.tasks, [task.taskId]: { ...task, updatedAt: new Date().toISOString() } },
+    currentTaskId: options.setCurrent ? task.taskId : index.currentTaskId,
+    currentTaskAt: options.setCurrent ? now : (index.currentTaskAt ?? null),
+    tasks: { ...index.tasks, [task.taskId]: { ...task, updatedAt: now } },
   };
   saveWorkshopTasks(storage, projectId, next);
   return next;
@@ -465,7 +477,12 @@ export interface WorkshopStoreIO {
   readDocuments(
     projectId: string,
   ): Promise<{ documents: Record<string, { payload: unknown; updated_at: string }> }>;
-  writeDocument(projectId: string, docKey: string, payload: unknown): Promise<unknown>;
+  writeDocument(
+    projectId: string,
+    docKey: string,
+    payload: unknown,
+    expectedUpdatedAt: string | null,
+  ): Promise<string>;
 }
 
 type WorkshopDocKey = "tasks" | "snapshots";
@@ -475,6 +492,7 @@ interface ProjectStoreState {
   hydrated: boolean;
   mirrorTasks: WorkshopTaskIndex | null;
   mirrorSnapshots: WorkshopSnapshotMap | null;
+  docVersions: Partial<Record<WorkshopDocKey, string>>;
   pushTimers: Partial<Record<WorkshopDocKey, ReturnType<typeof setTimeout>>>;
   pushChains: Partial<Record<WorkshopDocKey, Promise<void>>>;
 }
@@ -492,6 +510,7 @@ function stateFor(projectId: string): ProjectStoreState {
       hydrated: false,
       mirrorTasks: null,
       mirrorSnapshots: null,
+      docVersions: {},
       pushTimers: {},
       pushChains: {},
     };
@@ -515,7 +534,8 @@ export function workshopStoreHydrated(projectId: string): boolean {
 }
 
 /** 逐任务合并：服务端与本地各是一份索引，按 updatedAt 取新的一方；
- *  只在一边出现的任务直接保留。currentTaskId 优先服务端，本地独有则用本地的。 */
+ *  只在一边出现的任务直接保留。当前任务指针有独立切换时间戳：谁是最新的
+ *  显式切换谁赢；缺失时间戳的旧数据没有证据能力，不能把已证实的切换盖掉。 */
 function mergeTaskIndexes(server: WorkshopTaskIndex, local: WorkshopTaskIndex): WorkshopTaskIndex {
   const tasks: Record<string, WorkshopTaskRecord> = { ...server.tasks };
   for (const [taskId, localTask] of Object.entries(local.tasks)) {
@@ -524,22 +544,242 @@ function mergeTaskIndexes(server: WorkshopTaskIndex, local: WorkshopTaskIndex): 
       tasks[taskId] = localTask;
     }
   }
-  const currentTaskId =
-    server.currentTaskId && tasks[server.currentTaskId]
-      ? server.currentTaskId
-      : local.currentTaskId && tasks[local.currentTaskId]
-        ? local.currentTaskId
-        : server.currentTaskId;
-  return { version: 2, currentTaskId, tasks };
+  const candidate = (index: WorkshopTaskIndex) =>
+    index.currentTaskId && tasks[index.currentTaskId]
+      ? { id: index.currentTaskId, at: index.currentTaskAt ?? null }
+      : null;
+  const serverCurrent = candidate(server);
+  const localCurrent = candidate(local);
+  const time = (value: string | null) => {
+    if (!value) return null;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  let current = serverCurrent ?? localCurrent;
+  if (serverCurrent && localCurrent) {
+    const serverTime = time(serverCurrent.at);
+    const localTime = time(localCurrent.at);
+    if (serverTime === null && localTime !== null) current = localCurrent;
+    else if (serverTime !== null && localTime !== null && localTime > serverTime) {
+      current = localCurrent;
+    }
+  }
+  return {
+    version: 2,
+    currentTaskId: current?.id ?? null,
+    currentTaskAt: current?.at ?? null,
+    tasks,
+  };
 }
 
-/** 快照按 taskId 合并：快照内部没有时间戳，同任务冲突时服务端为准。 */
+function mergeUniqueByKey<T>(
+  server: readonly T[],
+  local: readonly T[],
+  keyOf: (item: T) => string,
+  timeOf?: (item: T) => string,
+): T[] {
+  const out = new Map<string, T>();
+  for (const item of [...server, ...local]) {
+    const key = keyOf(item);
+    if (!out.has(key)) out.set(key, item);
+  }
+  const values = [...out.values()];
+  if (timeOf) values.sort((left, right) => timeOf(left).localeCompare(timeOf(right)));
+  return values;
+}
+
+function snapshotObjectKey(item: unknown): string {
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const id = (item as { id?: unknown }).id;
+    if (typeof id === "string" && id) return `id:${id}`;
+  }
+  return `json:${JSON.stringify(item)}`;
+}
+
+function snapshotTime(item: unknown): string {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return "";
+  const at = (item as { createdAt?: unknown }).createdAt;
+  return typeof at === "string" ? at : "";
+}
+
+function mergeCaseBooks(
+  server: WorkshopTestCaseBook | null,
+  local: WorkshopTestCaseBook | null,
+  preferLocal: boolean,
+): WorkshopTestCaseBook | null {
+  if (!server) return local;
+  if (!local) return server;
+  if (local.updatedAt === server.updatedAt) return preferLocal ? local : server;
+  return local.updatedAt > server.updatedAt ? local : server;
+}
+
+function mergeEnvMounts(
+  server: readonly WorkshopEnvMount[],
+  local: readonly WorkshopEnvMount[],
+  preferLocal: boolean,
+): WorkshopEnvMount[] {
+  const out = new Map<string, WorkshopEnvMount>();
+  for (const item of [...server, ...local]) {
+    const key = item.member;
+    const existing = out.get(key);
+    if (!existing || item.at > existing.at || (item.at === existing.at && preferLocal)) {
+      out.set(key, item);
+    }
+  }
+  return [...out.values()];
+}
+
+/** 快照按 taskId 合并：追加型历史按稳定键求并集；当前态按各自的时间证据取舍。 */
 function mergeSnapshots(
   server: WorkshopSnapshotMap,
   local: WorkshopSnapshotMap,
+  options: { preferLocal?: boolean } = {},
 ): WorkshopSnapshotMap {
-  const out: WorkshopSnapshotMap = { ...local, ...server };
+  const preferLocal = options.preferLocal === true;
+  const out: WorkshopSnapshotMap = { ...local };
+  for (const [taskId, serverSnap] of Object.entries(server)) {
+    const localSnap = out[taskId];
+    if (!localSnap) {
+      out[taskId] = serverSnap;
+      continue;
+    }
+    out[taskId] = {
+      taskId,
+      specVersions: mergeUniqueByKey(
+        serverSnap.specVersions,
+        localSnap.specVersions,
+        snapshotObjectKey,
+        snapshotTime,
+      ),
+      fileVersions: mergeUniqueByKey(
+        serverSnap.fileVersions,
+        localSnap.fileVersions,
+        snapshotObjectKey,
+        snapshotTime,
+      ),
+      validations: mergeUniqueByKey(
+        serverSnap.validations,
+        localSnap.validations,
+        snapshotObjectKey,
+        snapshotTime,
+      ),
+      installReceipts: mergeUniqueByKey(
+        serverSnap.installReceipts,
+        localSnap.installReceipts,
+        snapshotObjectKey,
+      ),
+      templateVersions: mergeUniqueByKey(
+        serverSnap.templateVersions,
+        localSnap.templateVersions,
+        snapshotObjectKey,
+      ),
+      testRounds: mergeUniqueByKey(
+        serverSnap.testRounds,
+        localSnap.testRounds,
+        snapshotObjectKey,
+        snapshotTime,
+      ),
+      caseBook: mergeCaseBooks(serverSnap.caseBook, localSnap.caseBook, preferLocal),
+      envMounts: mergeEnvMounts(serverSnap.envMounts, localSnap.envMounts, preferLocal),
+      delivery: preferLocal
+        ? (localSnap.delivery ?? serverSnap.delivery)
+        : (serverSnap.delivery ?? localSnap.delivery),
+    };
+  }
   return out;
+}
+
+async function readServerDocuments(
+  projectId: string,
+  io: WorkshopStoreIO,
+): Promise<Record<string, { payload: unknown; updated_at: string }>> {
+  const response = await io.readDocuments(projectId);
+  return response.documents ?? {};
+}
+
+/** 冲突重合并后的镜像尽量原位更新：面板持有的是同一份对象的响应式代理，
+ *  整对象替换会让界面继续看旧对象，直到下次刷新。 */
+function replaceMirrorTasks(state: ProjectStoreState, merged: WorkshopTaskIndex): void {
+  if (!state.mirrorTasks) {
+    state.mirrorTasks = merged;
+    return;
+  }
+  state.mirrorTasks.currentTaskId = merged.currentTaskId;
+  state.mirrorTasks.currentTaskAt = merged.currentTaskAt;
+  state.mirrorTasks.tasks = merged.tasks;
+}
+
+function replaceMirrorSnapshots(state: ProjectStoreState, merged: WorkshopSnapshotMap): void {
+  if (!state.mirrorSnapshots) {
+    state.mirrorSnapshots = merged;
+    return;
+  }
+  for (const taskId of Object.keys(state.mirrorSnapshots)) {
+    if (!(taskId in merged)) delete state.mirrorSnapshots[taskId];
+  }
+  for (const [taskId, snapshot] of Object.entries(merged)) {
+    state.mirrorSnapshots[taskId] = snapshot;
+  }
+}
+
+async function writeWithMerge(
+  projectId: string,
+  docKey: WorkshopDocKey,
+  payload: unknown,
+  state: ProjectStoreState,
+): Promise<boolean> {
+  let payloadToWrite = payload;
+  let expectedUpdatedAt = state.docVersions[docKey] ?? null;
+  let merged = false;
+  let lastConflict: unknown = null;
+
+  // 两个标签页可能同时走到「重读后再写」：一轮合并不够，最多重试 3 次。
+  // 仍冲突就交给 syncError 和下一次本地写，不用无限循环拖住页面。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const updated = await state.io!.writeDocument(
+        projectId,
+        docKey,
+        payloadToWrite,
+        expectedUpdatedAt,
+      );
+      state.docVersions[docKey] = updated;
+      return merged;
+    } catch (error) {
+      const conflict =
+        typeof error === "object" &&
+        error !== null &&
+        (error as { status?: unknown }).status === 409;
+      if (!conflict) throw error;
+      lastConflict = error;
+    }
+
+    const documents = await readServerDocuments(projectId, state.io!);
+    expectedUpdatedAt = documents[docKey]?.updated_at ?? null;
+    if (docKey === "tasks") {
+      const server = parseTaskIndex(documents.tasks?.payload ?? null, projectId);
+      const local = parseTaskIndex(JSON.parse(JSON.stringify(payloadToWrite)), projectId);
+      const mergedWithServer = mergeTaskIndexes(server, local);
+      // 写第一趟在空中时用户可能又改了两笔：这些变更已经在内存镜像里，
+      // 不能被「冲突前的 payload」盖掉。再与当前镜像合并一次；同任务
+      // 按 updatedAt 取舍，未改的字段仍让服务端赢。
+      const pending = state.mirrorTasks ?? mergedWithServer;
+      const mergedWithPending = mergeTaskIndexes(mergedWithServer, pending);
+      replaceMirrorTasks(state, mergedWithPending);
+      payloadToWrite = mergedWithPending;
+    } else {
+      const server = parseSnapshots(documents.snapshots?.payload ?? null);
+      const local = parseSnapshots(JSON.parse(JSON.stringify(payloadToWrite)));
+      const mergedWithServer = mergeSnapshots(server, local, { preferLocal: true });
+      const pending = state.mirrorSnapshots ?? mergedWithServer;
+      const mergedWithPending = mergeSnapshots(mergedWithServer, pending, { preferLocal: true });
+      replaceMirrorSnapshots(state, mergedWithPending);
+      payloadToWrite = mergedWithPending;
+    }
+    merged = true;
+  }
+
+  throw lastConflict instanceof Error ? lastConflict : new Error("workshop document conflict");
 }
 
 /**
@@ -555,8 +795,7 @@ export async function hydrateWorkshopStore(
   state.io = io;
   let serverDocuments: Record<string, { payload: unknown; updated_at: string }>;
   try {
-    const response = await io.readDocuments(projectId);
-    serverDocuments = response.documents ?? {};
+    serverDocuments = await readServerDocuments(projectId, io);
   } catch (error) {
     console.warn("[workshop-store] hydration failed, falling back to localStorage mode", error);
     return false;
@@ -579,10 +818,14 @@ export async function hydrateWorkshopStore(
   // 本地有任何服务端不知道的内容都要上传收敛。判据从简：本地非空即推
   // （合并结果幂等，多推一次全量无副作用）；服务端是唯一权威，本地键
   // 上传后删除——此后写路径只有内存镜像 + 写穿。
+  let tasksRemerged = false;
+  let snapshotsRemerged = false;
   if (localHadData) {
     try {
-      await io.writeDocument(projectId, "tasks", mergedTasks);
-      await io.writeDocument(projectId, "snapshots", mergedSnapshots);
+      state.docVersions.tasks = serverDocuments.tasks?.updated_at;
+      state.docVersions.snapshots = serverDocuments.snapshots?.updated_at;
+      tasksRemerged = await writeWithMerge(projectId, "tasks", mergedTasks, state);
+      snapshotsRemerged = await writeWithMerge(projectId, "snapshots", mergedSnapshots, state);
       try {
         storage.removeItem(workshopTaskIndexStorageKey(projectId));
         storage.removeItem(workshopSnapshotsStorageKey(projectId));
@@ -595,8 +838,13 @@ export async function hydrateWorkshopStore(
     }
   }
 
-  state.mirrorTasks = mergedTasks;
-  state.mirrorSnapshots = mergedSnapshots;
+  // 冲突重合并发生时，writeWithMerge 已把「服务端新事实 + 本地待写事实」
+  // 原位放进镜像；水合收尾不能再用迁移前的旧合并结果盖回去。
+  state.mirrorTasks = tasksRemerged && state.mirrorTasks ? state.mirrorTasks : mergedTasks;
+  state.mirrorSnapshots =
+    snapshotsRemerged && state.mirrorSnapshots ? state.mirrorSnapshots : mergedSnapshots;
+  state.docVersions.tasks ??= serverDocuments.tasks?.updated_at;
+  state.docVersions.snapshots ??= serverDocuments.snapshots?.updated_at;
   state.hydrated = true;
   return true;
 }
@@ -607,7 +855,6 @@ function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
   // 水合门：未水合（或水合失败降级）时不写穿；内容在 localStorage/内存里，
   // 下次成功水合时经合并自愈。
   if (!state?.hydrated || !state.io) return;
-  const io = state.io;
   const timers = state.pushTimers;
   const existing = timers[docKey];
   if (existing) clearTimeout(existing);
@@ -621,7 +868,10 @@ function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
         // 序列化此刻的镜像快照：写间继续发生的变更由下一次写穿携带，
         // 本次推送的语义是「推送开始时刻的全量状态」。
         const snapshot = JSON.parse(JSON.stringify(payload)) as unknown;
-        await io.writeDocument(projectId, docKey, snapshot);
+        const merged = await writeWithMerge(projectId, docKey, snapshot, state);
+        if (merged) {
+          schedulePush(projectId, docKey);
+        }
         delete workshopStoreSyncErrors[projectId];
       } catch (error) {
         console.warn(`[workshop-store] ${docKey} write-through failed`, error);
