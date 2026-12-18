@@ -549,6 +549,26 @@ describe("ghrah-spec parsing", () => {
     expect(bad.status).toBe("invalid");
   });
 
+  it("parses JSON whose string values contain markdown code fences", () => {
+    // 真机回归：body 是 markdown，内嵌 ```text 示例 fence。非贪婪正则会把这些
+    // 内嵌 fence 当成外栅栏闭合，JSON 在字符串中间被截断（Unterminated string）。
+    const doc = {
+      kind: "skill",
+      package: { namespace: "devkit", name: "commit-message-craft", version: "0.1.0" },
+      key: "commit-message-craft",
+      title: "规范 Conventional Commits 提交信息",
+      description: "基于实际代码变更生成或审阅提交信息",
+      tags: ["git", "conventional-commits"],
+      body: "格式示例：\n\n```text\nfeat(parser): 支持解析 YAML\n```\n\n避免：\n\n```text\nupdate stuff\n```\n",
+    };
+    const block = `\`\`\`ghrah-spec\n${JSON.stringify(doc, null, 2)}\n\`\`\`\n\n请审阅。`;
+    const result = parseGhrahSpecTexts([block]);
+    expect(result.status).toBe("valid");
+    if (result.status === "valid") {
+      expect((result.value as { body?: string }).body).toContain("```text");
+    }
+  });
+
   it("reports missing fields", () => {
     const result = parseGhrahSpecTexts(['```ghrah-spec\n{"kind":"skill"}\n```']);
     expect(result.status).toBe("invalid");

@@ -202,7 +202,9 @@ function nodeTimeMs(timestamp: string | undefined): number {
 
 function specBlocks(text: string): string[] {
   const blocks: string[] = [];
-  const pattern = /```ghrah-spec[^\S\r\n]*\r?\n([\s\S]*?)```/g;
+  // 闭合栅栏必须锚定行首：body 字符串值里的内嵌 markdown 示例 fence（```text 等）
+  // 在 JSON 里只能以 \n 转义形式出现、永远在行中，行首的 ``` 只可能是真正的外栅栏。
+  const pattern = /```ghrah-spec[^\S\r\n]*\r?\n([\s\S]*?)^```/gm;
   for (const match of text.matchAll(pattern)) blocks.push(match[1].trim());
   return blocks;
 }
