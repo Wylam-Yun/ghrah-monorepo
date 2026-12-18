@@ -398,6 +398,7 @@ export default {
       current: "In progress",
       finished: "Finished",
       untitled: "Untitled",
+      draftTitle: "Ability draft · {time}",
       startedAt: "Started {time}",
       updatedAt: "Updated {time}",
       reached: "Reached: {node}",

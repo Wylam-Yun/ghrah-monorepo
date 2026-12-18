@@ -865,7 +865,7 @@ describe("WorkshopPanel 新建能力", () => {
     expect(observerMock.roomSend).not.toHaveBeenCalled();
   });
 
-  it("再点「新建能力」时，上一条任务被写上结束时间，新任务从结束时刻开始", async () => {
+  it("空任务上重复点「新建能力」会复用同一条记录，不会产生未命名空记录", async () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
@@ -876,14 +876,42 @@ describe("WorkshopPanel 新建能力", () => {
     await flushPromises();
 
     const index = loadWorkshopTasks(localStorage, PROJECT_ID);
-    const first = index.tasks[firstId ?? ""];
-    const second = currentRecordOf(index);
-    expect(index.currentTaskId).not.toBe(firstId);
-    // 上一条任务关闭了，结束时间就是下一条的开始时间。
-    expect(first.endedAt).toBeTruthy();
-    expect(first.endedAt).toBe(second.startedAt);
-    expect(second.endedAt).toBeNull();
-    // 两条都在，没有覆盖。
+    expect(index.currentTaskId).toBe(firstId);
+    expect(Object.keys(index.tasks)).toHaveLength(1);
+    expect(index.tasks[firstId ?? ""].endedAt).toBeNull();
+    expect(observerMock.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("空任务上改选类型只回填 kind，不新建任务", async () => {
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    const firstId = loadWorkshopTasks(localStorage, PROJECT_ID).currentTaskId;
+
+    await headButton(wrapper, "Agent template").trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe(firstId);
+    expect(Object.keys(index.tasks)).toHaveLength(1);
+    expect(index.tasks[firstId ?? ""].kind).toBe("agent_template");
+    expect(observerMock.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("有实质内容的任务点「新建能力」仍会关闭旧任务并新开一条", async () => {
+    const old = makeTask("old-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      title: "上一个能力",
+      sessionId: "s-old",
+    });
+    const wrapper = await mountPanel({ tasks: [old], currentTaskId: "old-1" });
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["old-1"].endedAt).toBeTruthy();
+    expect(index.currentTaskId).not.toBe("old-1");
     expect(Object.keys(index.tasks)).toHaveLength(2);
   });
 
@@ -995,7 +1023,7 @@ describe("WorkshopPanel 记录", () => {
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
 
-    const rows = wrapper.findAll(".workshop-record-row").map((row) => row.text());
+    const rows = wrapper.findAll(".workshop-record-resume").map((row) => row.text());
     // 新的在前。
     expect(rows[0]).toContain("正在做的");
     expect(rows[0]).toContain("In progress");
@@ -1004,7 +1032,76 @@ describe("WorkshopPanel 记录", () => {
     expect(rows[1]).toContain("Reached: Delivery");
   });
 
-  it("点一条记录进入详情：能看到当时的 Spec（渲染成文档）、校验、安装回执、测试、文件", async () => {
+  it("点记录主体会恢复该任务的现场并激活专属 session", async () => {
+    const current = makeTask("current-1", {
+      title: "当前任务",
+      sessionId: "s-current",
+      currentNode: "spec",
+      furthestNode: "spec",
+    });
+    const old = makeTask("old-1", {
+      title: "上一个能力",
+      sessionId: "s-old",
+      currentNode: "review",
+      furthestNode: "review",
+      endedAt: "2026-01-01T00:01:00Z",
+    });
+    const wrapper = await mountPanel({ tasks: [current, old], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.findAll(".workshop-record-resume")[1]!.trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("old-1");
+    expect(index.tasks["old-1"].endedAt).toBeNull();
+    expect(observerMock.activateSession).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "s-old" }),
+    );
+    expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+    expect(wrapper.find(".workshop-ide-main").exists()).toBe(true);
+  });
+
+  it("点「回放」进入只读详情，不切换当前任务", async () => {
+    const current = makeTask("current-1", { title: "当前任务", sessionId: "s-current" });
+    const old = makeTask("old-1", {
+      title: "上一个能力",
+      sessionId: "s-old",
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      deliveryFinished: true,
+    });
+    const wrapper = await mountPanel({ tasks: [current, old], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-record-detail").exists()).toBe(true);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("current-1");
+  });
+
+  it("早于 session 隔离的旧记录不能恢复编辑，只能查看历史", async () => {
+    const current = makeTask("current-1", { title: "当前任务", sessionId: "s-current" });
+    const legacy = makeTask("legacy-1", {
+      title: "旧任务",
+      sessionId: null,
+      sessionName: null,
+    });
+    const wrapper = await mountPanel({ tasks: [current, legacy], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.findAll(".workshop-record-resume")[1]!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-record-detail").exists()).toBe(true);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("current-1");
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+  });
+
+  it("回放详情能看到当时的 Spec（渲染成文档）、校验、安装回执、测试、文件", async () => {
     const done = makeTask("done-1", {
       currentNode: "delivery",
       furthestNode: "delivery",
@@ -1060,7 +1157,7 @@ describe("WorkshopPanel 记录", () => {
     });
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
-    await wrapper.find(".workshop-record-row").trigger("click");
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
     await flushPromises();
 
     const detail = wrapper.find(".workshop-record-detail");
@@ -1109,7 +1206,7 @@ describe("WorkshopPanel 记录", () => {
     });
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
-    await wrapper.find(".workshop-record-row").trigger("click");
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
     await flushPromises();
     // 默认看最新一版。
     expect(wrapper.find(".workshop-record-detail .workshop-spec-doc-head h5").text()).toBe(
