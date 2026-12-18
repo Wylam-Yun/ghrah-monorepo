@@ -376,6 +376,7 @@ export default {
       current: "进行中",
       finished: "已完成",
       untitled: "未命名",
+      draftTitle: "能力草稿 · {time}",
       startedAt: "开始于 {time}",
       updatedAt: "更新于 {time}",
       reached: "做到：{node}",

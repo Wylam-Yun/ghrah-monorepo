@@ -976,6 +976,26 @@ function taskSessionPending(current: WorkshopTaskRecord | null): boolean {
   return Boolean(current?.sessionName && !current.sessionId);
 }
 
+function taskHasContent(task: WorkshopTaskRecord): boolean {
+  const snap = snapshots.value[task.taskId];
+  return Boolean(
+    task.title ||
+    task.specConfirmed ||
+    task.reviewActionRequested ||
+    task.testingFinished ||
+    task.deliveryFinished ||
+    snap?.specVersions.length ||
+    snap?.fileVersions.length ||
+    snap?.validations.length ||
+    snap?.installReceipts.length ||
+    snap?.templateVersions.length ||
+    snap?.testRounds.length ||
+    snap?.caseBook?.cases.length ||
+    snap?.envMounts.length ||
+    snap?.delivery,
+  );
+}
+
 /**
  * 当前任务的产物类型还没定。用户点「新建能力」时不说类型，由构造 Agent 按需求判断；
  * Spec 出来之前页面上所有和类型有关的判断都还用不到，所以 `kind` 先占位，
@@ -1008,6 +1028,16 @@ function resetTaskEditingState() {
  */
 async function startTask(kind?: WorkshopArtifactKind) {
   const current = task.value;
+  // 还没开始的任务直接复用，避免连续点击产生一串未命名空记录。
+  // 显式选择类型也复用同一个空任务并回填类型；一旦有快照内容就按真正换任务处理。
+  if (current && !taskHasContent(current)) {
+    if (kind && current.kind !== kind) {
+      kindPending.value = false;
+      persistTask({ ...current, kind, endedAt: null });
+    }
+    if (current.sessionName && !current.sessionId) void ensureTaskSession(current);
+    return;
+  }
   // 点了当前任务已选中的类型：什么都不做，不然会无声地丢掉进度。
   if (kind && current && current.kind === kind && !kindPending.value) return;
   // 上一个任务还停在审阅页、正等审批：换任务后不再替用户批它的安装/保存/创建。
@@ -2802,13 +2832,17 @@ interface RecordRow {
   testRoundCount: number;
 }
 
+function displayTaskTitle(task: WorkshopTaskRecord): string {
+  return task.title || t("workshop.records.draftTitle", { time: formatTime(task.startedAt) });
+}
+
 /** 新的在前；没有更新时间的排最后。 */
 const recordRows = computed<RecordRow[]>(() => {
   const rows = Object.values(taskIndex.value.tasks).map((task) => {
     const snap = snapshots.value[task.taskId];
     return {
       task,
-      title: task.title,
+      title: displayTaskTitle(task),
       specCount: snap?.specVersions.length ?? 0,
       fileCount: snap?.fileVersions.length ?? 0,
       hasInstall: Boolean(snap?.installReceipts.length),
@@ -2823,6 +2857,27 @@ function openRecords() {
 }
 
 function openRecord(taskId: string) {
+  const record = taskIndex.value.tasks[taskId];
+  if (!record) return;
+  if (!record.sessionId && !record.sessionName) {
+    openRecordHistory(taskId);
+    return;
+  }
+  const next = { ...record, endedAt: null, updatedAt: new Date().toISOString() };
+  taskIndex.value = {
+    version: 2,
+    currentTaskId: record.taskId,
+    tasks: { ...taskIndex.value.tasks, [record.taskId]: next },
+  };
+  saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
+  task.value = next;
+  resetTaskEditingState();
+  navigateToNode(next.currentNode);
+  if (next.sessionName && !next.sessionId) void ensureTaskSession(next);
+  void activateTaskSession(next);
+}
+
+function openRecordHistory(taskId: string) {
   openedRecordId.value = taskId;
   recordSpecIndex.value = null;
   panelView.value = "record";
@@ -2852,7 +2907,9 @@ const openedRecord = computed(() => {
 });
 
 const openedSnapshots = computed(() =>
-  openedRecord.value ? (snapshots.value[openedRecord.value.taskId] ?? null) : null,
+  openedRecord.value
+    ? (snapshots.value[openedRecord.value.taskId] ?? blankTaskSnapshots(openedRecord.value.taskId))
+    : null,
 );
 
 /** 用户选中的那一版 Spec；没选就看最新一版。 */
@@ -3683,37 +3740,50 @@ onMounted(async () => {
         </p>
         <ul v-else class="workshop-record-list">
           <li v-for="row in recordRows" :key="row.task.taskId">
-            <button type="button" class="workshop-record-row" @click="openRecord(row.task.taskId)">
-              <span class="workshop-record-main">
-                <strong>{{ row.title || t("workshop.records.untitled") }}</strong>
-                <span class="workshop-record-meta">
-                  {{ t(`workshop.kinds.${row.task.kind}`) }}
-                  ·
-                  {{
-                    t("workshop.records.reached", {
-                      node: t(`workshop.nodes.${row.task.furthestNode}`),
-                    })
-                  }}
-                  <template v-if="row.specCount">· Spec ×{{ row.specCount }}</template>
-                  <template v-if="row.fileCount">
-                    · {{ t("workshop.records.fileCount", { n: row.fileCount }) }}
-                  </template>
+            <div class="workshop-record-row">
+              <button
+                type="button"
+                class="workshop-record-resume"
+                @click="openRecord(row.task.taskId)"
+              >
+                <span class="workshop-record-main">
+                  <strong>{{ row.title }}</strong>
+                  <span class="workshop-record-meta">
+                    {{ t(`workshop.kinds.${row.task.kind}`) }}
+                    ·
+                    {{
+                      t("workshop.records.reached", {
+                        node: t(`workshop.nodes.${row.task.furthestNode}`),
+                      })
+                    }}
+                    <template v-if="row.specCount">· Spec ×{{ row.specCount }}</template>
+                    <template v-if="row.fileCount">
+                      · {{ t("workshop.records.fileCount", { n: row.fileCount }) }}
+                    </template>
+                  </span>
                 </span>
-              </span>
-              <span class="workshop-record-side">
-                <span
-                  :class="
-                    row.task.deliveryFinished ? 'workshop-record-done' : 'workshop-record-active'
-                  "
-                  >{{
-                    row.task.deliveryFinished
-                      ? t("workshop.records.finished")
-                      : t("workshop.records.current")
-                  }}</span
-                >
-                <time>{{ formatTime(row.task.updatedAt) }}</time>
-              </span>
-            </button>
+                <span class="workshop-record-side">
+                  <span
+                    :class="
+                      row.task.deliveryFinished ? 'workshop-record-done' : 'workshop-record-active'
+                    "
+                    >{{
+                      row.task.deliveryFinished
+                        ? t("workshop.records.finished")
+                        : t("workshop.records.current")
+                    }}</span
+                  >
+                  <time>{{ formatTime(row.task.updatedAt) }}</time>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="workshop-record-replay-button"
+                @click="openRecordHistory(row.task.taskId)"
+              >
+                {{ t("workshop.records.replay") }}
+              </button>
+            </div>
           </li>
         </ul>
       </section>
@@ -3723,7 +3793,7 @@ onMounted(async () => {
         <template v-if="openedRecord && openedSnapshots">
           <header class="workshop-record-detail-head">
             <div>
-              <h3>{{ openedRecord.title || t("workshop.records.untitled") }}</h3>
+              <h3>{{ displayTaskTitle(openedRecord) }}</h3>
               <p class="workshop-muted">
                 {{ t(`workshop.kinds.${openedRecord.kind}`) }}
                 ·
@@ -4508,18 +4578,31 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-3);
+  gap: var(--spacing-2);
   width: 100%;
-  padding: var(--spacing-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
+  padding: var(--spacing-2);
   color: var(--color-text);
-  text-align: left;
-  cursor: pointer;
 }
 
-.workshop-record-row:hover {
+.workshop-record-resume {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.workshop-record-resume:hover,
+.workshop-record-replay-button:hover {
   border-color: var(--color-action);
 }
 
@@ -4548,6 +4631,18 @@ onMounted(async () => {
 
 .workshop-record-active {
   color: var(--color-action);
+}
+
+.workshop-record-replay-button {
+  appearance: none;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  font-size: var(--font-ui-eyebrow);
+  padding: 0.25rem var(--spacing-2);
+  flex-shrink: 0;
 }
 
 /* 记录详情 */
