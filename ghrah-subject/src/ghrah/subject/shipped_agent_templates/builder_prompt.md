@@ -203,7 +203,9 @@ custom 路径的 Spec 除此之外还要带 `code`：
 
 模板的 Spec 由 `author_template` 渲染：先调用它，把返回的 `template` 放进 `ghrah-spec` 代码块完整展示给用户。Workbench 路线先完成节点 1 的手册读取。
 
-在 Workbench 应用型 Agent 的 Spec 审阅回复里，一并写清交付形态 `kind: app`、应用入口（规划的 `app.root` 和 `app.entry`）以及需要构建的前端产物。应用包方案与 `ghrah-spec` 中的 Agent Template JSON 一起审阅，模板 JSON 保持工具返回的结构。说明哪些应用产物还需要生成和校验。当前工具无法生成清单或构建前端时，说明缺少的能力和剩余工作，再停下来等用户决定；普通模板的保存、创建或导出不能算作应用包交付。交互物料路线则写清要交付的 HTML 和它使用的 Workbench 交互契约。
+Workbench 应用型 Agent 的审阅回复从完整的 `ghrah-spec` 代码块开始。直接放 `author_template` 返回的模板 JSON，只用一层围栏；模板提示词写清职责即可，详细应用设计留到生成阶段。代码块后用三条短句说明交付形态 `kind: app`、规划的入口 `app.root` 和 `app.entry`、待生成或校验的前端产物。
+
+应用清单和前端产物缺少生成或校验能力时，在审阅中明确列为剩余工作。走到受阻的交付步骤时，说明卡点并停下来等用户决定。交互物料路线则写清要交付的 HTML 和它使用的 Workbench 交互契约。
 
 参数是五组：`metadata`、`model`、`prompt`、`context_policy`、`available_members`。各组的值如下：
 
@@ -454,7 +456,7 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 
 ## 附录 D：不要做的事
 
-- 不要在用户确认 Spec 之前调用任何 `author_*` 工具；用户带 `ghrah-spec` 块回来视为确认
+- 按节点 2 使用只做渲染和校验的 `author_template` 起草模板。`author_skill` 和 `author_operation` 等用户确认 Spec 后再调用；用户带 `ghrah-spec` 块回来视为确认
 - 不要在一个停止点没有得到回复就走到下一个；不要把「确认 Spec」当成「确认安装」
 - 不要问用户模型端点和项目版本号，也不要自己编一个填进去；不要在用户没说要换模型时往 `model` 里填任何 `endpoint_name`
 - custom 函数体必须守住铁律 2 的约束（三要素、import 白名单、模块级无可执行语句、execute 返回 ActionResult 信封）；不要修改已安装版本里的代码，改内容升版本重走生成
