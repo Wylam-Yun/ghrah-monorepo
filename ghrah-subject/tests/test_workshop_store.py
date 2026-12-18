@@ -19,7 +19,7 @@ from ghrah.subject.units.workshop_store_control import (
     WorkshopStoreControlUnit,
     build_workshop_store_router,
 )
-from ghrah.subject.workshop_store import WorkshopDocStore
+from ghrah.subject.workshop_store import WorkshopDocStore, WorkshopVersionConflictError
 
 
 def _client(tmp_path: Path, *, api_enabled: bool = True) -> TestClient:
@@ -65,19 +65,61 @@ def test_write_then_read_roundtrip_preserves_opaque_payload(tmp_path):
     assert documents["tasks"]["updated_at"] == write.json()["updated_at"]
 
 
-def test_write_is_full_replace_not_merge(tmp_path):
+def test_write_is_full_replace_with_expected_version(tmp_path):
     client = _client(tmp_path)
-    client.put(
+    write = client.put(
         "/api/v1/workshop-store/p1/documents/tasks",
-        json={"payload": {"tasks": {"t1": {}, "t2": {}}}},
+        json={"payload": {"tasks": {"t1": {}, "t2": {}}}, "expected_updated_at": None},
     )
-    client.put(
+    write_again = client.put(
         "/api/v1/workshop-store/p1/documents/tasks",
-        json={"payload": {"tasks": {"t1": {}}}},
+        json={
+            "payload": {"tasks": {"t1": {}}},
+            "expected_updated_at": write.json()["updated_at"],
+        },
     )
+    assert write_again.status_code == 200
     documents = client.get("/api/v1/workshop-store/p1/documents").json()["documents"]
     # 全量替换：t2 不会被旧数据残留——前端内存镜像的写穿语义依赖这一点。
     assert documents["tasks"]["payload"]["tasks"] == {"t1": {}}
+
+
+def test_stale_write_conflicts_and_keeps_other_client_task(tmp_path):
+    client = _client(tmp_path)
+    initial = client.put(
+        "/api/v1/workshop-store/p1/documents/tasks",
+        json={"payload": {"tasks": {"old": {}}}, "expected_updated_at": None},
+    )
+    created = client.put(
+        "/api/v1/workshop-store/p1/documents/tasks",
+        json={
+            "payload": {"tasks": {"new": {}}},
+            "expected_updated_at": initial.json()["updated_at"],
+        },
+    )
+    assert created.status_code == 200
+
+    stale = client.put(
+        "/api/v1/workshop-store/p1/documents/tasks",
+        json={
+            "payload": {"tasks": {"old": {"updated": True}}},
+            "expected_updated_at": initial.json()["updated_at"],
+        },
+    )
+
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "conflict"
+    assert stale.json()["error"]["detail"]["updated_at"] == created.json()["updated_at"]
+    saved = client.get("/api/v1/workshop-store/p1/documents").json()["documents"]
+    assert saved["tasks"]["payload"]["tasks"] == {"new": {}}
+
+
+def test_store_expected_version_mismatch_raises(tmp_path):
+    store = WorkshopDocStore(tmp_path / "workshop-store.sqlite3")
+    current = store.write_document("p1", "tasks", {"a": 1}, None)
+    with pytest.raises(WorkshopVersionConflictError) as excinfo:
+        store.write_document("p1", "tasks", {"a": 2}, "stale")
+    assert excinfo.value.current_updated_at == current
 
 
 def test_projects_are_isolated(tmp_path):

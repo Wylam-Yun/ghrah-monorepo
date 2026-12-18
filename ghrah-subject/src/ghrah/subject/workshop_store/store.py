@@ -10,8 +10,9 @@
   不理解 payload 结构，这是刻意的。
 - 当前两个文档键：``tasks``（任务索引 + 当前任务指针）与 ``snapshots``
   （每任务的 spec/文件/校验/测试快照）。键集合在单元路由层白名单校验。
-- 写是全量替换：前端用内存镜像 + 写穿，每次写把整个文档推过来。文档量级
-  是实例单用户工坊的记录，体积可控；sqlite 单事务替换保证不会写到一半。
+- 写是带版本条件的全量替换：前端用内存镜像 + 写穿，每次写把整个文档推过来。
+  前端水合时拿到服务端 ``updated_at``，后续写入作为乐观锁版本携带；并发客户端
+  必须先读到新版本再合并重写。sqlite 单事务替换保证不会写到一半。
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from ghrah.subject.workshop_store.errors import WorkshopVersionConflictError
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workshop_docs (
@@ -68,12 +71,29 @@ class WorkshopDocStore:
             out[doc_key] = {"payload": parsed, "updated_at": updated_at}
         return out
 
-    def write_document(self, project_id: str, doc_key: str, payload: Any) -> str:
-        """全量替换一个文档，返回服务端落库时间（ISO8601 UTC）。"""
+    def write_document(
+        self,
+        project_id: str,
+        doc_key: str,
+        payload: Any,
+        expected_updated_at: str | None = None,
+    ) -> str:
+        """全量替换一个文档，返回服务端落库时间（ISO8601 UTC）。
+
+        ``expected_updated_at`` 为 ``None`` 时表示调用方确认目标尚不存在；
+        否则必须与服务端当前版本一致，否则抛出 409 冲突而不覆盖数据。
+        """
         # 序列化先在锁外做：payload 非法（不可 JSON）时连库都不碰。
         blob = json.dumps(payload, ensure_ascii=False)
         updated_at = datetime.now(UTC).isoformat()
         with self._lock:
+            row = self._db.execute(
+                "SELECT updated_at FROM workshop_docs WHERE project_id = ? AND doc_key = ?",
+                (project_id, doc_key),
+            ).fetchone()
+            current_updated_at = row[0] if row else None
+            if current_updated_at != expected_updated_at:
+                raise WorkshopVersionConflictError(current_updated_at) from None
             self._db.execute(
                 "INSERT INTO workshop_docs (project_id, doc_key, payload, updated_at) "
                 "VALUES (?, ?, ?, ?) "

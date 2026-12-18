@@ -22,6 +22,7 @@ from ghrah.subject.runtime.service_keys import OBSERVER_ENDPOINT
 from ghrah.subject.unit.base import RouteSpec, SubjectUnit, UnitMeta
 from ghrah.subject.units.ability_control import AbilityApiError, _authorized
 from ghrah.subject.workshop_store import WorkshopDocStore
+from ghrah.subject.workshop_store.errors import WorkshopVersionConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,22 @@ def build_workshop_store_router(*, config: Any, unit: WorkshopStoreControlUnit) 
         body = await request.json()
         if not isinstance(body, dict) or "payload" not in body:
             raise AbilityApiError("invalid_request", "body 需要 payload 字段")
-        updated_at = unit.store.write_document(project_id, doc_key, body["payload"])
+        expected_updated_at = body.get("expected_updated_at")
+        if expected_updated_at is not None and not isinstance(expected_updated_at, str):
+            raise AbilityApiError("invalid_request", "expected_updated_at 必须是字符串")
+        try:
+            updated_at = unit.store.write_document(
+                project_id,
+                doc_key,
+                body["payload"],
+                expected_updated_at,
+            )
+        except WorkshopVersionConflictError as error:
+            raise AbilityApiError(
+                "conflict",
+                "工坊文档已被其他客户端更新，请重新读取后合并",
+                detail={"updated_at": error.current_updated_at},
+            ) from error
         return {"doc_key": doc_key, "updated_at": updated_at}
 
     return router
