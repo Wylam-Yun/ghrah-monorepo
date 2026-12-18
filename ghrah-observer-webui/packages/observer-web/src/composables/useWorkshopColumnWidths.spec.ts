@@ -7,10 +7,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   WORKSHOP_CHAT_WIDTH_DEFAULT_REM,
-  WORKSHOP_CHAT_WIDTH_MAX_REM,
   WORKSHOP_CHAT_WIDTH_MIN_REM,
   WORKSHOP_TREE_WIDTH_DEFAULT_REM,
-  WORKSHOP_TREE_WIDTH_MAX_REM,
   WORKSHOP_TREE_WIDTH_MIN_REM,
   cancelWorkshopChatWidthPreview,
   cancelWorkshopTreeWidthPreview,
@@ -41,14 +39,14 @@ function appliedChatWidth(): string {
 }
 
 describe("workshop column width normalization", () => {
-  it("无偏好或值损坏时回默认，越界时夹到范围内", () => {
+  it("无偏好或值损坏时回默认；过窄夹到下限，过宽不再被固定上限夹死", () => {
     expect(normalizeWorkshopTreeWidth(null)).toBe(WORKSHOP_TREE_WIDTH_DEFAULT_REM);
     expect(normalizeWorkshopTreeWidth("bad")).toBe(WORKSHOP_TREE_WIDTH_DEFAULT_REM);
     expect(normalizeWorkshopTreeWidth(1)).toBe(WORKSHOP_TREE_WIDTH_MIN_REM);
-    expect(normalizeWorkshopTreeWidth(100)).toBe(WORKSHOP_TREE_WIDTH_MAX_REM);
+    expect(normalizeWorkshopTreeWidth(100)).toBe(100);
     expect(normalizeWorkshopChatWidth(undefined)).toBe(WORKSHOP_CHAT_WIDTH_DEFAULT_REM);
     expect(normalizeWorkshopChatWidth(1)).toBe(WORKSHOP_CHAT_WIDTH_MIN_REM);
-    expect(normalizeWorkshopChatWidth(100)).toBe(WORKSHOP_CHAT_WIDTH_MAX_REM);
+    expect(normalizeWorkshopChatWidth(100)).toBe(100);
   });
 });
 

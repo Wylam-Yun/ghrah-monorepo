@@ -22,7 +22,8 @@ const props = defineProps<{
   /** 已提交的列宽（rem）。 */
   width: number;
   min: number;
-  max: number;
+  /** 动态上限；null 表示父网格无法解析宽度，退回只按最小值限制。 */
+  max: number | null;
   step: number;
 }>();
 
@@ -97,7 +98,8 @@ let startWidth = 0;
 let pending = 0;
 
 function clamp(value: number): number {
-  return Math.min(props.max, Math.max(props.min, value));
+  const upper = props.max ?? Number.POSITIVE_INFINITY;
+  return Math.min(upper, Math.max(props.min, value));
 }
 
 function commitWidth(width: number) {
@@ -186,7 +188,7 @@ function onKeydown(event: KeyboardEvent) {
   }
   if (event.key === "End") {
     event.preventDefault();
-    commitWidth(props.max);
+    if (props.max !== null) commitWidth(props.max);
   }
 }
 
@@ -205,7 +207,7 @@ function onDoubleClick() {
     :aria-label="t('workshop.ide.resize.handle')"
     :aria-valuenow="Math.round(measuredWidth)"
     :aria-valuemin="min"
-    :aria-valuemax="max"
+    :aria-valuemax="max ?? undefined"
     :title="t('workshop.ide.resize.hint')"
     tabindex="0"
     @pointerenter="hovering = true"

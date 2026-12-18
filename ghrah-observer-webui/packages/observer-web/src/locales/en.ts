@@ -558,17 +558,19 @@ export default {
       button: "Auto-evolve",
       title: "Start auto evolution",
       tabUpload: "Upload trajectory file",
-      tabInstance: "Pick from this instance",
+      tabInstance: "Use this task's test trajectories",
       uploadHint:
         "Upload a ghrah trajectory store (action-chains.sqlite3). It lives under the instance data/projects/<project>/db/ directory; copy it from another instance or a backup as-is, no conversion needed.",
       uploadEmpty: "No file uploaded yet.",
       uploaded: "Uploaded; found {count} trajectory chains.",
       uploadFailed: "Upload failed: {detail}",
-      instanceEmpty: "No selectable trajectories in this instance yet.",
+      instanceEmpty:
+        "No completed test trajectories for this task yet. Run environment tests first.",
       confirm: "Create and start evolution task",
       creating: "Creating…",
       created: "Evolution task created: {id}.",
-      errorNoTrajectory: "Upload a trajectory file or pick one from this instance first.",
+      errorNoTrajectory:
+        "Upload a trajectory file or complete this task's environment tests first.",
       errorNoAbility: "Missing target ability identity.",
       errorCreate: "Failed to create the evolution task: {detail}",
     },

@@ -37,10 +37,10 @@ import WorkshopEvolutionDialog from "./workshop-evolution-dialog.vue";
 import WorkshopQualityDialog from "./workshop-quality-dialog.vue";
 import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
 import {
-  WORKSHOP_CHAT_WIDTH_MAX_REM,
   WORKSHOP_CHAT_WIDTH_MIN_REM,
+  WORKSHOP_COLUMN_GAP_REM,
   WORKSHOP_COLUMN_WIDTH_STEP_REM,
-  WORKSHOP_TREE_WIDTH_MAX_REM,
+  WORKSHOP_MAIN_WIDTH_MIN_REM,
   WORKSHOP_TREE_WIDTH_MIN_REM,
   cancelWorkshopChatWidthPreview,
   cancelWorkshopTreeWidthPreview,
@@ -149,6 +149,53 @@ const transcript = useTranscriptStore();
 const hitl = useHitlStore();
 // Spec 正文按 Markdown 渲染，和聊天消息用同一个渲染器（已禁原始 HTML、限制链接协议）。
 const { render: renderMarkdown } = useMarkdown();
+const workshopGridEl = ref<HTMLElement | null>(null);
+const workshopGridWidthRem = ref(0);
+
+let workshopGridObserver: ResizeObserver | null = null;
+
+function measureWorkshopGridWidth() {
+  const element = workshopGridEl.value;
+  if (!element) return;
+  const root = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const scale = Number.isFinite(root) && root > 0 ? 1 / root : 1 / 16;
+  workshopGridWidthRem.value = Math.max(0, element.clientWidth * scale);
+}
+
+onMounted(() => {
+  measureWorkshopGridWidth();
+  if (typeof ResizeObserver === "function") {
+    workshopGridObserver = new ResizeObserver(measureWorkshopGridWidth);
+    if (workshopGridEl.value) workshopGridObserver.observe(workshopGridEl.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  workshopGridObserver?.disconnect();
+  workshopGridObserver = null;
+});
+
+function workshopTreeMaxWidthRem(): number | null {
+  if (workshopGridWidthRem.value <= 0) return null;
+  return Math.max(
+    WORKSHOP_TREE_WIDTH_MIN_REM,
+    workshopGridWidthRem.value -
+      workshopChatWidthRem.value -
+      WORKSHOP_COLUMN_GAP_REM -
+      WORKSHOP_MAIN_WIDTH_MIN_REM,
+  );
+}
+
+function workshopChatMaxWidthRem(): number | null {
+  if (workshopGridWidthRem.value <= 0) return null;
+  return Math.max(
+    WORKSHOP_CHAT_WIDTH_MIN_REM,
+    workshopGridWidthRem.value -
+      workshopTreeWidthRem.value -
+      WORKSHOP_COLUMN_GAP_REM -
+      WORKSHOP_MAIN_WIDTH_MIN_REM,
+  );
+}
 
 const roomId = ref("");
 const roomError = ref("");
@@ -2332,6 +2379,9 @@ const tracePinnedToCase = computed(
 
 /** 跑过的用例（有对应轮次的）——右栏切换器只在它们之间翻页。 */
 const ranCases = computed(() => cases.value.filter((item) => Boolean(item.turnId)));
+const ranTestTurnIds = computed(() => [
+  ...new Set(ranCases.value.flatMap((item) => (item.turnId ? [item.turnId] : []))),
+]);
 /** 当前钉住的用例在已跑用例里的序号（0 起）；没钉住或钉的还没跑时为 -1。 */
 const pinnedRanIndex = computed(() =>
   ranCases.value.findIndex((item) => item.id === selectedCaseId.value),
@@ -2665,6 +2715,12 @@ const evolutionTarget = computed(() => {
   if (!namespace || !name) return null;
   return `${namespace}.${name}`;
 });
+
+async function readTestTurnDetail(turnId: string) {
+  const target = testTarget.value;
+  if (!target) throw new Error(t("workshop.testing.envNoTarget"));
+  return readAgentTurnDetail(target.projectId, target.agentId, turnId);
+}
 
 const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
@@ -3034,12 +3090,12 @@ onMounted(async () => {
           </header>
 
           <div class="workshop-ide-shell">
-            <div class="workshop-ide-main">
+            <div ref="workshopGridEl" class="workshop-ide-main">
               <WorkshopColumnResizer
                 side="tree"
                 :width="workshopTreeWidthRem"
                 :min="WORKSHOP_TREE_WIDTH_MIN_REM"
-                :max="WORKSHOP_TREE_WIDTH_MAX_REM"
+                :max="workshopTreeMaxWidthRem()"
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopTreeWidth"
                 @commit="setWorkshopTreeWidth"
@@ -3050,7 +3106,7 @@ onMounted(async () => {
                 side="chat"
                 :width="workshopChatWidthRem"
                 :min="WORKSHOP_CHAT_WIDTH_MIN_REM"
-                :max="WORKSHOP_CHAT_WIDTH_MAX_REM"
+                :max="workshopChatMaxWidthRem()"
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopChatWidth"
                 @commit="setWorkshopChatWidth"
@@ -3356,6 +3412,12 @@ onMounted(async () => {
                       rows="18"
                       spellcheck="false"
                     />
+                    <article
+                      v-else-if="selectedArtifact.format === 'markdown'"
+                      class="workshop-markdown-file"
+                    >
+                      <div class="markdown-body" v-html="renderMarkdown(fileContent)" />
+                    </article>
                     <pre v-else class="workshop-code">{{ fileContent }}</pre>
                   </div>
                   <div v-if="canEditFile" class="workshop-inline-actions">
@@ -3845,6 +3907,8 @@ onMounted(async () => {
     <WorkshopEvolutionDialog
       v-if="evolutionDialogOpen && evolutionTarget"
       :ability-full-name="evolutionTarget"
+      :test-turn-ids="ranTestTurnIds"
+      :read-turn-detail="readTestTurnDetail"
       @close="evolutionDialogOpen = false"
     />
   </section>
@@ -4258,6 +4322,14 @@ onMounted(async () => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-muted);
+}
+
+.workshop-markdown-file {
+  min-width: 0;
+}
+
+.workshop-markdown-file :deep(.markdown-body) {
+  max-width: 100%;
 }
 
 .workshop-editor {

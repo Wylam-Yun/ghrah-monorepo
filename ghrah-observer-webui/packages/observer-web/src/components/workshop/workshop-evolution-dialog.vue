@@ -28,6 +28,10 @@ interface TrajectoryItem {
 const props = defineProps<{
   /** 目标能力全名（ns.name）；目录接口按它解析 package_root。 */
   abilityFullName: string;
+  /** 当前工坊任务已执行的测试轮次；用于反查本任务轨迹。 */
+  testTurnIds: string[];
+  /** 由父组件读取轮次详情，弹窗不感知测试目标 Agent。 */
+  readTurnDetail: (turnId: string) => Promise<{ turn: { session_id: string } }>;
 }>();
 
 const emit = defineEmits<{
@@ -39,14 +43,14 @@ const { t } = useI18n();
 const connection = useConnectionStore();
 const apiBase = computed(() => (connection.httpBaseUrl || "").replace(/\/$/, ""));
 
-const tab = ref<"upload" | "instance">("upload");
+const tab = ref<"upload" | "instance">("instance");
 const uploading = ref(false);
 const uploadError = ref("");
 const uploadedSourceDb = ref("");
 const uploadedSessions = ref<TrajectoryItem[]>([]);
-const instanceTrajectories = ref<TrajectoryItem[]>([]);
-const instanceLoading = ref(false);
-const instanceError = ref("");
+const taskTrajectories = ref<TrajectoryItem[]>([]);
+const taskTrajectoryLoading = ref(false);
+const taskTrajectoryError = ref("");
 const models = ref<Array<{ name: string; model_name?: string }>>([]);
 const modelEndpoint = ref("");
 const submitting = ref(false);
@@ -99,15 +103,21 @@ async function handleFile(event: Event): Promise<void> {
 }
 
 async function loadInstance(): Promise<void> {
-  instanceLoading.value = true;
-  instanceError.value = "";
+  taskTrajectoryLoading.value = true;
+  taskTrajectoryError.value = "";
   try {
+    const sessionIds = new Set<string>();
+    for (const turnId of props.testTurnIds) {
+      const detail = await props.readTurnDetail(turnId);
+      if (detail.turn.session_id) sessionIds.add(detail.turn.session_id);
+    }
     const payload = await api<TrajectoryItem[]>("/api/v1/evolution/catalog/trajectories");
-    instanceTrajectories.value = payload;
+    taskTrajectories.value = payload.filter((item) => sessionIds.has(item.session_id));
   } catch (cause) {
-    instanceError.value = cause instanceof Error ? cause.message : String(cause);
+    taskTrajectories.value = [];
+    taskTrajectoryError.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
-    instanceLoading.value = false;
+    taskTrajectoryLoading.value = false;
   }
 }
 
@@ -128,9 +138,7 @@ onMounted(async () => {
 const canCreate = computed(() => {
   if (submitting.value || createdTaskId.value) return false;
   if (!props.abilityFullName) return false;
-  return tab.value === "upload"
-    ? uploadedSourceDb.value !== ""
-    : instanceTrajectories.value.length > 0;
+  return tab.value === "upload" ? uploadedSourceDb.value !== "" : taskTrajectories.value.length > 0;
 });
 
 async function submit(): Promise<void> {
@@ -161,7 +169,7 @@ async function submit(): Promise<void> {
       }
       body.ability_root = matched.package_root;
     } else {
-      // 本实例选择：全纳入目录里与目标能力相关的轨迹交给 P0 过滤。
+      // 本任务选择：只提交测试轮次反查出的 session，让后端按 project+session 精选。
       const abilities = await api<Array<{ full_name: string; package_root: string }>>(
         "/api/v1/evolution/catalog/abilities",
       );
@@ -171,8 +179,11 @@ async function submit(): Promise<void> {
         return;
       }
       body = {
-        source_db: instanceTrajectories.value[0]?.source_db ?? "",
-        ability_root: matched.package_root,
+        ability_full_name: props.abilityFullName,
+        selections: taskTrajectories.value.map((item) => ({
+          project_id: item.project_id,
+          session_id: item.session_id,
+        })),
         model_endpoint: modelEndpoint.value || null,
         mode: "full",
       };
@@ -250,20 +261,23 @@ async function submit(): Promise<void> {
     </div>
 
     <div v-else class="workshop-evolution-tabpanel">
-      <p v-if="instanceLoading" class="workshop-muted">{{ t("common.loading") }}</p>
-      <p v-else-if="instanceError" class="workshop-evolution-error" role="alert">
-        {{ instanceError }}
+      <p v-if="taskTrajectoryLoading" class="workshop-muted">{{ t("common.loading") }}</p>
+      <p v-else-if="taskTrajectoryError" class="workshop-evolution-error" role="alert">
+        {{ taskTrajectoryError }}
       </p>
-      <p v-else-if="!instanceTrajectories.length" class="workshop-muted">
+      <p v-else-if="!taskTrajectories.length" class="workshop-muted">
         {{ t("workshop.evolution.instanceEmpty") }}
       </p>
       <ul v-else class="workshop-evolution-session-list">
-        <li v-for="item in instanceTrajectories.slice(0, 8)" :key="item.session_id">
+        <li
+          v-for="item in taskTrajectories.slice(0, 8)"
+          :key="`${item.project_id}:${item.session_id}`"
+        >
           <span>{{ item.title }}</span>
           <span class="workshop-muted">· {{ item.node_count }} nodes</span>
         </li>
-        <li v-if="instanceTrajectories.length > 8" class="workshop-muted">
-          + {{ instanceTrajectories.length - 8 }} …
+        <li v-if="taskTrajectories.length > 8" class="workshop-muted">
+          + {{ taskTrajectories.length - 8 }} …
         </li>
       </ul>
     </div>

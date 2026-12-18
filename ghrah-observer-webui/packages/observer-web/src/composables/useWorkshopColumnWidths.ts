@@ -17,11 +17,13 @@ const CHAT_STORAGE_KEY = "ghrah.workspace.workshop-chat-width";
 
 export const WORKSHOP_TREE_WIDTH_DEFAULT_REM = 10.5;
 export const WORKSHOP_TREE_WIDTH_MIN_REM = 9;
-export const WORKSHOP_TREE_WIDTH_MAX_REM = 16;
+/** 中间工作区必须保留的最小宽度；两侧栏的最大宽度由工坊自身宽度动态推导。 */
+export const WORKSHOP_MAIN_WIDTH_MIN_REM = 24;
+/** 栅格两条列间距合计；与 workshop-ide-main 的 gap 保持一致。 */
+export const WORKSHOP_COLUMN_GAP_REM = 1;
 
 export const WORKSHOP_CHAT_WIDTH_DEFAULT_REM = 30;
 export const WORKSHOP_CHAT_WIDTH_MIN_REM = 18;
-export const WORKSHOP_CHAT_WIDTH_MAX_REM = 36;
 
 /** 方向键每按一次的步长。 */
 export const WORKSHOP_COLUMN_WIDTH_STEP_REM = 1;
@@ -61,11 +63,12 @@ function normalize(
   value: string | number | null | undefined,
   fallback: number,
   min: number,
-  max: number,
+  max: number | null,
 ): number {
   if (value == null || (typeof value === "string" && value.trim() === "")) return fallback;
   const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(parsed)) return fallback;
+  if (max === null) return Number(Math.max(min, parsed).toFixed(2));
   // 两位小数足够，避免拖拽产生的浮点噪声写进存储。
   return Number(Math.min(max, Math.max(min, parsed)).toFixed(2));
 }
@@ -79,21 +82,11 @@ function applyChatWidth(value: number) {
 }
 
 export function normalizeWorkshopTreeWidth(value: string | number | null | undefined): number {
-  return normalize(
-    value,
-    WORKSHOP_TREE_WIDTH_DEFAULT_REM,
-    WORKSHOP_TREE_WIDTH_MIN_REM,
-    WORKSHOP_TREE_WIDTH_MAX_REM,
-  );
+  return normalize(value, WORKSHOP_TREE_WIDTH_DEFAULT_REM, WORKSHOP_TREE_WIDTH_MIN_REM, null);
 }
 
 export function normalizeWorkshopChatWidth(value: string | number | null | undefined): number {
-  return normalize(
-    value,
-    WORKSHOP_CHAT_WIDTH_DEFAULT_REM,
-    WORKSHOP_CHAT_WIDTH_MIN_REM,
-    WORKSHOP_CHAT_WIDTH_MAX_REM,
-  );
+  return normalize(value, WORKSHOP_CHAT_WIDTH_DEFAULT_REM, WORKSHOP_CHAT_WIDTH_MIN_REM, null);
 }
 
 function hasStoredWidth(value: string | null): boolean {

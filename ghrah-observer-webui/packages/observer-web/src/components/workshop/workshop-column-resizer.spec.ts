@@ -82,6 +82,23 @@ describe("WorkshopColumnResizer", () => {
     wrapper.unmount();
   });
 
+  it("动态上限允许超出旧固定值，只保留中间工作区最小宽", async () => {
+    const wrapper = mountInGrid("chat");
+    await wrapper.setProps({ max: 55 });
+    await wrapper.trigger("keydown", { key: "End" });
+    expect(wrapper.emitted("commit")).toEqual([[55]]);
+    wrapper.unmount();
+  });
+
+  it("无法测得父网格宽度时只用下限限制，不执行 End 提交", async () => {
+    const wrapper = mountInGrid("chat");
+    await wrapper.setProps({ max: null });
+    await wrapper.trigger("keydown", { key: "ArrowLeft" });
+    await wrapper.trigger("keydown", { key: "End" });
+    expect(wrapper.emitted("commit")).toEqual([[33]]);
+    wrapper.unmount();
+  });
+
   it("chat 指针拖拽先预览、松手才提交，位移按根字号换算", async () => {
     const wrapper = mountInGrid();
     await wrapper.trigger("pointerdown", { button: 0, pointerId: 1, clientX: 500 });

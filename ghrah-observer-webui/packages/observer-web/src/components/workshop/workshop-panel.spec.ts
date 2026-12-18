@@ -2965,7 +2965,7 @@ describe("WorkshopPanel IDE Shell", () => {
     expect(fileNode).toBeTruthy();
     await fileNode!.trigger("click");
     expect(wrapper.find(".workshop-main-pane h3").text()).toBe("SKILL.md");
-    expect(wrapper.find(".workshop-code").exists()).toBe(true);
+    expect(wrapper.find(".workshop-main-pane .markdown-body").exists()).toBe(true);
   });
 
   it("产物树五个分区固定存在且 spec:current 可点击回到 spec 上下文", async () => {
@@ -3096,8 +3096,13 @@ describe("WorkshopPanel IDE Shell", () => {
     );
     const wrapper = await mountAtReview();
     await flushPromises();
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileNode!.trigger("click");
+    await flushPromises();
     expect(read).toHaveBeenCalledWith("draft-abc", "skills/x/SKILL.md");
-    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v1");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("v1");
     const before = read.mock.calls.length;
     draftContent = "v2";
 
@@ -3112,7 +3117,35 @@ describe("WorkshopPanel IDE Shell", () => {
     useActionChainsStore().setChain(CHAIN, updated as never);
     await flushPromises();
     expect(read.mock.calls.length).toBeGreaterThan(before);
-    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v2");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("v2");
+  });
+
+  it("Markdown 文件按文档渲染，编辑时仍显示源码", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    vi.mocked(readDraftFile)
+      .mockReset()
+      .mockResolvedValue({
+        path: "skills/x/SKILL.md",
+        content: "# Skill title\n\n- step one",
+      } as never);
+    const wrapper = await mountAtReview();
+    await flushPromises();
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileNode!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("Skill title");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("step one");
+
+    const edit = wrapper
+      .findAll(".workshop-main-pane button")
+      .find((button) => button.text() === "Edit file");
+    await edit!.trigger("click");
+    expect(
+      (wrapper.find(".workshop-main-pane textarea").element as HTMLTextAreaElement).value,
+    ).toContain("# Skill title");
   });
 
   it("文件编辑中后台生成内容不覆盖用户草稿", async () => {
