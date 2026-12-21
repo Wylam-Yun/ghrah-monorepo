@@ -87,22 +87,35 @@ def test_payload_shape_matches_create_contract() -> None:
         "path_request",
     }
     assert payload["prompt"]["system_prompt"] is TESTER_SYSTEM_PROMPT
+    members = {item["member"] for item in payload["available_members"]}
+    assert "ghrah.shell.execute_command" in members
+    assert {
+        "ghrah.fs.delete_file",
+        "ghrah.fs.edit_file",
+        "ghrah.fs.list_directory",
+        "ghrah.fs.move_file",
+        "ghrah.fs.read_file",
+        "ghrah.fs.search_files",
+        "ghrah.fs.write_file",
+    } <= members
 
 
-def test_members_are_exactly_five_kernel_entries() -> None:
-    """测试 Agent 只带 5 个 kernel 成员：干净、无预挂业务成员（被测成员按任务挂载）。"""
+def test_members_are_kernel_entries_without_external_members() -> None:
+    """测试 Agent 只带 kernel 成员：无预挂业务成员（被测成员按任务挂载）。"""
     payload = create_payload()
     members = payload["available_members"]
-    assert {m["member"] for m in members} == {
+    member_names = {m["member"] for m in members}
+    assert {
         "ghrah.core.conversation",
         "ghrah.core.end_task",
         "ghrah.core.execute_tool",
         "ghrah.core.load_skill",
         "ghrah.core.search_tools",
-    }
+    } <= member_names
+    assert len(member_names) == len(members)
+    assert all(m["ability_type"] == "kernel" for m in members)
     for member in members:
         assert member["namespace"] == "ghrah"
-        assert member["name"] == "core"
         assert member["type"] == "operation"
         assert member["ability_type"] == "kernel"
         assert member["version"] is None
