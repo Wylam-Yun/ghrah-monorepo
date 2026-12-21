@@ -43,6 +43,8 @@ async def test_seed_creates_tester_template(service: AgentTemplateService) -> No
     from ghrah.subject.units.agent_template_control import _default_llm_endpoint
 
     assert config.model.endpoint_name == _default_llm_endpoint()
+    assert "`search_tools` 只列「可见但尚未绑定」的成员" in config.prompt.system_prompt
+    assert "返回空表示没有待绑定成员" in config.prompt.system_prompt
 
 
 async def test_seed_is_idempotent(service: AgentTemplateService) -> None:
