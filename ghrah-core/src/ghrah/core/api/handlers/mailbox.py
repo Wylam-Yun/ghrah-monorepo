@@ -112,6 +112,7 @@ def make_mailbox_handlers(store: MailboxQueries, registry: Any) -> dict[str, Han
                 content=request.content,
                 idempotency_key=request.idempotency_key,
                 metadata=metadata,
+                target_sessions=request.target_sessions,
                 delivery_policy=request.delivery_policy,
                 await_reply=request.await_reply,
             )

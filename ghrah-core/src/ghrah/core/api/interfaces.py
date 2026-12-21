@@ -221,6 +221,7 @@ class MailboxPublishExternalRequest(BaseModel):
     content: str
     idempotency_key: str
     metadata: dict[str, Any] | None = None
+    target_sessions: dict[str, str] | None = None
     content_blocks: list[InputContentBlock] | None = None
     delivery_policy: Literal["inject", "queue"] = "queue"
     await_reply: bool = True

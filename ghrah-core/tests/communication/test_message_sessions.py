@@ -667,6 +667,14 @@ async def test_offline_delivery_keeps_session_after_reopen(tmp_path):
                 kind=MessageKind.NOTIFICATION,
                 idempotency_key="offline",
             )
+            targeted = await mm.send_external(
+                sender="reader",
+                recipient_ids=("b",),
+                content="targeted",
+                idempotency_key="targeted",
+                target_sessions={"b": b1},
+            )
+            assert (await mm.get_deliveries(targeted.message_id))[0].target_session_id == b1
             b2 = await b.create_session(name="another")
             await b.activate_session(b2.session_id)
             await b._context_manager.persist()
