@@ -732,13 +732,22 @@ class StartupGrantMaterializer:
         instances, desired, bindings = await self._stored_facts_for(agent, only=(alias, member))
         if not bindings:
             return AuthorizedToolTable()
+        instance_by_alias = {instance.alias: instance for instance in instances}
+        sources = {
+            binding.alias: {
+                binding.member: self._resolved_operation(
+                    instance_by_alias[binding.alias], binding.member, None
+                )
+            }
+            for binding in bindings
+        }
         return self._instantiate(
             agent,
             [],
             instances,
             desired,
             bindings,
-            {},
+            sources,
             agent_name=agent_name,
         )
 
