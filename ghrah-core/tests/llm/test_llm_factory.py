@@ -55,6 +55,26 @@ def test_frozen_sdk_samples(name, adapter):
     )
 
 
+def test_endpoint_output_ceiling_fills_missing_request_budget():
+    """Capability ceilings become the request budget only when no budget is set.
+
+    Keep this contract during merges: provider defaults such as an 8192-token
+    gateway cutoff must not silently override an endpoint capability ceiling.
+    """
+    llm = LLMFactory.create(endpoint())
+    assert llm._max_tokens == 242_000
+
+
+def test_endpoint_without_output_ceiling_keeps_provider_default():
+    llm = LLMFactory.create(endpoint("responses"))
+    assert llm._max_tokens is None
+
+
+def test_explicit_request_budget_wins_over_endpoint_output_ceiling():
+    llm = LLMFactory.create(endpoint(), ModelOverrides(temperature=0, max_tokens=32))
+    assert llm._max_tokens == 32
+
+
 @pytest.mark.parametrize("provider", ["custom", "future-vendor", "anthropic"])
 def test_format_is_explicit_and_independent_of_provider(provider):
     assert isinstance(LLMFactory.create(endpoint(provider_type=provider)), OpenAIFormat)
