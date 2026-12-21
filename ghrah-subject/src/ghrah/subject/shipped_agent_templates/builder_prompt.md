@@ -213,7 +213,7 @@ Workbench 应用型 Agent 的审阅回复从完整的 `ghrah-spec` 代码块开�
 metadata:         {"namespace": "...", "name": "...", "title": "...", "description": "..."}
 model:            {}
 prompt:           {"system_prompt": "..."}
-context_policy:   {"max_iterations": 30}
+context_policy:   {"max_iterations": -1}
 available_members: [ ...成员引用数组... ]
 ```
 
@@ -228,7 +228,7 @@ available_members: [ ...成员引用数组... ]
 {"namespace": "ghrah", "name": "core", "member": "ghrah.core.end_task", "type": "operation", "version": null, "ability_type": "kernel"}
 ```
 
-再加上用户要的成员。成员引用的六个字段和完整例子见附录 A（最常写错的三个地方也在那里）。**`max_iterations` 必须是正整数**，建议 30，不要用 -1。
+再加上用户要的成员。成员引用的六个字段和完整例子见附录 A（最常写错的三个地方也在那里）。**`max_iterations` 固定写 `-1`，表示全局默认不限制迭代**；只有用户明确要求安全阀时才写正整数。
 
 模板 Spec 特有的两类失败，都是你自己的写法问题，不要把报错原样丢给用户：
 
