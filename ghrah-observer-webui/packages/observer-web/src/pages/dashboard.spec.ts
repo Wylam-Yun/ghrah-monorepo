@@ -20,6 +20,11 @@ import { nextTick } from "vue";
 const switchProjectMock = vi.fn();
 const switchRoomMock = vi.fn();
 const selectAgentMock = vi.fn();
+const flushAndReleaseWorkshopStoreMock = vi.hoisted(() => vi.fn());
+vi.mock("@/components/workshop/workshop-storage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/workshop/workshop-storage")>()),
+  flushAndReleaseWorkshopStore: flushAndReleaseWorkshopStoreMock,
+}));
 vi.mock("@/composables/useObserver", () => ({
   useObserver: () => ({
     switchProject: switchProjectMock,
@@ -131,6 +136,7 @@ const AgentListStub = {
 };
 
 type DashboardTab = { id: string; target: { checkId?: string; taskId?: string } };
+const workshopPanelLifecycle = { mounted: 0, unmounted: 0 };
 
 function project(id: string, name: string): ProjectInfoPayload {
   return {
@@ -181,6 +187,12 @@ function mountDashboard() {
         AgentsOverviewPanel: { template: "<div>agents panel</div>" },
         WorkshopPanel: {
           emits: ["openQualityCheck", "openEvolutionCheck"],
+          mounted() {
+            workshopPanelLifecycle.mounted += 1;
+          },
+          unmounted() {
+            workshopPanelLifecycle.unmounted += 1;
+          },
           template: `<div>
             <button id="open-check-one" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-one' })">check one</button>
             <button id="open-check-two" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-two' })">check two</button>
@@ -207,6 +219,10 @@ describe("Dashboard workspace tabs", () => {
     switchProjectMock.mockReset();
     switchRoomMock.mockReset();
     selectAgentMock.mockReset();
+    flushAndReleaseWorkshopStoreMock.mockReset();
+    flushAndReleaseWorkshopStoreMock.mockResolvedValue(true);
+    workshopPanelLifecycle.mounted = 0;
+    workshopPanelLifecycle.unmounted = 0;
 
     installMatchMedia();
     // 侧边栏状态是模块级单例；每个用例前恢复为展开，避免相互污染。
@@ -425,6 +441,53 @@ describe("Dashboard workspace tabs", () => {
     await wrapper.find("#open-chain").trigger("click");
 
     expect(wrapper.findAll(".workspace-tab")).toHaveLength(1);
+  });
+
+  it("keeps a switched-away workshop cached, but unmounts it when its inactive tab closes", async () => {
+    const wrapper = mountDashboard();
+    await wrapper.find("#open-workshop").trigger("click");
+    await wrapper.find("#open-changes").trigger("click");
+    await nextTick();
+
+    // 切走只是 deactivated，不是 close：实例仍留给快速切回。
+    expect(workshopPanelLifecycle.mounted).toBe(1);
+    expect(workshopPanelLifecycle.unmounted).toBe(0);
+
+    const workshopTab = wrapper
+      .findAll(".workspace-tab")
+      .find((tab) => tab.text().includes("Studio"));
+    expect(workshopTab).toBeDefined();
+    await workshopTab?.find("button").trigger("click");
+    await nextTick();
+    await nextTick();
+
+    expect(wrapper.findAll(".workspace-tab").some((tab) => tab.text().includes("Studio"))).toBe(
+      false,
+    );
+    expect(workshopPanelLifecycle.unmounted).toBe(1);
+    expect(flushAndReleaseWorkshopStoreMock).toHaveBeenCalledWith("p1");
+  });
+
+  it("unmounts an active workshop instead of moving it into KeepAlive when its tab closes", async () => {
+    const wrapper = mountDashboard();
+    await wrapper.find("#open-workshop").trigger("click");
+    await nextTick();
+    expect(workshopPanelLifecycle.mounted).toBe(1);
+
+    const workshopTab = wrapper
+      .findAll(".workspace-tab")
+      .find((tab) => tab.text().includes("Studio"));
+    expect(workshopTab).toBeDefined();
+    await workshopTab?.find("button").trigger("click");
+    await nextTick();
+    await nextTick();
+
+    expect(workshopPanelLifecycle.unmounted).toBe(1);
+    expect(flushAndReleaseWorkshopStoreMock).toHaveBeenCalledWith("p1");
+
+    await wrapper.find("#open-workshop").trigger("click");
+    await nextTick();
+    expect(workshopPanelLifecycle.mounted).toBe(2);
   });
 
   it("closes room and chain tabs when remote state invalidates their targets", async () => {

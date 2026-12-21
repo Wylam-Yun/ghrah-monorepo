@@ -13,7 +13,9 @@ import {
   QualityCheckSummaryViewSchema,
 } from "@ghrah/protocol";
 import { useConnectionStore } from "@ghrah/observer-core";
-import { computed, getCurrentInstance, onUnmounted, ref } from "vue";
+import { computed, getCurrentInstance, onUnmounted, ref, watch } from "vue";
+
+import { useUiActive } from "./useUiActive";
 
 export type QualityTask = QualityCheckSummaryView;
 
@@ -52,6 +54,23 @@ export type CreateQualityTaskInput = (
 const POLL_INTERVAL_MS = 1500;
 const ACTIVE_STATES = new Set(["queued", "running"]);
 const API_PREFIX = "/api/v1/quality";
+const STATUS_CACHE_LIMIT = 100;
+const REPORT_CACHE_LIMIT = 100;
+
+function mergeBoundedCache<T>(
+  current: Record<string, T>,
+  additions: Record<string, T>,
+  limit: number,
+): Record<string, T> {
+  const next = { ...current };
+  for (const [key, value] of Object.entries(additions)) {
+    delete next[key];
+    next[key] = value;
+  }
+  const keys = Object.keys(next);
+  for (const key of keys.slice(0, Math.max(0, keys.length - limit))) delete next[key];
+  return next;
+}
 
 function normaliseBase(value: string | null | undefined): string {
   return (value ?? "").replace(/\/$/, "");
@@ -165,29 +184,63 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
   const reports = ref<Record<string, QualityCheckReportView>>({});
   const loading = ref(false);
   const error = ref<string | null>(null);
+  const uiActive = useUiActive();
   let timer: ReturnType<typeof setInterval> | undefined;
+  let pollRequested = false;
+  let pollInFlight = false;
+  let pollQueued = false;
+  let automaticGeneration = 0;
+  let connectRequested = false;
+  let configLoaded = false;
 
   const connected = computed(() => resolveQualityApiBase().length > 0);
   const activeTasks = computed(() => tasks.value.filter((task) => ACTIVE_STATES.has(task.state)));
 
-  async function loadConfig(): Promise<void> {
+  async function requestConfig(): Promise<string> {
     const payload = (await qualityRequest(`${API_PREFIX}/config`)) as { root?: string };
-    root.value = payload.root ?? "";
+    return payload.root ?? "";
+  }
+
+  async function requestTasks(): Promise<QualityTask[]> {
+    const query = new URLSearchParams({ limit: "100" });
+    if (projectId.value) query.set("project_id", projectId.value);
+    const payload = (await qualityRequest(`${API_PREFIX}/tasks?${query.toString()}`)) as {
+      items?: unknown[];
+    };
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    return items.map((item) => QualityCheckSummaryViewSchema.parse(item));
   }
 
   async function refresh(): Promise<void> {
     loading.value = true;
     try {
-      const query = new URLSearchParams({ limit: "100" });
-      if (projectId.value) query.set("project_id", projectId.value);
-      const payload = (await qualityRequest(`${API_PREFIX}/tasks?${query.toString()}`)) as {
-        items?: unknown[];
-      };
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      tasks.value = items.map((item) => QualityCheckSummaryViewSchema.parse(item));
+      tasks.value = await requestTasks();
       error.value = null;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  function automaticResultCurrent(generation: number): boolean {
+    return generation === automaticGeneration && uiActive.value;
+  }
+
+  /** 恢复活跃时的补读：结果只在仍是同一代且仍活跃时提交。 */
+  async function refreshAutomatic(generation: number): Promise<boolean> {
+    loading.value = true;
+    try {
+      const items = await requestTasks();
+      if (!automaticResultCurrent(generation)) return false;
+      tasks.value = items;
+      error.value = null;
+      return true;
+    } catch (cause) {
+      if (automaticResultCurrent(generation)) {
+        error.value = cause instanceof Error ? cause.message : String(cause);
+      }
+      return false;
     } finally {
       loading.value = false;
     }
@@ -239,11 +292,15 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
     return options.filter((item) => item.ability && item.version && item.skill);
   }
 
+  async function requestStatus(checkId: string): Promise<QualityCheckStatusView> {
+    const payload = await qualityRequest(`${API_PREFIX}/tasks/${encodeURIComponent(checkId)}`);
+    return QualityCheckStatusViewSchema.parse(payload);
+  }
+
   async function fetchStatus(checkId: string): Promise<QualityCheckStatusView | null> {
     try {
-      const payload = await qualityRequest(`${API_PREFIX}/tasks/${encodeURIComponent(checkId)}`);
-      const status = QualityCheckStatusViewSchema.parse(payload);
-      statuses.value = { ...statuses.value, [checkId]: status };
+      const status = await requestStatus(checkId);
+      statuses.value = mergeBoundedCache(statuses.value, { [checkId]: status }, STATUS_CACHE_LIMIT);
       return status;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -251,13 +308,17 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
     }
   }
 
+  async function requestReport(checkId: string): Promise<QualityCheckReportView> {
+    const payload = await qualityRequest(
+      `${API_PREFIX}/tasks/${encodeURIComponent(checkId)}/report`,
+    );
+    return QualityCheckReportViewSchema.parse(payload);
+  }
+
   async function fetchReport(checkId: string): Promise<QualityCheckReportView | null> {
     try {
-      const payload = await qualityRequest(
-        `${API_PREFIX}/tasks/${encodeURIComponent(checkId)}/report`,
-      );
-      const report = QualityCheckReportViewSchema.parse(payload);
-      reports.value = { ...reports.value, [checkId]: report };
+      const report = await requestReport(checkId);
+      reports.value = mergeBoundedCache(reports.value, { [checkId]: report }, REPORT_CACHE_LIMIT);
       return report;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -286,10 +347,11 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
         `${API_PREFIX}/tasks/${encodeURIComponent(checkId)}/start`,
         { method: "POST" },
       );
-      statuses.value = {
-        ...statuses.value,
-        [checkId]: QualityCheckStatusViewSchema.parse(payload),
-      };
+      statuses.value = mergeBoundedCache(
+        statuses.value,
+        { [checkId]: QualityCheckStatusViewSchema.parse(payload) },
+        STATUS_CACHE_LIMIT,
+      );
       await refresh();
       return true;
     } catch (cause) {
@@ -304,10 +366,11 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
         `${API_PREFIX}/tasks/${encodeURIComponent(checkId)}/cancel`,
         { method: "POST" },
       );
-      statuses.value = {
-        ...statuses.value,
-        [checkId]: QualityCheckStatusViewSchema.parse(payload),
-      };
+      statuses.value = mergeBoundedCache(
+        statuses.value,
+        { [checkId]: QualityCheckStatusViewSchema.parse(payload) },
+        STATUS_CACHE_LIMIT,
+      );
       await refresh();
       return true;
     } catch (cause) {
@@ -316,46 +379,172 @@ export function useQualityCheck({ pollOnConnect = true } = {}) {
     }
   }
 
-  function stopPolling(): void {
+  function clearPollTimer(): void {
     if (timer) clearInterval(timer);
     timer = undefined;
   }
 
-  function startPolling(): void {
+  function syncPollTimer(): void {
+    const shouldRun = pollRequested && uiActive.value && activeTasks.value.length > 0;
+    if (!shouldRun) {
+      clearPollTimer();
+      return;
+    }
     if (timer) return;
     timer = setInterval(() => {
       void poll();
     }, POLL_INTERVAL_MS);
   }
 
-  async function poll(): Promise<void> {
-    const activeIds = activeTasks.value.map((task) => task.check_id);
-    if (activeIds.length > 0) {
-      await Promise.all(activeIds.map((checkId) => fetchStatus(checkId)));
-      await refresh();
-    }
-    // A task may finish between two ticks; pick up the report even when nothing is active now.
-    const missing = tasks.value.filter(
-      (task) => task.state === "done" && !reports.value[task.check_id],
-    );
-    await Promise.all(missing.map((task) => fetchReport(task.check_id)));
-    if (activeTasks.value.length === 0) stopPolling();
+  function stopPolling(): void {
+    pollRequested = false;
+    pollQueued = false;
+    clearPollTimer();
   }
 
+  function startPolling(): void {
+    pollRequested = true;
+    syncPollTimer();
+  }
+
+  /** 被动轮询串行化；运行期间到来的 tick 合并成一次尾随补读。 */
+  async function poll(preferLoadedTasks = false): Promise<void> {
+    if (pollInFlight) {
+      pollQueued = true;
+      return;
+    }
+    pollInFlight = true;
+    try {
+      let useLoadedTasks = preferLoadedTasks;
+      do {
+        pollQueued = false;
+        await pollOnce(useLoadedTasks);
+        useLoadedTasks = false;
+      } while (pollQueued && uiActive.value);
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  async function pollOnce(preferLoadedTasks = false): Promise<void> {
+    if (!uiActive.value) return;
+    const generation = automaticGeneration;
+    const activeIds = activeTasks.value.map((task) => task.check_id);
+    try {
+      const nextStatuses: Record<string, QualityCheckStatusView> = {};
+      const nextReports: Record<string, QualityCheckReportView> = {};
+      let firstError: unknown = null;
+      let nextTasks: QualityTask[] | null = preferLoadedTasks ? tasks.value : null;
+      if (activeIds.length > 0) {
+        await Promise.all(
+          activeIds.map(async (checkId) => {
+            try {
+              nextStatuses[checkId] = await requestStatus(checkId);
+            } catch (cause) {
+              firstError ??= cause;
+            }
+          }),
+        );
+        if (!automaticResultCurrent(generation)) return;
+        if (!nextTasks) nextTasks = await requestTasks();
+        nextTasks = nextTasks.map((task) => {
+          const status = nextStatuses[task.check_id];
+          return status ? { ...task, state: status.state } : task;
+        });
+      }
+      if (!automaticResultCurrent(generation)) return;
+      // A task may finish between two ticks; pick up the report even when nothing is active now.
+      const reportSource = nextTasks ?? tasks.value;
+      const missing = reportSource.filter(
+        (task) => task.state === "done" && !reports.value[task.check_id],
+      );
+      await Promise.all(
+        missing.map(async (task) => {
+          try {
+            nextReports[task.check_id] = await requestReport(task.check_id);
+          } catch (cause) {
+            firstError ??= cause;
+          }
+        }),
+      );
+      if (!automaticResultCurrent(generation)) return;
+      if (Object.keys(nextStatuses).length > 0) {
+        statuses.value = mergeBoundedCache(statuses.value, nextStatuses, STATUS_CACHE_LIMIT);
+      }
+      if (nextTasks) tasks.value = nextTasks;
+      if (Object.keys(nextReports).length > 0) {
+        reports.value = mergeBoundedCache(reports.value, nextReports, REPORT_CACHE_LIMIT);
+      }
+      error.value = firstError
+        ? firstError instanceof Error
+          ? firstError.message
+          : String(firstError)
+        : null;
+      if (activeTasks.value.length === 0) {
+        pollRequested = false;
+        clearPollTimer();
+      } else {
+        syncPollTimer();
+      }
+    } catch (cause) {
+      if (!automaticResultCurrent(generation)) return;
+      error.value = cause instanceof Error ? cause.message : String(cause);
+    }
+  }
+
+  async function resumeAutomaticPoll(): Promise<void> {
+    const generation = automaticGeneration;
+    if (!(await refreshAutomatic(generation))) return;
+    if (!automaticResultCurrent(generation)) return;
+    await poll(true);
+    syncPollTimer();
+  }
+
+  watch(uiActive, (active) => {
+    if (!active) {
+      automaticGeneration += 1;
+      pollQueued = false;
+      clearPollTimer();
+      return;
+    }
+    if (!connectRequested) return;
+    if (pollOnConnect) {
+      if (!configLoaded) void connect(projectId.value).catch(() => undefined);
+      else void resumeAutomaticPoll();
+      return;
+    }
+    syncPollTimer();
+  });
+
   async function connect(nextProjectId: string | null = null): Promise<void> {
+    connectRequested = true;
     if (projectId.value !== nextProjectId) {
+      automaticGeneration += 1;
       stopPolling();
       tasks.value = [];
       statuses.value = {};
       reports.value = {};
       projectId.value = nextProjectId;
     }
-    await loadConfig();
-    await refresh();
+    if (!uiActive.value) return;
+    const generation = automaticGeneration;
+    if (!configLoaded) {
+      const configRoot = await requestConfig();
+      if (!automaticResultCurrent(generation)) return;
+      root.value = configRoot;
+      configLoaded = true;
+    }
+    if (!(await refreshAutomatic(generation))) return;
+    if (!automaticResultCurrent(generation)) return;
     if (pollOnConnect && activeTasks.value.length > 0) startPolling();
   }
 
-  if (getCurrentInstance()) onUnmounted(stopPolling);
+  if (getCurrentInstance()) {
+    onUnmounted(() => {
+      automaticGeneration += 1;
+      stopPolling();
+    });
+  }
 
   return {
     root,

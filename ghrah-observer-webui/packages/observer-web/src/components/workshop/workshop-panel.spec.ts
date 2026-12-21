@@ -134,8 +134,15 @@ const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
  */
 const liveWrappers: Array<{ unmount: () => void }> = [];
 
+function setDocumentHidden(hidden: boolean): void {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
 afterEach(() => {
   for (const wrapper of liveWrappers.splice(0)) wrapper.unmount();
+  setDocumentHidden(false);
+  vi.useRealTimers();
 });
 
 beforeEach(() => {
@@ -1944,6 +1951,75 @@ describe("WorkshopPanel 环境测试页：用例", () => {
     expect(wrapper.find(".workshop-test-cases-panel").text()).not.toContain("Pass");
   });
 
+  it("浏览器隐藏时暂停用例同步；恢复可见时只补读一轮再按原节拍恢复", async () => {
+    vi.useFakeTimers();
+    await mockBuilderTurnTexts([fencedCase("后台同步用例")]);
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    expect(caseTexts(wrapper)).toEqual(["后台同步用例"]);
+    const list = vi.mocked(listAgentTurns);
+    const baselineListCalls = list.mock.calls.filter(
+      (call) => call[0] === PROJECT_ID && call[1] === BUILDER.agentId,
+    ).length;
+    expect(baselineListCalls).toBeGreaterThan(0);
+
+    setDocumentHidden(true);
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(9300);
+    await flushPromises();
+    expect(
+      list.mock.calls.filter((call) => call[0] === PROJECT_ID && call[1] === BUILDER.agentId),
+    ).toHaveLength(baselineListCalls);
+
+    setDocumentHidden(false);
+    await nextTick();
+    await flushPromises();
+    expect(
+      list.mock.calls.filter((call) => call[0] === PROJECT_ID && call[1] === BUILDER.agentId),
+    ).toHaveLength(baselineListCalls + 1);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await flushPromises();
+    expect(
+      list.mock.calls.filter((call) => call[0] === PROJECT_ID && call[1] === BUILDER.agentId),
+    ).toHaveLength(baselineListCalls + 2);
+  });
+
+  it("隐藏期间返回的用例同步被丢弃后，恢复可见仍会立刻补一轮", async () => {
+    vi.useFakeTimers();
+    const list = vi.mocked(listAgentTurns);
+    let resolveFirstList!: () => void;
+    let firstBuilderList = true;
+    list.mockImplementation((projectId: string, agentId: string) => {
+      if (projectId !== PROJECT_ID || agentId !== BUILDER.agentId) {
+        return Promise.resolve({ agent_id: agentId, items: [] } as never);
+      }
+      if (firstBuilderList) {
+        firstBuilderList = false;
+        return new Promise((resolve) => {
+          resolveFirstList = () => resolve({ agent_id: agentId, items: [] } as never);
+        }) as never;
+      }
+      return Promise.resolve({ agent_id: agentId, items: [] } as never);
+    });
+    const wrapper = await mountAtTesting([]);
+    await flushPromises();
+    const builderListCalls = () =>
+      list.mock.calls.filter((call) => call[0] === PROJECT_ID && call[1] === BUILDER.agentId)
+        .length;
+    expect(wrapper.exists()).toBe(true);
+    expect(builderListCalls()).toBe(1);
+
+    setDocumentHidden(true);
+    await nextTick();
+    setDocumentHidden(false);
+    await nextTick();
+    resolveFirstList();
+    await flushPromises();
+
+    expect(builderListCalls()).toBe(2);
+  });
+
   it("用户改过自动同步来的用例后，链里的原始正文不会再作为新用例加回来", async () => {
     vi.useFakeTimers();
     await mockBuilderTurnTexts([fencedCase("原始用例")]);
@@ -2511,6 +2587,32 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
         }) as never,
     );
   }
+
+  it("隐藏期间返回的进化列表被丢弃后，恢复可见仍会立刻补一轮", async () => {
+    vi.useFakeTimers();
+    let resolveFirstList!: () => void;
+    let firstList = true;
+    vi.mocked(listWorkshopEvolutionTasks).mockImplementation(() => {
+      if (firstList) {
+        firstList = false;
+        return new Promise((resolve) => {
+          resolveFirstList = () => resolve([] as never);
+        }) as never;
+      }
+      return Promise.resolve([] as never);
+    });
+    await mountTestingWithEvolution({ evolutionTaskIds: [] });
+    expect(vi.mocked(listWorkshopEvolutionTasks).mock.calls).toHaveLength(1);
+
+    setDocumentHidden(true);
+    await nextTick();
+    setDocumentHidden(false);
+    await nextTick();
+    resolveFirstList();
+    await flushPromises();
+
+    expect(vi.mocked(listWorkshopEvolutionTasks).mock.calls).toHaveLength(2);
+  });
 
   it("任务行显示相位/候选/补丁/完成时间/评测摘要；失败与复核可见；报告精确跳转", async () => {
     vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([
@@ -3273,6 +3375,76 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
     const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
     expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual(["turn-1", "turn-2", "turn-3"]);
+  });
+
+  it("浏览器隐藏时暂停 testagent 轨迹轮询；恢复可见时只补一轮", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    list.mockImplementation((projectId: string, agentId: string, limit?: number) => {
+      if (projectId === PROJECT_ID && agentId === TESTAGENT.agentId && limit === 1) {
+        return Promise.resolve({
+          agent_id: agentId,
+          items: [{ turn_id: "turn-bg", status: "running", injections: 0 }],
+        } as never);
+      }
+      return Promise.resolve({ agent_id: agentId, items: [] } as never);
+    });
+    detail.mockResolvedValue(turnDetail("turn-bg", "running") as never);
+
+    await mountTesting();
+    await flushPromises();
+    const traceListCalls = () =>
+      list.mock.calls.filter(
+        (call) => call[0] === PROJECT_ID && call[1] === TESTAGENT.agentId && call[2] === 1,
+      ).length;
+    const baseline = traceListCalls();
+    expect(baseline).toBeGreaterThan(0);
+
+    setDocumentHidden(true);
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(12000);
+    await flushPromises();
+    expect(traceListCalls()).toBe(baseline);
+
+    setDocumentHidden(false);
+    await nextTick();
+    await flushPromises();
+    expect(traceListCalls()).toBe(baseline + 1);
+
+    await vi.advanceTimersByTimeAsync(4000);
+    await flushPromises();
+    expect(traceListCalls()).toBe(baseline + 2);
+  });
+
+  it("卸载后轨迹轮询定时器真正清除，不保留空转定时器", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    list.mockImplementation((projectId: string, agentId: string, limit?: number) => {
+      if (projectId === PROJECT_ID && agentId === TESTAGENT.agentId && limit === 1) {
+        return Promise.resolve({
+          agent_id: agentId,
+          items: [{ turn_id: "turn-unmount", status: "running", injections: 0 }],
+        } as never);
+      }
+      return Promise.resolve({ agent_id: agentId, items: [] } as never);
+    });
+    detail.mockResolvedValue(turnDetail("turn-unmount", "running") as never);
+
+    const wrapper = await mountTesting();
+    await flushPromises();
+    const traceListCalls = () =>
+      list.mock.calls.filter(
+        (call) => call[0] === PROJECT_ID && call[1] === TESTAGENT.agentId && call[2] === 1,
+      ).length;
+    const baseline = traceListCalls();
+    expect(baseline).toBeGreaterThan(0);
+
+    wrapper.unmount();
+    await vi.advanceTimersByTimeAsync(12000);
+    await flushPromises();
+    expect(traceListCalls()).toBe(baseline);
   });
 
   it("轮询间隔重复触发：非终态轮次会刷新详情", async () => {
