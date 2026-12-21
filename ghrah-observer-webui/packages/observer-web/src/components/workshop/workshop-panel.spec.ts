@@ -1127,6 +1127,10 @@ describe("WorkshopPanel 新建能力", () => {
   });
 
   it("有实质内容的任务点「新建能力」仍会关闭旧任务并新开一条", async () => {
+    observerMock.createRoom.mockResolvedValueOnce({
+      success: true,
+      data: { room: { room_id: "room-task-new" } },
+    });
     const old = makeTask("old-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -1141,6 +1145,47 @@ describe("WorkshopPanel 新建能力", () => {
     expect(index.tasks["old-1"].endedAt).toBeTruthy();
     expect(index.currentTaskId).not.toBe("old-1");
     expect(Object.keys(index.tasks)).toHaveLength(2);
+    expect(observerMock.createRoom).toHaveBeenCalledWith(
+      PROJECT_ID,
+      expect.stringMatching(/^task-[0-9a-f]{8}$/),
+    );
+  });
+
+  it("从记录恢复任务会切换到该任务专属 Room，不沿用当前聊天记录", async () => {
+    observerMock.createRoom
+      .mockResolvedValueOnce({
+        success: true,
+        data: { room: { room_id: "room-current" } },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: { room: { room_id: "room-restored" } },
+      });
+    const current = makeTask("task-current", {
+      currentNode: "requirements",
+      furthestNode: "requirements",
+      sessionName: "task-current",
+    });
+    const restored = makeTask("task-restored", {
+      currentNode: "review",
+      furthestNode: "review",
+      sessionName: "task-restored",
+      sessionId: "s-restored",
+      title: "可恢复任务",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current, restored],
+      currentTaskId: "task-current",
+    });
+    await flushPromises();
+    expect(observerMock.createRoom).toHaveBeenCalledWith(PROJECT_ID, "task-current");
+
+    await headButton(wrapper, "Records").trigger("click");
+    wrapper.find(".workshop-record-resume[data-task-id='task-restored']").trigger("click");
+    await flushPromises();
+
+    expect(observerMock.createRoom).toHaveBeenCalledWith(PROJECT_ID, "task-restored");
+    expect(observerMock.loadTranscript).toHaveBeenLastCalledWith("room-restored");
   });
 
   it("旧任务没做完也能开新的，旧任务原样留在记录里不被覆盖", async () => {

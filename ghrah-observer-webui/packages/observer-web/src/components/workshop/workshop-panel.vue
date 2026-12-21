@@ -788,7 +788,7 @@ let roomSetup: Promise<void> | undefined;
 function ensureRoom() {
   const current = builder.value;
   // client 在首轮同步结束后才可用，此时才能判断有没有可复用的房间。
-  if (!observer.ready.value || !current || roomId.value) return;
+  if (!storeReady.value || !observer.ready.value || !current || roomId.value) return;
   roomSetup ??= setupRoom(current).finally(() => {
     roomSetup = undefined;
   });
@@ -798,49 +798,26 @@ function ensureRoom() {
 async function setupRoom(current: NonNullable<typeof builder.value>) {
   roomError.value = "";
   try {
+    const roomName = task.value?.sessionName || t("workshop.roomName");
     const existing = rooms
       .roomsForProject(props.projectId)
-      .filter((room) =>
-        room.members.some(
-          (member) =>
-            member.subject_type === "agent" &&
-            (member.subject === current.agentId || member.subject === current.agentName),
-        ),
-      )
+      .filter((room) => room.name === roomName)
       .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
     if (existing) {
       roomId.value = existing.room_id;
     } else {
-      // 找不到「构造 Agent 在内的房间」时先复用：把构造 Agent 加回最近的
-      // 旧工坊房间（重建构造 Agent 会掉出房间，每次新建一个房间只会越积越多，
-      // 历史对话也被切开）。没有可复用的才新建。
-      const stale = rooms
-        .roomsForProject(props.projectId)
-        .filter((room) => room.name === t("workshop.roomName"))
-        .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
-      if (stale) {
-        const rejoined = await observer.joinRoom(
-          stale.room_id,
-          current.agentId,
-          "agent",
-          current.agentName,
-        );
-        if (!rejoined?.success) throw new Error(rejoined?.error || t("workshop.errors.joinFailed"));
-        roomId.value = stale.room_id;
-      } else {
-        const created = await observer.createRoom(props.projectId, t("workshop.roomName"));
-        const room = (created?.data as { room?: RoomInfoPayload } | null)?.room;
-        if (!created?.success || !room)
-          throw new Error(created?.error || t("workshop.errors.roomFailed"));
-        const joined = await observer.joinRoom(
-          room.room_id,
-          current.agentId,
-          "agent",
-          current.agentName,
-        );
-        if (!joined?.success) throw new Error(joined?.error || t("workshop.errors.joinFailed"));
-        roomId.value = room.room_id;
-      }
+      const created = await observer.createRoom(props.projectId, roomName);
+      const room = (created?.data as { room?: RoomInfoPayload } | null)?.room;
+      if (!created?.success || !room)
+        throw new Error(created?.error || t("workshop.errors.roomFailed"));
+      const joined = await observer.joinRoom(
+        room.room_id,
+        current.agentId,
+        "agent",
+        current.agentName,
+      );
+      if (!joined?.success) throw new Error(joined?.error || t("workshop.errors.joinFailed"));
+      roomId.value = room.room_id;
     }
     await observer.loadTranscript(roomId.value);
   } catch (error) {
@@ -1193,6 +1170,8 @@ async function startTask(kind?: WorkshopArtifactKind) {
   // 换任务清空编辑残留与上一任务的选中对象：不能把旧任务的文件或 Spec 视图带过来。
   resetTaskEditingState();
   navigateToNode("requirements");
+  roomSetup = undefined;
+  roomId.value = "";
   // 新任务重开停止点确认链路：上一任务的「确认创建」已发标记不能带过来，
   // 否则第二个 agent_template 任务永远等不到补发。
   createConfirmationSent.value = false;
@@ -3938,8 +3917,11 @@ function openRecord(taskId: string) {
   autoApproveTemplateSteps.value = { save: false, instantiate: false };
   createConfirmationSent.value = false;
   navigateToNode(next.currentNode);
+  roomSetup = undefined;
+  roomId.value = "";
   if (next.sessionName && !next.sessionId) void ensureTaskSession(next);
   void activateTaskSession(next);
+  void ensureRoom();
 }
 
 function openRecordHistory(taskId: string) {
@@ -4018,7 +4000,7 @@ function specVersionSuffix(version: WorkshopSpecSnapshot): string {
 }
 
 watch(
-  [() => props.projectId, () => builder.value?.agentId, observer.ready],
+  [() => props.projectId, () => builder.value?.agentId, observer.ready, () => storeReady.value],
   () => void ensureRoom(),
   { immediate: true },
 );
