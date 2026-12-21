@@ -101,13 +101,13 @@ describe("buildWorkshopArtifactTree", () => {
     expect(findArtifactNode(fileTree, "artifact:agent-template")).toBeNull();
   });
 
-  it("常见文本扩展标记为 text/editable；未知扩展 fallback 为 unknown 且不可编辑", () => {
+  it("Markdown 标记为 markdown/editable；常见文本标记为 text；未知扩展不可编辑", () => {
     const tree = buildWorkshopArtifactTree({
       ...baseInput,
       files: ["SKILL.md", "script.py", "conf.yaml", "data.bin", "image.png"],
       furthestNode: "review",
     });
-    expect(findArtifactNode(tree, "file:SKILL.md")?.format).toBe("text");
+    expect(findArtifactNode(tree, "file:SKILL.md")?.format).toBe("markdown");
     expect(findArtifactNode(tree, "file:SKILL.md")?.editable).toBe(true);
     expect(findArtifactNode(tree, "file:script.py")?.format).toBe("text");
     expect(findArtifactNode(tree, "file:conf.yaml")?.format).toBe("text");

@@ -77,6 +77,31 @@ describe("TurnCard", () => {
     expect(wrapper.find(".tc-skeleton").exists()).toBe(false);
   });
 
+  it("can default-expand for trace views and opens a single message node directly", () => {
+    const node = ActionNodeSchema.parse({
+      id: "node-1",
+      ability_names: ["conversation"],
+      messages_delta: [
+        {
+          role: "ai",
+          content_blocks: [{ type: "text", text: "完整回复第一行\n完整回复第二行" }],
+        },
+      ],
+    });
+    const wrapper = mount(TurnCard, {
+      props: {
+        roomId,
+        turn: completed,
+        detail: { turn: completed, nodes: [node] },
+        defaultExpanded: true,
+      },
+    });
+    expect(wrapper.attributes("data-expanded")).toBe("true");
+    expect(wrapper.get(".tc-body").element.hasAttribute("hidden")).toBe(false);
+    expect(wrapper.get("details").element.open).toBe(true);
+    expect(wrapper.get(".node-detail").text()).toContain("完整回复第二行");
+  });
+
   it("does not treat an empty cached detail as an empty turn when nodes are recorded", async () => {
     const wrapper = mount(TurnCard, {
       props: { roomId, turn: completed, detail: { turn: completed, nodes: [] } },

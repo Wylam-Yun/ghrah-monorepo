@@ -121,7 +121,7 @@ async function submit(): Promise<void> {
       <span>{{ t("workshop.quality.timeout") }}</span>
       <UiSelect v-model="timeoutSeconds">
         <option value="300">300s</option>
-        <option value="900">900s（推荐）</option>
+        <option value="900">900s{{ t("workshop.quality.timeoutRecommended") }}</option>
         <option value="1800">1800s</option>
       </UiSelect>
     </label>
@@ -163,7 +163,7 @@ async function submit(): Promise<void> {
   word-break: break-all;
 }
 .workshop-quality-error {
-  color: var(--color-danger, #c53030);
+  color: var(--color-danger);
   margin: 0.5rem 0;
 }
 </style>

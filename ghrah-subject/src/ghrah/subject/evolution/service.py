@@ -609,7 +609,7 @@ class EvolutionService:
             if endpoint.model_type == "llm"
         ]
 
-    def list_tasks(self) -> list[dict[str, Any]]:
+    def list_tasks(self, *, ability_full_name: str | None = None) -> list[dict[str, Any]]:
         if not (self.config.root / "evolution.db").is_file():
             return []
         items: list[dict[str, Any]] = []
@@ -620,6 +620,12 @@ class EvolutionService:
                 items.append(self.get(task.task_id))
             except TaskNotFoundError, ValueError, OSError:
                 continue
+        if ability_full_name is not None:
+            items = [
+                item
+                for item in items
+                if (item.get("ability") or {}).get("full_name") == ability_full_name
+            ]
         items.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
         return items
 
@@ -875,6 +881,7 @@ class EvolutionService:
         limit: int = 50,
         cursor: str | None = None,
         status: str | None = None,
+        ability_full_name: str | None = None,
     ) -> dict[str, Any]:
         """任务列表摘要 + cursor 分页；不加载阶段 payload。"""
         if not (self.config.root / "evolution.db").is_file():
@@ -886,6 +893,7 @@ class EvolutionService:
                 limit=limit + 1,
                 cursor=decoded,
                 status=status,
+                ability_full_name=ability_full_name,
             )
         has_more = len(rows) > limit
         visible = rows[:limit]
@@ -911,6 +919,13 @@ class EvolutionService:
                     "subtask_count": item["subtask_count"],
                     "stage_count": item["stage_count"],
                     "decision": item["decision"],
+                    "candidate_version": item["candidate_version"],
+                    "patch_count": item["patch_count"],
+                    "adopted_version": item["adopted_version"],
+                    "verification_ok": item["verification_ok"],
+                    "evaluation_summary": item["evaluation_summary"],
+                    "eval_cases": item["eval_cases"],
+                    "stage_statuses": item["stage_statuses"],
                     "payload_bytes": item["payload_bytes"],
                 }
                 for item in visible

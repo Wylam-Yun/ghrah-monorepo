@@ -57,6 +57,8 @@ const props = defineProps<{
   loading?: boolean;
   error?: string | null;
   canOperate?: boolean;
+  /** 详情页要看的主体就是执行过程和消息，允许调用方要求展开时直接展开。 */
+  defaultExpanded?: boolean;
   openRecovery?: (turn: TurnCardView) => Promise<boolean>;
 }>();
 const emit = defineEmits<{ expand: [turn: TurnCardView] }>();
@@ -249,7 +251,10 @@ const storageKey = computed(() =>
   props.turn ? `tc-expanded:${props.roomId}:${props.turn.turn_id}` : "",
 );
 const remembered = ref<boolean | null>(null);
-const expanded = computed(() => remembered.value ?? props.turn?.status === "waiting_hitl");
+const expanded = computed(
+  () =>
+    remembered.value ?? (props.defaultExpanded === true || props.turn?.status === "waiting_hitl"),
+);
 
 watch(
   storageKey,

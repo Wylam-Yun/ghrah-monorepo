@@ -29,6 +29,7 @@ const observerMock = vi.hoisted(() => ({
   memberMount: vi.fn(),
   memberUnmount: vi.fn(),
   createSession: vi.fn(),
+  listSessions: vi.fn(),
   activateSession: vi.fn(),
   client: { value: null as null | object },
   ready: { value: true },
@@ -64,8 +65,9 @@ vi.mock("@/components/chat/chat-panel.vue", () => ({
 vi.mock("@/components/room/turn-card.vue", () => ({
   default: {
     name: "TurnCard",
-    props: ["agentDisplayName"],
-    template: "<div class='turn-card-stub'>{{ agentDisplayName }}</div>",
+    props: ["agentDisplayName", "turn"],
+    template:
+      "<div class='turn-card-stub' :data-turn-id='turn?.turn_id'>{{ agentDisplayName }}</div>",
   },
 }));
 vi.mock("./workshop-api", () => ({
@@ -82,20 +84,42 @@ vi.mock("./workshop-api", () => ({
   agentTemplatesApi: vi.fn(),
   listProjectAgents: vi.fn(),
   downloadWorkshopExport: vi.fn(),
+  fetchHubStatus: vi.fn(),
+  publishPackageToHub: vi.fn(),
+  readWorkshopDocuments: vi.fn(),
+  writeWorkshopDocument: vi.fn(),
+  listWorkshopEvolutionTasks: vi.fn(),
+  getEvolutionTask: vi.fn(),
+  readAgentAbilityTree: vi.fn(),
+  readAbilityPackageDigests: vi.fn(),
   agentBundleExportPath: (id: string) => `/api/v1/ability-creator/export/agent-bundle/${id}`,
   packageExportPath: (ns: string, name: string, version: string) =>
     `/api/v1/ability-creator/export/package/${ns}/${name}/${version}`,
 }));
 
 import WorkshopPanel from "./workshop-panel.vue";
+// 仅类型/ mocks 引用：实现被上方 vi.mock 整体替换。
+import {
+  listWorkshopEvolutionTasks,
+  getEvolutionTask,
+  readAgentAbilityTree,
+  readAbilityPackageDigests,
+  readWorkshopDocuments,
+  writeWorkshopDocument,
+  listProjectAgents,
+  listAgentTurns,
+  readAgentTurnDetail,
+  agentTemplatesApi,
+} from "./workshop-api";
 import {
   blankTaskSnapshots,
   createTaskRecord,
+  resetWorkshopStoreState,
   saveWorkshopSnapshots,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
   saveWorkshopTasks,
-  workshopTaskIndexStorageKey,
+  type WorkshopTaskIndex,
   type WorkshopTaskRecord,
 } from "./workshop-storage";
 
@@ -103,9 +127,51 @@ const PROJECT_ID = "p1";
 const BUILDER = { projectId: PROJECT_ID, agentId: "builder-1", agentName: "ability-builder" };
 const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
 
+/**
+ * 挂载过的面板实例登记：测试结束必须卸载。不卸载时实例的轮询/ watcher 还活着，
+ * 它们的迟到的异步写入会落进共享存储镜像，污染后续测试（实证：空用例测试里
+ * 出现了前一个测试自动同步进来的用例）。
+ */
+const liveWrappers: Array<{ unmount: () => void }> = [];
+
+afterEach(() => {
+  for (const wrapper of liveWrappers.splice(0)) wrapper.unmount();
+});
+
 beforeEach(() => {
   observerMock.ready.value = true;
+  // 服务端存储镜像跨测试重置；默认服务端为空——挂载时水合会把
+  // localStorage 种子经迁移路径搬进内存镜像（与真实首次迁移同路）。
+  resetWorkshopStoreState(PROJECT_ID);
+  const api = vi.mocked({ readWorkshopDocuments, writeWorkshopDocument });
+  api.readWorkshopDocuments.mockReset().mockResolvedValue({ documents: {} });
+  api.writeWorkshopDocument.mockReset().mockResolvedValue("2026-01-02T00:00:00Z");
+  vi.mocked(listWorkshopEvolutionTasks).mockReset().mockResolvedValue([]);
+  vi.mocked(getEvolutionTask)
+    .mockReset()
+    .mockResolvedValue({} as never);
+  // 权威读面默认「什么都没挂、目录为空」：核验必然失败——测试不关心挂载核验时
+  // 不应因缺 mock 读出 undefined 崩掉，而是按最保守结果走。
+  vi.mocked(readAgentAbilityTree)
+    .mockReset()
+    .mockResolvedValue({ abilities: [] } as never);
+  vi.mocked(readAbilityPackageDigests)
+    .mockReset()
+    .mockResolvedValue([] as never);
+  // 这些 API mock 一旦被某个测试改写就必须复位：跨测试泄漏会改变无关测试的
+  // 行为（实证：listProjectAgents 泄漏导致 testAgent 被误判已删除而清空）。
+  vi.mocked(listProjectAgents).mockReset();
+  vi.mocked(listAgentTurns).mockReset();
+  vi.mocked(readAgentTurnDetail).mockReset();
+  vi.mocked(agentTemplatesApi).mockReset();
 });
+
+/** 取当前任务记录；没有就是测试本身错了，直接炸。 */
+function currentRecordOf(index: WorkshopTaskIndex): WorkshopTaskRecord {
+  const id = index.currentTaskId;
+  if (!id || !index.tasks[id]) throw new Error("no current task in index");
+  return index.tasks[id];
+}
 
 /** 工坊任务记录：Skill 类型，已到审阅节点。 */
 function storeTask(overrides: Record<string, unknown> = {}) {
@@ -137,6 +203,7 @@ function storeTasks(tasks: WorkshopTaskRecord[], currentTaskId: string | null = 
   saveWorkshopTasks(localStorage, PROJECT_ID, {
     version: 2,
     currentTaskId,
+    currentTaskAt: null,
     tasks: Object.fromEntries(tasks.map((task) => [task.taskId, task])),
   });
 }
@@ -255,6 +322,7 @@ async function mountPanel(
   } = {},
 ) {
   setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
   useAgentsStore().replaceProjectAgents(PROJECT_ID, [
     { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
   ]);
@@ -266,12 +334,14 @@ async function mountPanel(
   observerMock.roomSend.mockResolvedValue({ success: true });
   observerMock.sendHitlResponse.mockResolvedValue(undefined);
   const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  liveWrappers.push(wrapper);
   await flushPromises();
   return wrapper;
 }
 
 async function mountAtReview() {
   setActivePinia(createPinia());
+  resetWorkshopStoreState(PROJECT_ID);
   storeTask();
   useAgentsStore().replaceProjectAgents(PROJECT_ID, [
     { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
@@ -280,6 +350,7 @@ async function mountAtReview() {
   observerMock.roomSend.mockResolvedValue({ success: true });
   observerMock.sendHitlResponse.mockResolvedValue(undefined);
   const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  liveWrappers.push(wrapper);
   await flushPromises();
   return wrapper;
 }
@@ -506,7 +577,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     const stepper = wrapper.find(".stage-stepper");
     expect(stepper.exists()).toBe(true);
     expect(wrapper.find(".workshop-trace-head").exists()).toBe(true);
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.tasks["cur-1"].currentNode).toBe("testing");
   });
 
@@ -514,11 +585,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     await mountAfterInstalled();
     await flushPromises();
     await flushPromises();
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     expect(snaps["cur-1"].installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
   });
 
@@ -568,7 +635,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     expect(wrapper.emitted("openQualityCheck")).toEqual([
       [{ projectId: PROJECT_ID, checkId: "check-draft-1" }],
     ]);
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.tasks["cur-1"].qualityCheckId).toBe("check-draft-1");
   });
 
@@ -601,6 +668,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
 
   it("连接恢复且任务有 session 与 branch：重新读取目录和 action chain 历史", async () => {
     setActivePinia(createPinia());
+    resetWorkshopStoreState(PROJECT_ID);
     localStorage.clear();
     qualityMock.connect.mockReset().mockResolvedValue(undefined);
     qualityMock.loadEndpoints.mockReset().mockResolvedValue([]);
@@ -636,6 +704,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     useActionChainsStore().setChain(CHAIN, installableChain() as never);
 
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
 
     expect(readCatalog).toHaveBeenCalledWith(BUILDER);
@@ -667,6 +736,7 @@ describe("WorkshopPanel 新建能力", () => {
     observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
     observerMock.loadTranscript.mockReset().mockResolvedValue(undefined);
     observerMock.createSession.mockReset();
+    observerMock.listSessions.mockReset();
     observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
   });
 
@@ -705,12 +775,28 @@ describe("WorkshopPanel 新建能力", () => {
       data: { session_id: "sess-task-1" },
     });
     const wrapper = await mountPanel();
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      {
+        project_id: PROJECT_ID,
+        agent_id: BUILDER.agentId,
+        name: BUILDER.agentName,
+        config: {
+          name: BUILDER.agentName,
+          description: "",
+          system_prompt: "builder revision prompt",
+          max_iterations: 10,
+        },
+      },
+    ]);
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
     expect(observerMock.createSession).toHaveBeenCalledWith(
       { projectId: PROJECT_ID, agentId: BUILDER.agentId, agentName: BUILDER.agentName },
-      { name: expect.stringMatching(/^task-[0-9a-f]{8}$/) },
+      {
+        name: expect.stringMatching(/^task-[0-9a-f]{8}$/),
+        systemPrompt: "builder revision prompt",
+      },
     );
     expect(observerMock.activateSession).toHaveBeenCalledWith({
       projectId: PROJECT_ID,
@@ -718,8 +804,165 @@ describe("WorkshopPanel 新建能力", () => {
       agentName: BUILDER.agentName,
       sessionId: "sess-task-1",
     });
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-task-1");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(currentRecordOf(index).sessionId).toBe("sess-task-1");
+  });
+
+  it("新会话创建前读取此刻正在用的构造 Agent 提示词", async () => {
+    observerMock.createSession.mockReset().mockResolvedValue({
+      success: true,
+      data: { session_id: "sess-latest-prompt" },
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    let resolveList: ((value: unknown) => void) | undefined;
+    observerMock.listSessions.mockReset().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    const wrapper = await mountPanel();
+    const setPrompt = (prompt: string) =>
+      useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+        {
+          project_id: PROJECT_ID,
+          agent_id: BUILDER.agentId,
+          name: BUILDER.agentName,
+          config: {
+            name: BUILDER.agentName,
+            description: "",
+            system_prompt: prompt,
+            max_iterations: 10,
+          },
+        },
+      ]);
+    setPrompt("old prompt while listing");
+
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    expect(resolveList).toBeDefined();
+
+    setPrompt("prompt active when creating");
+    resolveList?.({ success: true, data: { sessions: [] } });
+    await flushPromises();
+
+    expect(observerMock.createSession).toHaveBeenCalledWith(
+      { projectId: PROJECT_ID, agentId: BUILDER.agentId, agentName: BUILDER.agentName },
+      {
+        name: expect.stringMatching(/^task-[0-9a-f]{8}$/),
+        systemPrompt: "prompt active when creating",
+      },
+    );
+  });
+
+  it("确认 Spec 的异步结果绑定发起时任务，晚回包不推进新任务", async () => {
+    const taskA = makeTask("task-a", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "requirements",
+      furthestNode: "requirements",
+      sessionId: "s-b",
+      title: "B",
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    let resolveSend: (() => void) | undefined;
+    observerMock.roomSend.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        resolveSend = resolve;
+      });
+      return { success: true };
+    });
+    const specNodeA = {
+      ...textNode("spec-a", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z"),
+      session_id: "s-a",
+      created_on_branch_id: "b-a",
+    };
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: [specNodeA],
+    });
+    useActionChainsStore().setChain({ ...BUILDER, sessionId: "s-a", branchId: "b-a" }, [
+      specNodeA,
+    ] as never);
+    await flushPromises();
+    const confirm = footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    expect(resolveSend).toBeDefined();
+    resolveSend?.();
+    await confirm;
+    await flushPromises();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.currentNode).toBe("generation");
+    expect(index.tasks["task-a"]?.specConfirmed).toBe(true);
+    expect(index.tasks["task-b"]?.currentNode).toBe("requirements");
+    expect(index.tasks["task-b"]?.specConfirmed).toBe(false);
+  });
+
+  it("会话激活期间切任务，旧任务的确认消息不会发进新会话", async () => {
+    const taskA = makeTask("task-a", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "requirements",
+      furthestNode: "requirements",
+      sessionId: "s-b",
+      title: "B",
+    });
+    observerMock.activateSession.mockReset().mockResolvedValue({ success: true });
+    const specNodeA = {
+      ...textNode("spec-a", SKILL_SPEC_TEXT, "2026-01-01T00:00:01Z"),
+      session_id: "s-a",
+      created_on_branch_id: "b-a",
+    };
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: [specNodeA],
+    });
+    useActionChainsStore().setChain({ ...BUILDER, sessionId: "s-a", branchId: "b-a" }, [
+      specNodeA,
+    ] as never);
+    await flushPromises();
+
+    let resolveActivate: (() => void) | undefined;
+    observerMock.activateSession.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveActivate = () => resolve({ success: true });
+        }),
+    );
+    const confirm = footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(resolveActivate).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    resolveActivate?.();
+    await confirm;
+    await flushPromises();
+
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.specConfirmed).toBe(false);
+    expect(index.tasks["task-b"]?.specConfirmed).toBe(false);
   });
 
   it("session 创建失败时不阻塞建任务：记录没有 sessionId，保留旧边界兜底", async () => {
@@ -728,9 +971,9 @@ describe("WorkshopPanel 新建能力", () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     expect(index.currentTaskId).toBeTruthy();
-    expect(index.tasks[index.currentTaskId].sessionId).toBeNull();
+    expect(currentRecordOf(index).sessionId).toBeNull();
   });
 
   it("session 还没 reconcile 出来时，全链里的旧 Spec 不会抢进新任务", async () => {
@@ -746,8 +989,8 @@ describe("WorkshopPanel 新建能力", () => {
     ] as never);
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const current = index.tasks[index.currentTaskId];
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const current = currentRecordOf(index);
     expect(current.sessionName).toMatch(/^task-[0-9a-f]{8}$/);
     expect(current.sessionId).toBeNull();
     expect(current.title).toBe("");
@@ -774,10 +1017,8 @@ describe("WorkshopPanel 新建能力", () => {
       await flushPromises();
 
       // 任务已经开出并进流水线；activate 第一次被 busy 拒绝后还没有成功。
-      const index = JSON.parse(
-        localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-      );
-      expect(index.tasks[index.currentTaskId].sessionId).toBe("sess-busy");
+      const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+      expect(currentRecordOf(index).sessionId).toBe("sess-busy");
       expect(wrapper.find(".stage-stepper").exists()).toBe(true);
       expect(observerMock.activateSession).toHaveBeenCalledTimes(1);
 
@@ -848,27 +1089,53 @@ describe("WorkshopPanel 新建能力", () => {
     expect(observerMock.roomSend).not.toHaveBeenCalled();
   });
 
-  it("再点「新建能力」时，上一条任务被写上结束时间，新任务从结束时刻开始", async () => {
+  it("空任务上重复点「新建能力」会复用同一条记录，不会产生未命名空记录", async () => {
     const wrapper = await mountPanel();
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
-    const firstId = JSON.parse(
-      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-    ).currentTaskId;
+    const firstId = loadWorkshopTasks(localStorage, PROJECT_ID).currentTaskId;
     expect(firstId).toBeTruthy();
 
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const first = index.tasks[firstId];
-    const second = index.tasks[index.currentTaskId];
-    expect(index.currentTaskId).not.toBe(firstId);
-    // 上一条任务关闭了，结束时间就是下一条的开始时间。
-    expect(first.endedAt).toBeTruthy();
-    expect(first.endedAt).toBe(second.startedAt);
-    expect(second.endedAt).toBeNull();
-    // 两条都在，没有覆盖。
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe(firstId);
+    expect(Object.keys(index.tasks)).toHaveLength(1);
+    expect(index.tasks[firstId ?? ""].endedAt).toBeNull();
+    expect(observerMock.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("空任务上改选类型只回填 kind，不新建任务", async () => {
+    const wrapper = await mountPanel();
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+    const firstId = loadWorkshopTasks(localStorage, PROJECT_ID).currentTaskId;
+
+    await headButton(wrapper, "Agent template").trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe(firstId);
+    expect(Object.keys(index.tasks)).toHaveLength(1);
+    expect(index.tasks[firstId ?? ""].kind).toBe("agent_template");
+    expect(observerMock.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("有实质内容的任务点「新建能力」仍会关闭旧任务并新开一条", async () => {
+    const old = makeTask("old-1", {
+      currentNode: "review",
+      furthestNode: "review",
+      title: "上一个能力",
+      sessionId: "s-old",
+    });
+    const wrapper = await mountPanel({ tasks: [old], currentTaskId: "old-1" });
+    await headButton(wrapper, "New ability").trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["old-1"].endedAt).toBeTruthy();
+    expect(index.currentTaskId).not.toBe("old-1");
     expect(Object.keys(index.tasks)).toHaveLength(2);
   });
 
@@ -884,7 +1151,7 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "New ability").trigger("click");
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
     // 旧任务还在，而且内容和开新任务之前一样。
     expect(index.tasks["old-1"]).toMatchObject({
       currentNode: "review",
@@ -900,8 +1167,8 @@ describe("WorkshopPanel 新建能力", () => {
     await headButton(wrapper, "Operation").trigger("click");
     await flushPromises();
     expect(observerMock.roomSend).not.toHaveBeenCalled();
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    expect(index.tasks[index.currentTaskId].kind).toBe("operation");
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(currentRecordOf(index).kind).toBe("operation");
   });
 
   it("类型待定的任务：Spec 出来后按 Spec 回填类型，并记下标题", async () => {
@@ -915,10 +1182,8 @@ describe("WorkshopPanel 新建能力", () => {
     await flushPromises();
 
     // 构造 Agent 回了一版 Operation 的 Spec。
-    const startedIndex = JSON.parse(
-      localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}",
-    );
-    const startedAt = startedIndex.tasks[startedIndex.currentTaskId].startedAt;
+    const startedIndex = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const startedAt = currentRecordOf(startedIndex).startedAt;
     const specNodeTime = new Date(Date.parse(startedAt) + 5000).toISOString();
     useActionChainsStore().setChain(CHAIN, [
       textNode(
@@ -940,8 +1205,8 @@ describe("WorkshopPanel 新建能力", () => {
     ] as never);
     await flushPromises();
 
-    const index = JSON.parse(localStorage.getItem(workshopTaskIndexStorageKey(PROJECT_ID)) ?? "{}");
-    const current = index.tasks[index.currentTaskId];
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    const current = currentRecordOf(index);
     // 开始时类型是占位的 skill，Spec 出来后回填成 Spec 里声明的类型。
     expect(current.kind).toBe("operation");
     expect(current.title).toBe("标题规范化");
@@ -982,7 +1247,7 @@ describe("WorkshopPanel 记录", () => {
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
 
-    const rows = wrapper.findAll(".workshop-record-row").map((row) => row.text());
+    const rows = wrapper.findAll(".workshop-record-resume").map((row) => row.text());
     // 新的在前。
     expect(rows[0]).toContain("正在做的");
     expect(rows[0]).toContain("In progress");
@@ -991,7 +1256,76 @@ describe("WorkshopPanel 记录", () => {
     expect(rows[1]).toContain("Reached: Delivery");
   });
 
-  it("点一条记录进入详情：能看到当时的 Spec（渲染成文档）、校验、安装回执、测试、文件", async () => {
+  it("点记录主体会恢复该任务的现场并激活专属 session", async () => {
+    const current = makeTask("current-1", {
+      title: "当前任务",
+      sessionId: "s-current",
+      currentNode: "spec",
+      furthestNode: "spec",
+    });
+    const old = makeTask("old-1", {
+      title: "上一个能力",
+      sessionId: "s-old",
+      currentNode: "review",
+      furthestNode: "review",
+      endedAt: "2026-01-01T00:01:00Z",
+    });
+    const wrapper = await mountPanel({ tasks: [current, old], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.findAll(".workshop-record-resume")[1]!.trigger("click");
+    await flushPromises();
+
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("old-1");
+    expect(index.tasks["old-1"].endedAt).toBeNull();
+    expect(observerMock.activateSession).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "s-old" }),
+    );
+    expect(wrapper.find(".stage-stepper").exists()).toBe(true);
+    expect(wrapper.find(".workshop-ide-main").exists()).toBe(true);
+  });
+
+  it("点「回放」进入只读详情，不切换当前任务", async () => {
+    const current = makeTask("current-1", { title: "当前任务", sessionId: "s-current" });
+    const old = makeTask("old-1", {
+      title: "上一个能力",
+      sessionId: "s-old",
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      deliveryFinished: true,
+    });
+    const wrapper = await mountPanel({ tasks: [current, old], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-record-detail").exists()).toBe(true);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("current-1");
+  });
+
+  it("早于 session 隔离的旧记录不能恢复编辑，只能查看历史", async () => {
+    const current = makeTask("current-1", { title: "当前任务", sessionId: "s-current" });
+    const legacy = makeTask("legacy-1", {
+      title: "旧任务",
+      sessionId: null,
+      sessionName: null,
+    });
+    const wrapper = await mountPanel({ tasks: [current, legacy], currentTaskId: "current-1" });
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    await wrapper.findAll(".workshop-record-resume")[1]!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-record-detail").exists()).toBe(true);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("current-1");
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+  });
+
+  it("回放详情能看到当时的 Spec（渲染成文档）、校验、安装回执、测试、文件", async () => {
     const done = makeTask("done-1", {
       currentNode: "delivery",
       furthestNode: "delivery",
@@ -1047,7 +1381,7 @@ describe("WorkshopPanel 记录", () => {
     });
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
-    await wrapper.find(".workshop-record-row").trigger("click");
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
     await flushPromises();
 
     const detail = wrapper.find(".workshop-record-detail");
@@ -1096,7 +1430,7 @@ describe("WorkshopPanel 记录", () => {
     });
     await headButton(wrapper, "Records").trigger("click");
     await flushPromises();
-    await wrapper.find(".workshop-record-row").trigger("click");
+    await wrapper.find(".workshop-record-replay-button").trigger("click");
     await flushPromises();
     // 默认看最新一版。
     expect(wrapper.find(".workshop-record-detail .workshop-spec-doc-head h5").text()).toBe(
@@ -1161,6 +1495,24 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
     await flushPromises();
     return wrapper;
   }
+
+  it("应用型 Spec 原样展示且可以确认", async () => {
+    const raw = '{"kind":"workbench-app-agent","title":"刀具工坊","app":{"entry":"index.html"}}';
+    const wrapper = await mountAtSpec(specText(raw));
+    const pane = wrapper.find(".workshop-main-pane");
+    expect(pane.get("pre.workshop-code").text()).toBe(raw);
+    expect(pane.find('[role="alert"]').exists()).toBe(false);
+    expect(footerPrimary(wrapper).attributes("disabled")).toBeUndefined();
+
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(observerMock.roomSend).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Number),
+      "确认 Spec",
+      [BUILDER.agentId],
+    );
+  });
 
   it("Spec 按文档展示：标题、标识、渲染后的 Markdown 正文，不再出现 JSON", async () => {
     const wrapper = await mountAtSpec();
@@ -1660,6 +2012,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     const current = makeTask("cur-1", {
       currentNode: "testing",
       furthestNode: "testing",
+      testAgent: { agentId: TESTAGENT.agentId, agentName: TESTAGENT.agentName },
       updatedAt: "2026-01-03T00:00:00Z",
     });
     const wrapper = await mountPanel({
@@ -1691,11 +2044,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     // 直挂不向构造 Agent 发任何消息。
     expect(observerMock.roomSend).not.toHaveBeenCalled();
     // 回执写进快照，刷新不丢。
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     expect(snaps["cur-1"].envMounts).toHaveLength(2);
     expect(snaps["cur-1"].envMounts[0]).toMatchObject({
       member: "demo.x.hello-check",
@@ -1719,16 +2068,12 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
 
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(false);
     expect(wrapper.text()).toContain("agent_busy");
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     const mounts = snaps["cur-1"].envMounts;
-    expect(mounts.find((m: { member: string }) => m.member === "demo.x.hello-check").status).toBe(
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.hello-check")!.status).toBe(
       "mounted",
     );
-    expect(mounts.find((m: { member: string }) => m.member === "demo.x.helper").status).toBe(
+    expect(mounts.find((m: { member: string }) => m.member === "demo.x.helper")!.status).toBe(
       "error",
     );
   });
@@ -1839,11 +2184,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.2.0");
 
     // 快照只剩 0.2.0：旧版本记录被清掉，刷新后不会再卸一遍。
-    const snaps = JSON.parse(
-      Object.keys(localStorage)
-        .filter((k) => k.endsWith(":snapshots"))
-        .map((k) => localStorage.getItem(k))[0] ?? "{}",
-    );
+    const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
     const mounts = snaps["cur-1"].envMounts;
     expect(mounts.every((m: { version: string }) => m.version === "0.2.0")).toBe(true);
     expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
@@ -1952,6 +2293,759 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     await flushPromises();
     expect(observerMock.memberUnmount).not.toHaveBeenCalled();
   });
+
+  /** 进化任务摘要行工厂：默认 done/adopt/验证通过/候选 0.1.1。 */
+  function evoSummary(taskId: string, overrides: Record<string, unknown> = {}) {
+    return {
+      task_id: taskId,
+      status: "done",
+      ability: { full_name: "demo.x", version: "0.1.0" },
+      created_at: "2026-01-04T00:00:00Z",
+      finished_at: "2026-01-04T00:10:00Z",
+      decision: "adopt",
+      candidate_version: "0.1.1",
+      adopted_version: "0.1.1",
+      result_version: "0.1.1",
+      verification_ok: true,
+      patch_count: 2,
+      eval_cases: 3,
+      evaluation_summary: { regression_count: 1, fixed_clusters: ["c1"], unfixed_clusters: [] },
+      ...overrides,
+    } as never;
+  }
+
+  const PKG_DIGESTS = [
+    { version: "0.1.0", digests: ["sha256:v010"] },
+    { version: "0.1.1", digests: ["sha256:v011"] },
+    { version: "0.1.2", digests: ["sha256:v012"] },
+  ];
+
+  function treeWithDigest(digest: string | null) {
+    return {
+      abilities: digest
+        ? [
+            {
+              alias: "x",
+              instance_id: "local-x-v-test",
+              version_digest: digest,
+              skills: [{ key: "hello-check" }],
+              operations: [{ key: "helper" }],
+            },
+          ]
+        : [],
+    } as never;
+  }
+
+  /** 测试节点挂载：已登记 testAgent、可选进化任务/选中版本/用例。 */
+  async function mountTestingWithEvolution(options: {
+    evolutionTaskIds?: string[];
+    selectedTestVersion?: string;
+    caseContents?: string[];
+    snapshots?: Record<string, unknown>;
+  }) {
+    const overrides: Partial<WorkshopTaskRecord> = {
+      currentNode: "testing",
+      furthestNode: "testing",
+      evolutionTaskIds: options.evolutionTaskIds ?? [],
+      updatedAt: "2026-01-03T00:00:00Z",
+      testAgent: { agentId: "test-1", agentName: "testagent" },
+    };
+    if (options.selectedTestVersion) overrides.selectedTestVersion = options.selectedTestVersion;
+    const current = makeTask("cur-1", overrides);
+    const snapshots =
+      options.snapshots ??
+      (options.caseContents
+        ? {
+            "cur-1": {
+              ...blankTaskSnapshots("cur-1"),
+              caseBook: {
+                cases: options.caseContents.map((content, index) => ({
+                  id: `case-${index}`,
+                  content,
+                  origin: "manual",
+                })),
+                suppressedContents: [],
+                updatedAt: "2026-01-03T00:00:00Z",
+              },
+            },
+          }
+        : undefined);
+    // testAgent 已登记在任务上：ensureTestAgent 的存在性检查走 listProjectAgents。
+    // 必须在挂载前就位——挂载触发的进化归属扫描只用首轮读到的证据，
+    // 迟到的 mock 会让扫描拿传输错误当结论。
+    vi.mocked(listProjectAgents).mockResolvedValue({
+      agents: [
+        { specification: { agent_id: "test-1", name: "testagent" } },
+        { specification: { agent_id: BUILDER.agentId, name: BUILDER.agentName } },
+      ],
+    } as never);
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.1.0"),
+      ...(snapshots ? { snapshots } : {}),
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    qualityMock.connect.mockResolvedValue(undefined);
+    useConnectionStore().setConnected();
+    await flushPromises();
+    await flushPromises();
+    return wrapper;
+  }
+
+  /** 发送后轮次列表出现 opener 逐字命中用例正文的轮次。 */
+  async function mockCaseTurnAttribution(
+    turnId: string,
+    caseText: string,
+    status: "closed" | "open" = "closed",
+  ) {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockImplementation(
+      async (_projectId: string, agentId: string, limit = 50) => {
+        if (agentId === "test-1" && limit === 20) {
+          return {
+            agent_id: agentId,
+            items: [
+              {
+                turn_id: turnId,
+                status,
+                opened_at: "2026-01-04T00:11:00Z",
+                injections: 0,
+              },
+            ],
+          } as never;
+        }
+        return { agent_id: agentId, items: [] } as never;
+      },
+    );
+    vi.mocked(readAgentTurnDetail).mockImplementation(
+      async (_projectId: string, agentId: string, id: string) =>
+        ({
+          turn: {
+            turn_id: id,
+            status,
+            agent_id: agentId,
+            session_id: "sess-test",
+            branch_id: "br-test",
+          },
+          nodes: [
+            {
+              id: "turn-node-1",
+              parent_id: null,
+              agent_name: "testagent",
+              timestamp: "2026-01-04T00:11:01Z",
+              iteration: 1,
+              ability_names: [],
+              agent_state: {},
+              messages_delta: [
+                {
+                  role: "user",
+                  content_blocks: [{ type: "text", text: caseText }],
+                  metadata: {},
+                },
+              ],
+              messages_snapshot: null,
+              is_snapshot: false,
+              action_results: [],
+              metadata: {},
+              session_id: "sess-test",
+              created_on_branch_id: "br-test",
+              turn_id: id,
+            },
+          ],
+          stats: null,
+        }) as never,
+    );
+  }
+
+  it("任务行显示相位/候选/补丁/完成时间/评测摘要；失败与复核可见；报告精确跳转", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([
+      evoSummary("evo-running", {
+        status: "analyzing",
+        decision: null,
+        candidate_version: null,
+        adopted_version: null,
+        result_version: null,
+        verification_ok: null,
+        patch_count: null,
+        eval_cases: null,
+        evaluation_summary: null,
+        finished_at: null,
+      }),
+      evoSummary("evo-manual", {
+        decision: "manual_review",
+        created_at: "2026-01-03T00:00:00Z",
+      }),
+      evoSummary("evo-failed", {
+        status: "failed",
+        decision: "reject",
+        created_at: "2026-01-02T00:00:00Z",
+      }),
+      // 未关联的同能力任务：不进主列表，出现在未关联区。
+      evoSummary("evo-unlinked", {
+        created_at: "2026-01-01T00:00:00Z",
+        result_version: "9.9.9",
+        candidate_version: "9.9.9",
+        adopted_version: "9.9.9",
+      }),
+    ]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-running", "evo-manual", "evo-failed"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+
+    const rows = wrapper.findAll("[data-evolution-task-id]");
+    expect(rows.map((row) => row.attributes("data-evolution-task-id"))).toEqual([
+      "evo-running",
+      "evo-manual",
+      "evo-failed",
+    ]);
+    // 进行中状态映射到五相位文案（成员分析）。
+    expect(rows[0]!.text()).toContain("Analyzing members");
+    expect(rows[1]!.text()).toContain("Done");
+    expect(rows[1]!.text()).toContain("Manual review");
+    // 细节行：候选版本 / 补丁数 / 完成时间 / 评测摘要。
+    expect(rows[1]!.text()).toContain("Candidate");
+    expect(rows[1]!.text()).toContain("patches 2");
+    expect(rows[1]!.text()).toContain("eval 3 cases");
+    expect(rows[1]!.text()).toContain("regressions 1");
+    // 失败任务在主列表可见，但其版本不进可选版本行（版本行只收 done+adopt+验证通过）。
+    expect(rows[2]!.text()).toContain("Failed");
+    const versions = wrapper.findAll("[data-version]");
+    expect(versions.map((row) => row.attributes("data-version"))).toEqual(["0.1.0"]);
+    // 未关联任务不在主列表，出现在未关联区。
+    expect(wrapper.findAll("[data-evolution-unlinked-id]")).toHaveLength(1);
+    expect(
+      wrapper.findAll("[data-evolution-unlinked-id]")[0]!.attributes("data-evolution-unlinked-id"),
+    ).toBe("evo-unlinked");
+
+    await rows[1]!.find(".workshop-evolution-report").trigger("click");
+    expect(wrapper.emitted("openEvolutionCheck")).toEqual([
+      [{ projectId: PROJECT_ID, taskId: "evo-manual" }],
+    ]);
+  });
+
+  it("未关联任务可显式关联进本任务，关联后可再取消", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-old")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    expect(wrapper.findAll("[data-evolution-task-id]")).toHaveLength(0);
+    const unlinked = wrapper.find("[data-evolution-unlinked-id='evo-old']");
+    expect(unlinked.exists()).toBe(true);
+
+    await unlinked.find(".workshop-evolution-link").trigger("click");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual([
+      "evo-old",
+    ]);
+    expect(wrapper.findAll("[data-evolution-task-id]")).toHaveLength(1);
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-old']").exists()).toBe(false);
+    // 版本行出现（done+adopt+验证通过 → 可选）。
+    expect(wrapper.findAll("[data-version]").map((row) => row.attributes("data-version"))).toEqual([
+      "0.1.0",
+      "0.1.1",
+    ]);
+
+    await wrapper
+      .find("[data-evolution-task-id='evo-old'] .workshop-evolution-unlink")
+      .trigger("click");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual(
+      [],
+    );
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-old']").exists()).toBe(true);
+  });
+
+  it("多次进化的多个版本单选切换并持久化；选中本身不触发任何挂载/卸载", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([
+      evoSummary("evo-v2", {
+        candidate_version: "0.1.2",
+        adopted_version: "0.1.2",
+        result_version: "0.1.2",
+        created_at: "2026-01-05T00:00:00Z",
+      }),
+      evoSummary("evo-v1", { created_at: "2026-01-04T00:00:00Z" }),
+    ]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-v1", "evo-v2"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    const versions = wrapper.findAll("[data-version]");
+    // 原始版本在最前，进化版本按任务时间新→旧。
+    expect(versions.map((row) => row.attributes("data-version"))).toEqual([
+      "0.1.0",
+      "0.1.2",
+      "0.1.1",
+    ]);
+    observerMock.memberMount.mockClear();
+    observerMock.memberUnmount.mockClear();
+
+    const v11 = versions.find((row) => row.attributes("data-version") === "0.1.1")!;
+    await v11.find("input[type='radio']").trigger("change");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.selectedTestVersion).toBe(
+      "0.1.1",
+    );
+    // 选择只是意图：绝不隐式换挂（用户确认的行为契约）。
+    expect(observerMock.memberMount).not.toHaveBeenCalled();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
+    // 未验证与已复测互斥：未跑过就是未验证。
+    expect(v11.text()).toContain("Installed · not verified");
+    expect(v11.text()).not.toContain("Installed · retested");
+  });
+
+  it("挂载并重跑：卸同包旧版→挂所选→权威核验只剩所选→按序重跑→记复测翻转徽标", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      let treeDigest: string | null = "sha256:v010";
+      vi.mocked(readAgentAbilityTree).mockImplementation(
+        async () => treeWithDigest(treeDigest) as never,
+      );
+      observerMock.memberMount.mockImplementation(async (_member: string, version: string) => {
+        // 热插拔生效后权威树即时反映（真实实例语义）；只有全部按 0.1.1 挂完才算切完。
+        if (version === "0.1.1") treeDigest = "sha256:v011";
+        return { status: "mounted" };
+      });
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      // 点击前：权威树还指着 0.1.0——原始版本行有「当前挂载」高亮，与选中目标区分。
+      const originalRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.0")!;
+      expect(originalRow.find("[data-mounted-chip]").exists()).toBe(true);
+      observerMock.memberMount.mockClear();
+      observerMock.memberUnmount.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      // 卸载的是权威树上同包旧版本的全部获授成员；挂载的是所选版本的全部产物成员。
+      expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+      expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+      expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.1");
+      expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.1.1");
+
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
+      const snap = snaps["cur-1"]!;
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-rerun");
+      expect(snap.evolutionTestRuns).toHaveLength(1);
+      expect(snap.evolutionTestRuns[0]).toMatchObject({
+        evolutionTaskId: "evo-adopted",
+        version: "0.1.1",
+        testRoundId: snap.testRounds.at(-1)?.id,
+      });
+      // 任务级复测轮次索引同步落盘（刷新持久化）。
+      expect(
+        loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.postEvolutionTestRunIds,
+      ).toContain(snap.testRounds.at(-1)?.id);
+      // 徽标互斥翻转：已复测出现、未验证消失；挂载高亮移到 0.1.1。
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1")!;
+      expect(candidateRow.text()).toContain("Installed · retested");
+      expect(candidateRow.text()).not.toContain("Installed · not verified");
+      expect(candidateRow.find("[data-open-retest-round]").exists()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["send-failed", "turn-open"])("本轮未完成时保留未验证状态（%s）", async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      const caseText = "检查手表佩戴提醒";
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v011") as never);
+      await mockCaseTurnAttribution("new-turn", caseText, "open");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: {
+          "cur-1": {
+            ...blankTaskSnapshots("cur-1"),
+            testRounds: [
+              {
+                id: "old-round",
+                createdAt: "2026-01-03T00:00:00Z",
+                cases: [{ id: "case-1", content: caseText, turnId: "old-turn" }],
+              },
+            ],
+          },
+        },
+      });
+      if (outcome === "send-failed") {
+        observerMock.roomSend.mockResolvedValueOnce({ success: false, error: "send failed" });
+      }
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(123_000);
+      await flushPromises();
+
+      const snapshot = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snapshot.testRounds.at(-1)?.cases[0]?.turnId).toBe(
+        outcome === "turn-open" ? "new-turn" : "old-turn",
+      );
+      expect(snapshot.evolutionTestRuns).toEqual([]);
+      expect(wrapper.find('[data-version="0.1.1"]').text()).toContain("Installed · not verified");
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("挂载成员失败：报错、不开跑、不记复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      observerMock.memberMount.mockRejectedValue(new Error("agent_busy: target agent is busy"));
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      observerMock.roomSend.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+
+      expect(wrapper.text()).toContain("Some members failed to mount");
+      // 没核验通过绝不开跑：没有用例消息发出。
+      expect(observerMock.roomSend).not.toHaveBeenCalled();
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds).toHaveLength(0);
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("挂载后权威核验仍有冲突版本：报错、不开跑、不记复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 权威树始终停在旧版本（卸载没生效/并发换挂）：核验必须挡下开跑。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      observerMock.roomSend.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+
+      expect(wrapper.text()).toContain("Post-mount verification failed");
+      expect(observerMock.roomSend).not.toHaveBeenCalled();
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds).toHaveLength(0);
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("空用例：不挂不跑并提示补充用例", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-adopted"],
+      selectedTestVersion: "0.1.1",
+      // 不用例：caseBook 为空。
+    });
+
+    observerMock.memberMount.mockClear();
+    observerMock.memberUnmount.mockClear();
+
+    await wrapper.find("[data-mount-rerun]").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("No runnable test cases yet");
+    expect(observerMock.memberMount).not.toHaveBeenCalled();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
+    expect(
+      loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!.evolutionTestRuns,
+    ).toHaveLength(0);
+  });
+
+  it("通用入口复测归属：跑后权威核验通过才记录，版本行显示已复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 环境早已挂好 0.1.1：跑后核验看到的就是它。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v011") as never);
+      await mockCaseTurnAttribution("turn-evolution-case", "检查手表佩戴提醒");
+      const stored = {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [{ id: "case-0", content: "检查手表佩戴提醒", origin: "manual" }],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:00Z",
+          },
+          envMounts: [
+            {
+              member: "demo.x.hello-check",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+            {
+              member: "demo.x.helper",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+          ],
+          testRounds: [
+            {
+              id: "seed-round",
+              createdAt: "2026-01-04T00:10:40Z",
+              cases: [{ id: "case-0", content: "检查手表佩戴提醒" }],
+            },
+          ],
+        },
+      };
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: stored,
+      });
+      expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+
+      await anyButton(wrapper, "Start testing").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-evolution-case");
+      expect(snap.evolutionTestRuns).toHaveLength(1);
+      expect(snap.evolutionTestRuns[0]).toMatchObject({
+        evolutionTaskId: "evo-adopted",
+        version: "0.1.1",
+        testRoundId: snap.testRounds.at(-1)?.id,
+      });
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1");
+      expect(candidateRow?.text()).toContain("Installed · retested");
+      // 旧轮次（seed-round）没有被误当成复测：只有一条记录且指向最新轮。
+      expect(snap.evolutionTestRuns[0]?.testRoundId).not.toBe("seed-round");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("通用入口复测归属：跑后核验不上（旧版仍占/读不到）则不记录", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 权威树还是旧版本：可能是用户中途手工换挂/挂载从未生效。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      await mockCaseTurnAttribution("turn-evolution-case", "检查手表佩戴提醒");
+      const stored = {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [{ id: "case-0", content: "检查手表佩戴提醒", origin: "manual" }],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:00Z",
+          },
+          envMounts: [
+            {
+              member: "demo.x.hello-check",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+            {
+              member: "demo.x.helper",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+          ],
+        },
+      };
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: stored,
+      });
+
+      await anyButton(wrapper, "Start testing").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      // 用例照跑（通用入口行为不变），但复测归属被核验挡下：宁可不记也不错记。
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-evolution-case");
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1");
+      expect(candidateRow?.text()).toContain("Installed · not verified");
+      expect(candidateRow?.text()).not.toContain("Installed · retested");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("终态提醒：可直达报告、可关闭；关闭后不再出现", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-adopted"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    const notice = wrapper.find("[data-evolution-notice]");
+    expect(notice.exists()).toBe(true);
+    expect(notice.text()).toContain("terminal");
+    // 报告直达。
+    await wrapper.find("[data-evolution-notice-report]").trigger("click");
+    expect(wrapper.emitted("openEvolutionCheck")).toEqual([
+      [{ projectId: PROJECT_ID, taskId: "evo-adopted" }],
+    ]);
+    // 可触发挂载并重跑的入口也在（selectable 且未复测）。
+    expect(wrapper.find("[data-evolution-notice-rerun]").exists()).toBe(true);
+
+    await wrapper.find(".workshop-evolution-notice-dismiss").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[data-evolution-notice]").exists()).toBe(false);
+  });
+
+  it("旧手表场景：项目+基线版本+用例正文三重证据齐备时自动关联旧任务", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-old-watch")]);
+    vi.mocked(getEvolutionTask).mockResolvedValue({
+      task_id: "evo-old-watch",
+      ability: { full_name: "demo.x", version: "0.1.0" },
+      pool: { refs: [{ project_id: PROJECT_ID, session_id: "sess-old", traj_id: "t-1" }] },
+    } as never);
+    // 源会话里旧测试 Agent 的轮次 opener 与本任务用例正文逐字一致。
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockImplementation(
+      async (_projectId: string, agentId: string, limit = 50) => {
+        if (limit === 100) {
+          return {
+            agent_id: agentId,
+            items: [
+              {
+                turn_id: "turn-old-1",
+                status: "closed",
+                opened_at: "2026-01-02T00:00:00Z",
+                injections: 0,
+                session_id: "sess-old",
+              },
+            ],
+          } as never;
+        }
+        return { agent_id: agentId, items: [] } as never;
+      },
+    );
+    vi.mocked(readAgentTurnDetail).mockImplementation(
+      async (_projectId: string, agentId: string, id: string) =>
+        ({
+          turn: { turn_id: id, status: "closed", agent_id: agentId },
+          nodes: [
+            {
+              id: "n-1",
+              parent_id: null,
+              agent_name: "old-test-agent",
+              timestamp: "2026-01-02T00:00:01Z",
+              iteration: 1,
+              ability_names: [],
+              agent_state: {},
+              messages_delta: [
+                {
+                  role: "user",
+                  content_blocks: [{ type: "text", text: "检查手表佩戴提醒" }],
+                  metadata: {},
+                },
+              ],
+              messages_snapshot: null,
+              is_snapshot: false,
+              action_results: [],
+              metadata: {},
+              session_id: "sess-old",
+              created_on_branch_id: "br-old",
+              turn_id: id,
+            },
+          ],
+          stats: null,
+        }) as never,
+    );
+    await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual([
+      "evo-old-watch",
+    ]);
+  });
+
+  it("旧手表场景：基线版本不符不自动关联（留手动入口）", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-other")]);
+    // 基线版本是 0.9.0，不是本任务产出的 0.1.0：证据不齐，绝不错认。
+    vi.mocked(getEvolutionTask).mockResolvedValue({
+      task_id: "evo-other",
+      ability: { full_name: "demo.x", version: "0.9.0" },
+      pool: { refs: [{ project_id: PROJECT_ID, session_id: "sess-old", traj_id: "t-1" }] },
+    } as never);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(
+      loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds ?? [],
+    ).toEqual([]);
+    // 仍躺在未关联区，等用户显式关联。
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-other']").exists()).toBe(true);
+  });
 });
 
 describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => {
@@ -1972,6 +3066,37 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
       },
       nodes: [],
       stats: null,
+    };
+  }
+
+  function userTurnDetail(turnId: string, input: string) {
+    return {
+      ...turnDetail(turnId),
+      nodes: [
+        {
+          id: `node-${turnId}`,
+          parent_id: null,
+          agent_name: TESTAGENT.agentName,
+          timestamp: "2026-01-03T00:00:00Z",
+          iteration: 1,
+          ability_names: [],
+          agent_state: {},
+          messages_delta: [
+            {
+              role: "user",
+              content_blocks: [{ type: "text", text: input }],
+              metadata: {},
+            },
+          ],
+          messages_snapshot: null,
+          is_snapshot: false,
+          action_results: [],
+          metadata: {},
+          session_id: "sess-1",
+          created_on_branch_id: "br-1",
+          turn_id: turnId,
+        },
+      ],
     };
   }
 
@@ -2041,6 +3166,68 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     expect(wrapper.text()).toContain("no turns yet");
   });
 
+  it("刷新后按最近轮次 opener 补齐缺失轨迹，不重发用例", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    const turns = [
+      { turn_id: "turn-3", status: "completed", injections: 0 },
+      { turn_id: "turn-2", status: "completed", injections: 0 },
+      { turn_id: "turn-1", status: "completed", injections: 0 },
+    ];
+    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: turns } as never);
+    detail.mockImplementation(async (_p: string, _a: string, turnId: string) => {
+      const opener =
+        turnId === "turn-1"
+          ? "用例一"
+          : turnId === "turn-2"
+            ? "用例二"
+            : turnId === "turn-3"
+              ? "用例三"
+              : "";
+      return userTurnDetail(turnId, opener) as never;
+    });
+
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+      snapshots: {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [
+              { id: "c1", content: "用例一", turnId: "turn-1" },
+              { id: "c2", content: "用例二" },
+              { id: "c3", content: "用例三" },
+            ],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:01Z",
+          },
+        },
+      },
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
+    const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
+      "turn-1",
+      "turn-2",
+      "turn-3",
+    ]);
+  });
+
   it("轮询间隔重复触发：非终态轮次会刷新详情", async () => {
     const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
     const list = vi.mocked(listAgentTurns);
@@ -2057,6 +3244,80 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     await vi.advanceTimersByTimeAsync(4100);
     await flushPromises();
     expect(detail.mock.calls.length).toBeGreaterThan(before);
+  });
+
+  it("A 任务测试轮询晚回包不会覆盖 B 任务右栏", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    let resolveListA: (() => void) | undefined;
+    let resolveDetailA: (() => void) | undefined;
+    let resolveListB: (() => void) | undefined;
+    let resolveDetailB: (() => void) | undefined;
+    list.mockReset().mockImplementation(
+      (_projectId: string, agentId: string) =>
+        new Promise((resolve) => {
+          if (agentId === "test-a") {
+            resolveListA = () =>
+              resolve({
+                agent_id: agentId,
+                items: [{ turn_id: "turn-a", status: "completed", injections: 0 }],
+              } as never);
+          } else {
+            resolveListB = () =>
+              resolve({
+                agent_id: agentId,
+                items: [{ turn_id: "turn-b", status: "completed", injections: 0 }],
+              } as never);
+          }
+        }),
+    );
+    detail.mockReset().mockImplementation(
+      (_projectId: string, agentId: string, turnId: string) =>
+        new Promise((resolve) => {
+          const finish = () => resolve(turnDetail(turnId) as never);
+          if (agentId === "test-a") resolveDetailA = finish;
+          else resolveDetailB = finish;
+        }),
+    );
+    const taskA = makeTask("task-a", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-a",
+      sessionName: "task-a",
+      testAgent: { agentId: "test-a", agentName: "test-a" },
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-b",
+      sessionName: "task-b",
+      testAgent: { agentId: "test-b", agentName: "test-b" },
+    });
+    const wrapper = await mountPanel({ tasks: [taskA, taskB], currentTaskId: "task-a" });
+    await flushPromises();
+    expect(resolveListA).toBeDefined();
+    resolveListA?.();
+    await flushPromises();
+    expect(resolveDetailA).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    expect(resolveListB).toBeDefined();
+    resolveListB?.();
+    await flushPromises();
+    expect(resolveDetailB).toBeDefined();
+    resolveDetailB?.();
+    await flushPromises();
+    expect(wrapper.find(".turn-card-stub").attributes("data-turn-id")).toBe("turn-b");
+
+    resolveDetailA?.();
+    await flushPromises();
+    expect(wrapper.find(".turn-card-stub").attributes("data-turn-id")).toBe("turn-b");
   });
 });
 
@@ -2076,6 +3337,59 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
   afterEach(() => {
     vi.useRealTimers();
     observerMock.client.value = null;
+  });
+
+  it("A 任务测试 Agent 晚回包不会抢走 B 任务当前指针", async () => {
+    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    vi.mocked(agentTemplatesApi).mockReturnValue({
+      list: vi.fn().mockResolvedValue({
+        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+      }),
+    } as never);
+    vi.mocked(listProjectAgents).mockResolvedValue({
+      agents: [
+        {
+          specification: {
+            agent_id: "task-a-agent",
+            // 本场景没有安装回执，自动命名回落到 test-<taskId 片段>。
+            name: "test-taska",
+          },
+        },
+      ],
+    } as never);
+    let resolveCreate!: () => void;
+    const createAgentEntity = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = () => resolve({ success: true, data: {} });
+        }),
+    );
+    observerMock.client.value = { createAgentEntity };
+    const taskA = makeTask("task-a", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      sessionId: "s-a",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "spec",
+      furthestNode: "spec",
+      sessionId: "s-b",
+    });
+    const wrapper = await mountPanel({ tasks: [taskA, taskB], currentTaskId: "task-a" });
+    await flushPromises();
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    // 切到 B 之后才返回创建结果：回包只补 A 自己的记录，不能抢当前指针。
+    resolveCreate();
+    await flushPromises();
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.currentTaskId).toBe("task-b");
+    expect(index.tasks["task-a"]?.testAgent?.agentId).toBe("task-a-agent");
+    expect(index.tasks["task-b"]?.testAgent?.agentId).toBeUndefined();
   });
 
   function chainWithRecords() {
@@ -2117,11 +3431,10 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     const { agentTemplatesApi, listProjectAgents, registerTestTarget } =
       await import("./workshop-api");
     vi.mocked(registerTestTarget).mockClear();
-    vi.mocked(agentTemplatesApi).mockReturnValue({
-      list: vi.fn().mockResolvedValue({
-        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
-      }),
-    } as never);
+    const templateList = vi.fn().mockResolvedValue({
+      templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+    });
+    vi.mocked(agentTemplatesApi).mockReturnValue({ list: templateList } as never);
     const createAgentEntity = vi.fn().mockResolvedValue({ success: true, data: {} });
     vi.mocked(listProjectAgents).mockImplementation(() =>
       Promise.resolve({
@@ -2140,6 +3453,8 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
     await mountTestingReady();
     await flushPromises();
 
+    // 模板锁定出厂内置身份 ghrah.ability_tester（Subject 启动期种入）。
+    expect(templateList).toHaveBeenCalledWith({ namespace: "ghrah", name: "ability_tester" });
     expect(createAgentEntity).toHaveBeenCalledTimes(1);
     const call = createAgentEntity.mock.calls[0][0] as Record<string, unknown>;
     expect(call.project_id).toBe(PROJECT_ID);
@@ -2158,6 +3473,74 @@ describe("WorkshopPanel 环境测试页：每任务测试 Agent 自动创建", (
   });
 
   it("已有 testAgent 的任务不重复创建", async () => {
+    const { listProjectAgents } = await import("./workshop-api");
+    // 自愈校验要鲜查项目 Agent 列表：存活确认的 Agent 不触发重建。
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.resolve({
+        agents: [{ specification: { agent_id: "old-1", name: "test-existing" } }],
+      } as never),
+    );
+    const createAgentEntity = vi.fn();
+    observerMock.client.value = { createAgentEntity };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    current.testAgent = { agentId: "old-1", agentName: "test-existing" };
+    await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    await flushPromises();
+    expect(createAgentEntity).not.toHaveBeenCalled();
+  });
+
+  it("记录里的测试 Agent 已被删除时清掉 stale 记录并自动重建", async () => {
+    const { agentTemplatesApi, listProjectAgents } = await import("./workshop-api");
+    // 项目里已没有 old-1（用户删除/实例重置）：自愈应清记录重建。
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.resolve({
+        agents: [
+          {
+            specification: {
+              agent_id: "reborn-1",
+              name: createAgentEntity.mock.calls[0]?.[0]?.name ?? "test-x",
+            },
+          },
+        ],
+      } as never),
+    );
+    vi.mocked(agentTemplatesApi).mockReturnValue({
+      list: vi.fn().mockResolvedValue({
+        templates: [{ template_id: "tpl-1", revision: 3, is_latest: true }],
+      }),
+    } as never);
+    const createAgentEntity = vi.fn().mockResolvedValue({ success: true, data: {} });
+    observerMock.client.value = { createAgentEntity };
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    current.testAgent = { agentId: "old-1", agentName: "test-existing" };
+    await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithRecords(),
+    });
+    await flushPromises();
+    expect(createAgentEntity).toHaveBeenCalledTimes(1);
+    const index = loadWorkshopTasks(localStorage, PROJECT_ID);
+    expect(index.tasks["cur-1"]?.testAgent?.agentId).toBe("reborn-1");
+  });
+
+  it("自愈查询失败（网络错误）时按仍有效处理，不重复创建", async () => {
+    const { listProjectAgents } = await import("./workshop-api");
+    vi.mocked(listProjectAgents).mockImplementation(() =>
+      Promise.reject(new Error("network down")),
+    );
     const createAgentEntity = vi.fn();
     observerMock.client.value = { createAgentEntity };
     const current = makeTask("cur-1", {
@@ -2360,6 +3743,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   async function mountTemplateAtReview(extraAgents: Array<Record<string, unknown>> = []) {
     setActivePinia(createPinia());
+    resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2378,6 +3762,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     observerMock.roomSend.mockResolvedValue({ success: true });
     observerMock.sendHitlResponse.mockResolvedValue(undefined);
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     return wrapper;
   }
@@ -2390,6 +3775,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("任务记录里存过确认名时用水合值而不是预填默认值（刷新场景）", async () => {
     setActivePinia(createPinia());
+    resetWorkshopStoreState(PROJECT_ID);
     const current = templateTask("cur-1", {
       currentNode: "review",
       furthestNode: "review",
@@ -2409,6 +3795,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     ] as never);
     observerMock.roomSend.mockResolvedValue({ success: true });
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     // 模板标题是「中餐烹饪助手」，但记录里存了用户确认过的「我的私厨」——以水合为准。
     expect((nameInput(wrapper).element as HTMLInputElement).value).toBe("我的私厨");
@@ -2427,6 +3814,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
 
   it("环境测试右栏用被测 Agent 的显示名而不是裸 id", async () => {
     setActivePinia(createPinia());
+    resetWorkshopStoreState(PROJECT_ID);
     const created = {
       agent_id: "d2ab346aa3774a4782f7a4605ef6a15a",
       agent_name: "咖啡老师",
@@ -2468,6 +3856,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     } as never);
     observerMock.roomSend.mockResolvedValue({ success: true });
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     const stub = wrapper.find(".turn-card-stub");
     expect(stub.exists()).toBe(true);
@@ -2766,6 +4155,60 @@ describe("WorkshopPanel 环境测试页：用例切换器", () => {
     return wrapper;
   }
 
+  it("最近轮次回填用例簿中缺失的 turnId，显示三条可查看轨迹", async () => {
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        caseBook: {
+          cases: [
+            { id: "c1", content: "用例一", turnId: "turn-1" },
+            { id: "c2", content: "用例二" },
+            { id: "c3", content: "用例三" },
+          ],
+          suppressedContents: [],
+          updatedAt: "2026-01-03T00:00:01Z",
+        },
+        testRounds: [
+          {
+            id: "r1",
+            createdAt: "2026-01-03T00:00:02Z",
+            cases: [
+              { id: "c1", content: "用例一", turnId: "turn-1" },
+              { id: "c2", content: "用例二", turnId: "turn-2" },
+              { id: "c3", content: "用例三", turnId: "turn-3" },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+
+    const boxes = wrapper.findAll(".workshop-case");
+    expect(boxes).toHaveLength(3);
+    expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
+    const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
+      "turn-1",
+      "turn-2",
+      "turn-3",
+    ]);
+  });
+
   function navButtons(wrapper: ReturnType<typeof mount>) {
     const nav = wrapper.find(".workshop-trace-nav");
     return {
@@ -2892,7 +4335,7 @@ describe("WorkshopPanel IDE Shell", () => {
     expect(fileNode).toBeTruthy();
     await fileNode!.trigger("click");
     expect(wrapper.find(".workshop-main-pane h3").text()).toBe("SKILL.md");
-    expect(wrapper.find(".workshop-code").exists()).toBe(true);
+    expect(wrapper.find(".workshop-main-pane .markdown-body").exists()).toBe(true);
   });
 
   it("产物树五个分区固定存在且 spec:current 可点击回到 spec 上下文", async () => {
@@ -3023,8 +4466,13 @@ describe("WorkshopPanel IDE Shell", () => {
     );
     const wrapper = await mountAtReview();
     await flushPromises();
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileNode!.trigger("click");
+    await flushPromises();
     expect(read).toHaveBeenCalledWith("draft-abc", "skills/x/SKILL.md");
-    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v1");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("v1");
     const before = read.mock.calls.length;
     draftContent = "v2";
 
@@ -3039,7 +4487,118 @@ describe("WorkshopPanel IDE Shell", () => {
     useActionChainsStore().setChain(CHAIN, updated as never);
     await flushPromises();
     expect(read.mock.calls.length).toBeGreaterThan(before);
-    expect(wrapper.find(".workshop-main-pane pre").text()).toBe("v2");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("v2");
+  });
+
+  it("A 任务的文件读取晚回包不会覆盖 B 任务预览", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    const pending = new Map<string, Array<(content: string) => void>>();
+    vi.mocked(readDraftFile)
+      .mockReset()
+      .mockImplementation(
+        (draftId: string) =>
+          new Promise((resolve) => {
+            const waiters = pending.get(draftId) ?? [];
+            waiters.push((content) => resolve({ path: "skills/x/SKILL.md", content } as never));
+            pending.set(draftId, waiters);
+          }),
+      );
+    const resolveDraft = (draftId: string, content: string) => {
+      for (const resolve of pending.get(draftId) ?? []) resolve(content);
+    };
+    const chainFor = (sessionId: string, branchId: string, draftId: string) =>
+      installableChain().map((node, index) => ({
+        ...node,
+        id: `${sessionId}-${index}`,
+        parent_id: index === 0 ? null : `${sessionId}-${index - 1}`,
+        session_id: sessionId,
+        created_on_branch_id: branchId,
+        action_results: node.action_results.map((result) => {
+          const actionResult = result.action_result as {
+            outcome: string;
+            data: Record<string, unknown>;
+            next_action_hint: null;
+          };
+          return {
+            ...result,
+            action_result: {
+              ...actionResult,
+              data: {
+                ...actionResult.data,
+                ...(actionResult.data.draft_id ? { draft_id: draftId } : {}),
+              },
+            },
+          };
+        }),
+      }));
+    const taskA = makeTask("task-a", {
+      currentNode: "review",
+      furthestNode: "review",
+      sessionId: "s-a",
+      title: "A",
+    });
+    const taskB = makeTask("task-b", {
+      currentNode: "review",
+      furthestNode: "review",
+      sessionId: "s-b",
+      title: "B",
+    });
+    const wrapper = await mountPanel({
+      tasks: [taskA, taskB],
+      currentTaskId: "task-a",
+      chain: chainFor("s-a", "b-a", "draft-a"),
+    });
+    useActionChainsStore().setChain(
+      { ...BUILDER, sessionId: "s-b", branchId: "b-b" },
+      chainFor("s-b", "b-b", "draft-b") as never,
+    );
+    await flushPromises();
+    expect(pending.get("draft-a")).toBeDefined();
+
+    await headButton(wrapper, "Records").trigger("click");
+    await flushPromises();
+    const row = wrapper.find('.workshop-record-resume[data-task-id="task-b"]');
+    if (!row.exists()) throw new Error("record row not found: task-b");
+    await row.trigger("click");
+    await flushPromises();
+    expect(pending.get("draft-b")).toBeDefined();
+
+    resolveDraft("draft-b", "B file content");
+    await flushPromises();
+    expect(wrapper.find(".workshop-main-pane").text()).toContain("B file content");
+
+    resolveDraft("draft-a", "A file content");
+    await flushPromises();
+    expect(wrapper.find(".workshop-main-pane").text()).toContain("B file content");
+    expect(wrapper.find(".workshop-main-pane").text()).not.toContain("A file content");
+  });
+
+  it("Markdown 文件按文档渲染，编辑时仍显示源码", async () => {
+    const { readDraftFile } = await import("./workshop-api");
+    vi.mocked(readDraftFile)
+      .mockReset()
+      .mockResolvedValue({
+        path: "skills/x/SKILL.md",
+        content: "# Skill title\n\n- step one",
+      } as never);
+    const wrapper = await mountAtReview();
+    await flushPromises();
+    const fileNode = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((row) => row.text().includes("SKILL.md"));
+    await fileNode!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("Skill title");
+    expect(wrapper.find(".workshop-main-pane .markdown-body").text()).toContain("step one");
+
+    const edit = wrapper
+      .findAll(".workshop-main-pane button")
+      .find((button) => button.text() === "Edit file");
+    await edit!.trigger("click");
+    expect(
+      (wrapper.find(".workshop-main-pane textarea").element as HTMLTextAreaElement).value,
+    ).toContain("# Skill title");
   });
 
   it("文件编辑中后台生成内容不覆盖用户草稿", async () => {
@@ -3104,5 +4663,122 @@ describe("WorkshopPanel IDE Shell", () => {
     await newTask!.trigger("click");
     await flushPromises();
     expect(chat().props("selectedTargets")).toEqual([BUILDER.agentId]);
+  });
+});
+
+describe("WorkshopPanel 交付页 Hub 上传", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    observerMock.roomSend.mockReset().mockResolvedValue({ success: true });
+    observerMock.sendHitlResponse.mockReset().mockResolvedValue(undefined);
+    observerMock.createRoom.mockReset().mockResolvedValue({
+      success: true,
+      data: { room: { room_id: "room-1" } },
+    });
+    observerMock.joinRoom.mockReset().mockResolvedValue({ success: true });
+    observerMock.loadTranscript.mockResolvedValue(undefined);
+  });
+
+  async function mountAtDelivery() {
+    const current = makeTask("cur-1", {
+      currentNode: "delivery",
+      furthestNode: "delivery",
+      specConfirmed: true,
+      reviewActionRequested: true,
+      testingFinished: true,
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installedChain() as never,
+    });
+    // 打开交付摘要对象（中间栏默认未必选中 delivery）。
+    const row = wrapper
+      .findAll(".workshop-artifact-row")
+      .find((item) => item.text().toLowerCase().includes("deliver"));
+    if (row) await row.trigger("click");
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("实例未配置 Hub 时按钮禁用并带提示", async () => {
+    const { fetchHubStatus } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: false,
+        base_url: null,
+        uploaded_by: "ghrah",
+      } as never);
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
+    expect(button).toBeTruthy();
+    expect(button!.attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("已配置时点击上传，成功后显示 Hub 链接、版本与 sha256", async () => {
+    const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: true,
+        base_url: "http://hub:5180",
+        uploaded_by: "ghrah",
+      } as never);
+    const publish = vi.mocked(publishPackageToHub);
+    publish.mockReset().mockResolvedValue({
+      registered: true,
+      already_registered: false,
+      namespace: "demo",
+      name: "x",
+      version: "0.1.0",
+      sha256: "ab".repeat(32),
+      hub_page_url: "http://hub:5180/p/demo/x?version=0.1.0",
+      hub_detail_url: "http://hub:5180/api/v1/packages/demo/x/versions/0.1.0",
+    } as never);
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
+    expect(button).toBeTruthy();
+    expect(button!.attributes("disabled")).toBeUndefined();
+    await button!.trigger("click");
+    await flushPromises();
+
+    // 上传目标是安装回执里的权威身份（demo.x@0.1.0）。
+    expect(publish).toHaveBeenCalledWith("demo", "x", "0.1.0");
+    const text = wrapper.text();
+    expect(text).toContain("Registered on Hub");
+    expect(text).toContain("demo.x@0.1.0");
+    expect(text).toContain("abababababababab");
+    const link = wrapper.find("a[href='http://hub:5180/p/demo/x?version=0.1.0']");
+    expect(link.exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("同版本冲突显示分类错误", async () => {
+    const { fetchHubStatus, publishPackageToHub } = await import("./workshop-api");
+    vi.mocked(fetchHubStatus)
+      .mockReset()
+      .mockResolvedValue({
+        configured: true,
+        base_url: "http://hub:5180",
+        uploaded_by: "ghrah",
+      } as never);
+    const { HttpError } = await import("@ghrah/observer-core");
+    vi.mocked(publishPackageToHub)
+      .mockReset()
+      .mockRejectedValue(
+        new HttpError({ code: "hub_conflict", status: 409, message: "版本已存在且内容不同" }),
+      );
+    const wrapper = await mountAtDelivery();
+    await flushPromises();
+    const button = wrapper.findAll("button").find((item) => item.text().includes("Upload to Hub"));
+    await button!.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("Version conflict on Hub");
+    wrapper.unmount();
   });
 });

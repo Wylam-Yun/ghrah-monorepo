@@ -86,11 +86,20 @@ class OpenAIFormat(ChatFormat):
         if self._client is None:
             import openai
 
+            try:
+                import httpx2 as httpx
+            except ImportError:
+                import httpx
+
             kwargs: dict[str, Any] = dict(self._connection_options)
             if self._api_key:
                 kwargs["api_key"] = self._api_key
             if self._base_url:
                 kwargs["base_url"] = self._base_url
+            if "http_client" not in kwargs:
+                kwargs["http_client"] = httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(retries=0)
+                )
             self._client = openai.AsyncOpenAI(**kwargs)
         return self._client
 

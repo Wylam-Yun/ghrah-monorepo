@@ -381,6 +381,20 @@ async def test_mount_of_already_present_member_reports_already(harness: _Harness
     assert harness.agent.get_abilities().count("op_a") == 1
 
 
+async def test_mount_kernel_member_reuses_unversioned_instance(harness: _Harness):
+    """REST 带内置包版本挂载 kernel 成员时，不能创建第二个版本化实例槽。"""
+    result = await harness.mount("ghrah.fs.read_file", version="0.1.0")
+
+    assert result.status == "mounted"
+    mounted = next(
+        item
+        for item in (await harness.instances.get(AGENT)).members
+        if item["member"] == "ghrah.fs.read_file"
+    )
+    assert mounted["ability_type"] == "kernel"
+    assert mounted["version"] is None
+
+
 async def test_mount_does_not_disturb_conversation_controls(harness: _Harness):
     await harness.mount("beta.beta_kit.op_b", version="0.1.0")
 

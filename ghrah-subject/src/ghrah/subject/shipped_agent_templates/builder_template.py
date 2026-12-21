@@ -99,6 +99,17 @@ _KERNEL_MEMBERS: tuple[tuple[str, str], ...] = (
     ("load_skill", "ghrah.core.load_skill"),
 )
 
+_KERNEL_OPERATION_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("shell", "ghrah.shell.execute_command"),
+    ("fs", "ghrah.fs.delete_file"),
+    ("fs", "ghrah.fs.edit_file"),
+    ("fs", "ghrah.fs.list_directory"),
+    ("fs", "ghrah.fs.move_file"),
+    ("fs", "ghrah.fs.read_file"),
+    ("fs", "ghrah.fs.search_files"),
+    ("fs", "ghrah.fs.write_file"),
+)
+
 
 def _member_entries() -> list[dict[str, Any]]:
     members: list[dict[str, Any]] = []
@@ -107,6 +118,17 @@ def _member_entries() -> list[dict[str, Any]]:
             {
                 "namespace": "ghrah",
                 "name": "core",
+                "member": full_name,
+                "type": "operation",
+                "version": None,
+                "ability_type": "kernel",
+            }
+        )
+    for name, full_name in _KERNEL_OPERATION_PACKAGES:
+        members.append(
+            {
+                "namespace": "ghrah",
+                "name": name,
                 "member": full_name,
                 "type": "operation",
                 "version": None,
@@ -138,7 +160,8 @@ def _member_entries() -> list[dict[str, Any]]:
     return members
 
 
-#: 模板 ``available_members`` 出厂值：3 个控制/读取成员 + 15 个构造工具 + 2 个
+#: 模板 ``available_members`` 出厂值：3 个控制/读取成员 + 8 个 shell/fs 内核工具
+#: + 15 个构造工具 + 2 个
 #: Workbench 开发手册 skill。预装包按版本引用（external）。
 BUILDER_MEMBERS: list[dict[str, Any]] = _member_entries()
 

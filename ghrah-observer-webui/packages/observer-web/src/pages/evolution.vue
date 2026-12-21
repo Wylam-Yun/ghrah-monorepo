@@ -12,7 +12,19 @@ import { useI18n } from "vue-i18n";
 import EvolutionTaskView from "../components/evolution/EvolutionTaskView.vue";
 import type { EvolutionTaskView as EvolutionTaskViewData } from "../components/evolution/types.ts";
 
-const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false });
+const props = withDefaults(
+  defineProps<{
+    embedded?: boolean;
+    initialTaskId?: string | null;
+    /** 深链点击次数：同一 taskId 重复点击也靠它触发重新定位。 */
+    initialTaskNonce?: number;
+  }>(),
+  {
+    embedded: false,
+    initialTaskId: null,
+    initialTaskNonce: 0,
+  },
+);
 const emit = defineEmits<{ close: [] }>();
 
 type TaskStatus =
@@ -466,7 +478,11 @@ async function loadTasks(notify = false): Promise<void> {
     live.value = true;
     apiError.value = "";
     if (!selectedId.value || !tasks.value.some((task) => task.task_id === selectedId.value)) {
-      selectedId.value = tasks.value[0]?.task_id ?? null;
+      const preferred =
+        props.initialTaskId && tasks.value.some((task) => task.task_id === props.initialTaskId)
+          ? props.initialTaskId
+          : (tasks.value[0]?.task_id ?? null);
+      selectedId.value = preferred;
       await loadSelectedView();
     }
     if (notify) toast(t("evolution.toast.refreshed"), "ok");
@@ -790,9 +806,24 @@ watch(selectedId, (id) => {
   else closeEvents();
 });
 
+watch(
+  () => [props.initialTaskId, props.initialTaskNonce] as const,
+  ([id, nonce], [, previousNonce]) => {
+    // nonce 变化也算一次新的定位请求：用户在报告里翻到了别的任务后，
+    // 再点同一任务的报告入口必须跳回去。
+    const changedTask = id && id !== selectedId.value;
+    const repeatedTask = id && id === selectedId.value && nonce !== previousNonce;
+    if (changedTask || repeatedTask) selectTask(id);
+  },
+);
+
 onMounted(() => {
   ensureStylesheet();
-  void loadTasks();
+  void loadTasks().then(() => {
+    if (props.initialTaskId && props.initialTaskId !== selectedId.value) {
+      selectTask(props.initialTaskId);
+    }
+  });
 });
 
 onUnmounted(() => {

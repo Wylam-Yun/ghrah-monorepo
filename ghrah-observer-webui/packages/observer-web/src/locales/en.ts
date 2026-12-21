@@ -364,6 +364,9 @@ export default {
     selectProject: "Select a project to open project views.",
   },
   workshop: {
+    syncError:
+      "Could not save records to the server: {detail}. Your changes are kept in memory and will sync on the next write.",
+    storeLoading: "Loading your workshop records…",
     title: "Ability studio",
     subtitle: "Build a Skill, Operation, or Agent template with the builder agent.",
     noBuilder:
@@ -378,6 +381,15 @@ export default {
       title: "Start a new ability",
     },
     records: {
+      replay: "Process replay",
+      replayNoSession: "This task predates session isolation — precise replay is not available.",
+      replayNoBuilder: "The builder agent is not available yet, so the replay cannot be loaded.",
+      replayLoading: "Loading the replay…",
+      replayError: "Could not load the replay: {detail}",
+      replayEmpty: "No conversation or execution trace recorded for this task session.",
+      replayConversation: "Conversation at the time",
+      replayTurns: "Execution trace ({count} turns)",
+      replayTruncated: "The room history is long; the replay may be incomplete.",
       open: "Records",
       title: "Abilities you have built",
       empty: "No records yet. An ability shows up here once you have worked on it.",
@@ -386,6 +398,7 @@ export default {
       current: "In progress",
       finished: "Finished",
       untitled: "Untitled",
+      draftTitle: "Ability draft · {time}",
       startedAt: "Started {time}",
       updatedAt: "Updated {time}",
       reached: "Reached: {node}",
@@ -536,6 +549,7 @@ export default {
       draftSource: "Draft before installation",
       viewReport: "View quality report",
       timeout: "Timeout budget",
+      timeoutRecommended: " (recommended)",
       autoStart: "Run immediately after creation",
       submit: "Start check",
       errorMissing: "Missing ability identity or member key.",
@@ -545,22 +559,72 @@ export default {
       button: "Auto-evolve",
       title: "Start auto evolution",
       tabUpload: "Upload trajectory file",
-      tabInstance: "Pick from this instance",
+      tabInstance: "Use this task's test trajectories",
       uploadHint:
         "Upload a ghrah trajectory store (action-chains.sqlite3). It lives under the instance data/projects/<project>/db/ directory; copy it from another instance or a backup as-is, no conversion needed.",
       uploadEmpty: "No file uploaded yet.",
       uploaded: "Uploaded; found {count} trajectory chains.",
       uploadFailed: "Upload failed: {detail}",
-      instanceEmpty: "No selectable trajectories in this instance yet.",
+      instanceEmpty:
+        "No completed test trajectories for this task yet. Run environment tests first.",
       confirm: "Create and start evolution task",
       creating: "Creating…",
       created: "Evolution task created: {id}.",
-      errorNoTrajectory: "Upload a trajectory file or pick one from this instance first.",
+      errorNoTrajectory:
+        "Upload a trajectory file or complete this task's environment tests first.",
       errorNoAbility: "Missing target ability identity.",
       errorCreate: "Failed to create the evolution task: {detail}",
     },
     testing: {
       cases: "Test cases",
+      evolution: {
+        title: "Auto-evolution versions",
+        running: "Evolution task is running…",
+        original: "Original version",
+        installedUnverified: "Installed · not verified",
+        installedRetested: "Installed · retested",
+        viewReport: "View report",
+        tasksTitle: "Evolution tasks",
+        versionsTitle: "Version verification",
+        noTasks: "No evolution task has been started from this workshop task yet.",
+        empty: "No version can be tested yet.",
+        mountAndRerun: "Mount and rerun cases",
+        mountingAndRunning: "Mounting and rerunning…",
+        singleVersionNote:
+          "The test agent can only mount one version at a time; switching replaces the old one. Selecting a version never remounts by itself.",
+        candidate: "Candidate",
+        patches: "patches {n}",
+        evalSummary:
+          "eval {cases} cases · fixed clusters {fixed} · unfixed clusters {unfixed} · regressions {regressions}",
+        noticeTerminal: "Evolution task {id} reached a terminal state: {status}.",
+        dismissNotice: "Dismiss",
+        mountedChip: "mounted",
+        openRetestRound: "This round's traces",
+        link: "Link",
+        unlink: "Unlink",
+        unlinkedTitle: "Unlinked tasks for this ability",
+        emptyCases:
+          "No runnable test cases yet — nothing was mounted or run. Add cases, then mount and rerun.",
+        retestUnverified:
+          "Could not confirm the target version stayed mounted after the run — this round is not counted as a retest.",
+        authorityReadFailed:
+          "Could not read the authoritative mount state ({detail}); nothing was changed.",
+        unknownOccupier:
+          "The version occupying the mount cannot be matched to the package catalog — aborting without changes.",
+        unknownOccupierShort: "an unidentified version occupies the mount",
+        unmountFailed: "Some old versions failed to unmount: {detail}",
+        verifyFailed: "Post-mount verification failed, so the run did not start: {detail}",
+        verifyConflicts: "conflicting versions still mounted: {versions}",
+        verifyMissing: "missing members: {keys}",
+        verifyAbsent: "the target version is not mounted",
+        phase: {
+          ingest: "Ingesting data",
+          analyze: "Analyzing members",
+          synthesize: "Synthesizing patches",
+          packaging: "Packaging candidate",
+          evaluate: "Evaluating & installing",
+        },
+      },
       addCase: "Add case",
       upload: "Upload case file",
       formatHint:
@@ -586,7 +650,7 @@ export default {
       creatingAgent: "Creating a dedicated test agent for this task…",
       createAgentFailed: "Could not create the test agent: {detail}",
       createAgentNotVisible: "created but not visible yet",
-      noTestTemplate: "Template local.testagent not found on this instance.",
+      noTestTemplate: "Template ghrah.ability_tester not found on this instance.",
       testAgentLabel: "Test agent",
       skipWarning: "There are no test cases. Deliver without testing?",
       envWarning:
@@ -597,7 +661,9 @@ export default {
       envNotReady: "Not mounted yet",
       envMounted: "mounted",
       envMountFailed: "Some members failed to mount: {detail}",
-      envNoTarget: "No test agent or artifact members found — cannot prepare the environment.",
+      envNoMembers: "No artifact members found — nothing to mount yet.",
+      envNoTestAgent:
+        "No test agent available — automatic creation did not finish. See the error above or try again.",
       envBlockedRun:
         "The test environment is still not ready after automatic preparation, so the run did not start. Check the mount errors above.",
       fileErrors: {
@@ -622,6 +688,16 @@ export default {
       template: "Template",
       agent: "Agent",
       tests: "Test cases",
+      uploadToHub: "Upload to Hub",
+      hubUploading: "Uploading…",
+      hubNotConfiguredHint: "Hub is not configured on this instance",
+      hubUploaded: "Registered on Hub.",
+      hubAlreadyRegistered: "Same bytes already registered on Hub — nothing changed.",
+      hubOpenPage: "Open in Hub",
+      hubUnconfigured: "Hub is not configured on this instance.",
+      hubUnreachable: "Could not reach Hub: {detail}",
+      hubConflict: "Version conflict on Hub: {detail}",
+      hubFailed: "Upload failed: {detail}",
       download: "Download zip",
       downloading: "Downloading…",
       installedNote:
@@ -2306,6 +2382,8 @@ export default {
       attention: "Needs attention",
       install: "Install package",
       installUnavailable: "Installing a package is not available yet.",
+      exportZip: "Download zip",
+      exportZipFailed: "Download failed: {detail}",
       import: {
         title: "Install ability package",
         hint: "Drop a zip archive (up to {size}), or click to choose one.",

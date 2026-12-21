@@ -543,12 +543,13 @@ export function useObserver() {
 
   async function createSession(
     target: AgentTarget,
-    options: { name?: string; originSessionId?: string } = {},
+    options: { name?: string; originSessionId?: string; systemPrompt?: string } = {},
   ) {
     return withClient((c) =>
       c.createSession(target, {
         name: options.name,
         originSessionId: options.originSessionId,
+        systemPrompt: options.systemPrompt,
       }),
     );
   }

@@ -17,12 +17,13 @@ import {
   useTranscriptStore,
   type AgentTarget,
 } from "@ghrah/observer-core";
-import type { RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
+import type { ActionNode, RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
 import TemplatePreview from "./template-preview.vue";
 import NodeRow from "@/components/room/node-row.vue";
+import WorkshopRecordReplay from "./workshop-record-replay.vue";
 import TurnCard from "@/components/room/turn-card.vue";
 import StageStepper from "@/components/ui/stage-stepper.vue";
 import type { StageStepperNode } from "@/components/ui/stage-stepper";
@@ -36,10 +37,10 @@ import WorkshopEvolutionDialog from "./workshop-evolution-dialog.vue";
 import WorkshopQualityDialog from "./workshop-quality-dialog.vue";
 import WorkshopTestCasesPanel from "./workshop-test-cases-panel.vue";
 import {
-  WORKSHOP_CHAT_WIDTH_MAX_REM,
   WORKSHOP_CHAT_WIDTH_MIN_REM,
+  WORKSHOP_COLUMN_GAP_REM,
   WORKSHOP_COLUMN_WIDTH_STEP_REM,
-  WORKSHOP_TREE_WIDTH_MAX_REM,
+  WORKSHOP_MAIN_WIDTH_MIN_REM,
   WORKSHOP_TREE_WIDTH_MIN_REM,
   cancelWorkshopChatWidthPreview,
   cancelWorkshopTreeWidthPreview,
@@ -66,15 +67,40 @@ import {
   BUILDER_AGENT_NAME,
   createProjectAgent,
   downloadWorkshopExport,
+  fetchHubStatus,
+  publishPackageToHub,
+  type HubPublishResultView,
+  type HubStatusView,
   fetchBuilderTemplate,
+  getEvolutionTask,
+  listWorkshopEvolutionTasks,
   listAgentTurns,
   listProjectAgents,
   packageExportPath,
+  readAgentAbilityTree,
   readAgentTurnDetail,
+  readAbilityPackageDigests,
   readDraftFile,
   registerTestTarget,
   writeDraftFile,
+  readWorkshopDocuments,
+  type WorkshopEvolutionTask,
+  writeWorkshopDocument,
 } from "./workshop-api";
+import {
+  buildEvolutionVersionRows,
+  canAutoAssociate,
+  evolutionBaseVersion,
+  evolutionSourceSessions,
+  isEvolvedVersionSelectable,
+  isTerminalEvolutionStatus,
+  memberKeyOf,
+  packageAliasOfMember,
+  packageFullNameOfMember,
+  validRetestForVersion,
+  verifyMountedMembers,
+  type AbilityTreeEntryLike,
+} from "./workshop-evolution";
 import {
   WORKSHOP_NODE_KEYS,
   type WorkshopArtifactKind,
@@ -93,6 +119,8 @@ import {
   parseGhrahSpecTexts,
   parseTestCaseTexts,
   parseTestCasesFile,
+  attributeMissingCasesToTurns,
+  reconcileCaseBookWithRound,
   specDocument,
   syncCasesForTask,
   templatePreviewModel,
@@ -106,12 +134,14 @@ import {
   advanceTaskNode,
   blankTaskSnapshots,
   createTaskRecord,
+  hydrateWorkshopStore,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
   renameTask,
   saveWorkshopSnapshots,
   saveWorkshopTasks,
   upsertWorkshopTask,
+  workshopStoreSyncErrors,
   type WorkshopEnvMount,
   type WorkshopSnapshotMap,
   type WorkshopSpecSnapshot,
@@ -122,6 +152,7 @@ import {
 const props = defineProps<{ projectId: string }>();
 const emit = defineEmits<{
   openQualityCheck: [target: { projectId: string; checkId: string }];
+  openEvolutionCheck: [target: { projectId: string; taskId: string }];
 }>();
 
 const { t } = useI18n();
@@ -140,6 +171,53 @@ const transcript = useTranscriptStore();
 const hitl = useHitlStore();
 // Spec 正文按 Markdown 渲染，和聊天消息用同一个渲染器（已禁原始 HTML、限制链接协议）。
 const { render: renderMarkdown } = useMarkdown();
+const workshopGridEl = ref<HTMLElement | null>(null);
+const workshopGridWidthRem = ref(0);
+
+let workshopGridObserver: ResizeObserver | null = null;
+
+function measureWorkshopGridWidth() {
+  const element = workshopGridEl.value;
+  if (!element) return;
+  const root = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const scale = Number.isFinite(root) && root > 0 ? 1 / root : 1 / 16;
+  workshopGridWidthRem.value = Math.max(0, element.clientWidth * scale);
+}
+
+onMounted(() => {
+  measureWorkshopGridWidth();
+  if (typeof ResizeObserver === "function") {
+    workshopGridObserver = new ResizeObserver(measureWorkshopGridWidth);
+    if (workshopGridEl.value) workshopGridObserver.observe(workshopGridEl.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  workshopGridObserver?.disconnect();
+  workshopGridObserver = null;
+});
+
+function workshopTreeMaxWidthRem(): number | null {
+  if (workshopGridWidthRem.value <= 0) return null;
+  return Math.max(
+    WORKSHOP_TREE_WIDTH_MIN_REM,
+    workshopGridWidthRem.value -
+      workshopChatWidthRem.value -
+      WORKSHOP_COLUMN_GAP_REM -
+      WORKSHOP_MAIN_WIDTH_MIN_REM,
+  );
+}
+
+function workshopChatMaxWidthRem(): number | null {
+  if (workshopGridWidthRem.value <= 0) return null;
+  return Math.max(
+    WORKSHOP_CHAT_WIDTH_MIN_REM,
+    workshopGridWidthRem.value -
+      workshopTreeWidthRem.value -
+      WORKSHOP_COLUMN_GAP_REM -
+      WORKSHOP_MAIN_WIDTH_MIN_REM,
+  );
+}
 
 const roomId = ref("");
 const roomError = ref("");
@@ -160,6 +238,7 @@ const specEditError = ref("");
 const fileContent = ref("");
 const fileLoading = ref(false);
 const fileError = ref("");
+let fileReadGeneration = 0;
 const editingFile = ref(false);
 const fileDraft = ref("");
 const agentName = ref("");
@@ -220,11 +299,23 @@ watch(
           ? (snapshots.value[taskId]?.testRounds.at(-1) ?? null)
           : null,
     });
-    if (!next) return;
-    // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
-    if (casesOwnerTaskId.value !== taskId) selectedCaseId.value = "";
-    casesOwnerTaskId.value = next.ownerTaskId;
-    cases.value = next.cases;
+    if (next) {
+      // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
+      if (casesOwnerTaskId.value !== taskId) selectedCaseId.value = "";
+      casesOwnerTaskId.value = next.ownerTaskId;
+      cases.value = next.cases;
+    }
+    // 用例簿是任务级草稿，最近测试轮次是运行结果；页面刷新或并发写导致
+    // 二者短暂分叉时，只按正文回填缺失的 turnId，不覆盖用户编辑/删除。
+    const snap = taskId ? (snapshots.value[taskId] ?? null) : null;
+    const reconciled = reconcileCaseBookWithRound({
+      cases: cases.value,
+      suppressedContents: [...suppressedCaseContents.value],
+      round: snap?.testRounds.at(-1) ?? null,
+    });
+    if (!reconciled || casesOwnerTaskId.value !== taskId) return;
+    cases.value = reconciled;
+    persistCaseBook();
   },
   { immediate: true },
 );
@@ -290,24 +381,47 @@ function storage(): Storage {
   return globalThis.localStorage;
 }
 
-/** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
-const taskIndex = ref<WorkshopTaskIndex>({ version: 2, currentTaskId: null, tasks: {} });
+/** 服务端写穿失败的事实：非空时面板顶部出 banner（不阻断操作，下次写成功自动消失）。 */
+const storeSyncError = computed(() => workshopStoreSyncErrors[props.projectId] ?? "");
 
-function persistTask(next: WorkshopTaskRecord) {
+/**
+ * 水合落定（不论成功还是降级）才放行交互 UI：水合途中用户若已开始新任务，
+ * 写入会落在 localStorage，而水合合并窗口已经读过它——合并后即删键，
+ * 那一笔就丢了。窗口虽然只有几十毫秒，但门必须是真的门。
+ */
+const storeReady = ref(false);
+
+/** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
+const taskIndex = ref<WorkshopTaskIndex>({
+  version: 2,
+  currentTaskId: null,
+  currentTaskAt: null,
+  tasks: {},
+});
+
+function persistTask(next: WorkshopTaskRecord, options: { setCurrent?: boolean } = {}) {
   const saved = { ...next, updatedAt: new Date().toISOString() };
-  task.value = saved;
-  // 旧任务不会被新任务挤掉：这里只更新它自己那一条。
-  taskIndex.value = upsertWorkshopTask(storage(), props.projectId, taskIndex.value, saved);
+  // 默认绝不移动当前指针。只有用户显式新建/打开任务时才传 setCurrent；
+  // 这样任何异步晚回包即使误用了 persistTask，也不能把页面抢回旧任务。
+  const setCurrent = options.setCurrent ?? false;
+  if (setCurrent || task.value?.taskId === saved.taskId) task.value = saved;
+  taskIndex.value = upsertWorkshopTask(storage(), props.projectId, taskIndex.value, saved, {
+    setCurrent,
+  });
 }
 
 function persistSnapshots() {
   saveWorkshopSnapshots(storage(), props.projectId, snapshots.value);
 }
 
+function snapshotsForTask(taskId: string) {
+  snapshots.value[taskId] ??= blankTaskSnapshots(taskId);
+  return snapshots.value[taskId];
+}
+
 function taskSnapshots() {
   if (!task.value) return null;
-  snapshots.value[task.value.taskId] ??= blankTaskSnapshots(task.value.taskId);
-  return snapshots.value[task.value.taskId];
+  return snapshotsForTask(task.value.taskId);
 }
 
 function loadLocalState() {
@@ -611,22 +725,59 @@ async function prepareWorkshopChatSend(targets: readonly string[] = []): Promise
   }
 }
 
-async function sendWorkshopMessage(content: string) {
+async function sendWorkshopMessage(
+  content: string,
+  owner: WorkshopTaskRecord | null = task.value,
+): Promise<boolean> {
   const target = roomTarget.value;
   const current = builder.value;
+  const ownerTaskId = owner?.taskId ?? null;
   if (!target) throw new Error(t("workshop.errors.noRoom"));
   if (!current) throw new Error(t("workshop.noBuilder"));
-  if (taskSessionPending(task.value)) {
-    if (task.value) void ensureTaskSession(task.value);
+  if (ownerTaskId && task.value?.taskId !== ownerTaskId) return false;
+  const ownerRecord = ownerTaskId ? (taskIndex.value.tasks[ownerTaskId] ?? owner) : owner;
+  if (taskSessionPending(ownerRecord)) {
+    if (ownerRecord) void ensureTaskSession(ownerRecord);
     throw new Error(t("workshop.errors.sessionPending"));
-  }
-  if (task.value?.sessionId && !(await activateTaskSession())) {
-    throw new Error(t("workshop.errors.sessionActivateFailed"));
   }
   // 工坊消息只发给构造 Agent。Room 里后续还会有测试 Agent / 业务 Agent，
   // 不传 targets 时后端会默认投递给整室 Agent，造成串任务和误触发。
-  const result = await observer.roomSend(target, Date.now(), content, [current.agentId]);
+  const send = () => observer.roomSend(target, Date.now(), content, [current.agentId]);
+  let result: Awaited<ReturnType<typeof observer.roomSend>>;
+  if (ownerRecord?.sessionId) {
+    const activation = beginActivation(
+      {
+        projectId: current.projectId,
+        agentId: current.agentId,
+        agentName: current.agentName,
+      },
+      ownerRecord.sessionId,
+    );
+    // 激活与发送必须占同一条会话队列：否则切任务触发的 activate 可能插在
+    // 两者之间，把旧任务的确认消息发进新任务的激活 session。
+    const outcome = await queuedSessionCommand(async () => {
+      if (task.value?.taskId !== ownerTaskId) return { kind: "switched" as const };
+      const active = await runActivation(activation);
+      if (
+        task.value?.taskId !== ownerTaskId ||
+        activation.generation !== activationGeneration ||
+        activation.key !== activationKey
+      ) {
+        return { kind: "switched" as const };
+      }
+      if (!active) return { kind: "failed" as const };
+      return { kind: "sent" as const, result: await send() };
+    });
+    if (outcome.kind === "switched") return false;
+    if (outcome.kind === "failed") {
+      throw new Error(t("workshop.errors.sessionActivateFailed"));
+    }
+    result = outcome.result;
+  } else {
+    result = await send();
+  }
   if (!result?.success) throw new Error(result?.error || t("workshop.errors.sendFailed"));
+  return true;
 }
 
 let roomSetup: Promise<void> | undefined;
@@ -728,6 +879,12 @@ let activationGeneration = 0;
 let activationKey = "";
 let activationInFlight: Promise<boolean> | null = null;
 let activationCallChain: Promise<void> = Promise.resolve();
+interface ActivationState {
+  target: AgentTarget;
+  sessionId: string;
+  key: string;
+  generation: number;
+}
 
 function sessionFailureIsBusy(value: unknown): boolean {
   let text: string;
@@ -756,8 +913,35 @@ function queuedSessionCommand<T>(operation: () => Promise<T>): Promise<T> {
   return call;
 }
 
-function queuedActivateSession(target: Parameters<typeof observer.activateSession>[0]) {
-  return queuedSessionCommand(() => observer.activateSession(target));
+function beginActivation(target: AgentTarget, sessionId: string): ActivationState {
+  const key = `${target.projectId}:${target.agentId}:${sessionId}`;
+  activationGeneration += 1;
+  activationKey = key;
+  return { target, sessionId, key, generation: activationGeneration };
+}
+
+async function runActivation(state: ActivationState): Promise<boolean> {
+  while (activationGeneration === state.generation && activationKey === state.key) {
+    let busy: boolean;
+    try {
+      const result = await observer.activateSession({
+        projectId: state.target.projectId,
+        agentId: state.target.agentId,
+        agentName: state.target.agentName,
+        sessionId: state.sessionId,
+      });
+      // useObserver 的 withClient 在传输失败时返回 null；这不是激活成功。
+      if (result && result.success !== false) {
+        return activationGeneration === state.generation && activationKey === state.key;
+      }
+      busy = sessionFailureIsBusy(result);
+    } catch (error) {
+      busy = sessionFailureIsBusy(error);
+    }
+    if (!busy) return false;
+    await sleep(ACTIVATE_RETRY_MS);
+  }
+  return false;
 }
 
 /** 激活当前任务绑定的构造 Agent session；busy 时排队重试，直到任务切换/组件卸载取消。 */
@@ -769,30 +953,8 @@ async function activateTaskSession(
   if (!target || !sessionId) return true;
   const key = `${target.projectId}:${target.agentId}:${sessionId}`;
   if (activationInFlight && activationKey === key) return activationInFlight;
-  activationGeneration += 1;
-  const generation = activationGeneration;
-  activationKey = key;
-  const promise = (async () => {
-    while (activationGeneration === generation && activationKey === key) {
-      let busy: boolean;
-      try {
-        const result = await queuedActivateSession({
-          projectId: target.projectId,
-          agentId: target.agentId,
-          agentName: target.agentName,
-          sessionId,
-        });
-        // useObserver 的 withClient 在传输失败时返回 null；这不是激活成功。
-        if (result && result.success !== false) return true;
-        busy = sessionFailureIsBusy(result);
-      } catch (error) {
-        busy = sessionFailureIsBusy(error);
-      }
-      if (!busy) return false;
-      await sleep(ACTIVATE_RETRY_MS);
-    }
-    return false;
-  })();
+  const state = beginActivation(target, sessionId);
+  const promise = queuedSessionCommand(() => runActivation(state));
   activationInFlight = promise;
   void promise.finally(() => {
     if (activationInFlight === promise) activationInFlight = null;
@@ -824,6 +986,7 @@ function patchTaskRecord(
   taskIndex.value = {
     version: 2,
     currentTaskId: taskIndex.value.currentTaskId,
+    currentTaskAt: taskIndex.value.currentTaskAt,
     tasks: { ...taskIndex.value.tasks, [taskId]: next },
   };
   saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
@@ -884,10 +1047,28 @@ async function ensureTaskSession(record: WorkshopTaskRecord): Promise<void> {
         } catch {
           sessionId = null;
         }
+        if (builder.value?.agentId !== target.agentId) continue;
         if (!sessionId) {
+          const createTarget = builder.value;
+          if (!createTarget || createTarget.agentId !== target.agentId) continue;
+          // 真正发起创建前再读当前构造 Agent 的提示词，避免 listSessions 期间
+          // 模板热更新后仍把旧提示词带进新 session。
+          const builderSystemPrompt = createTarget.config?.system_prompt;
           try {
             const created = await queuedSessionCommand(() =>
-              observer.createSession(agentTarget, { name: sessionName }),
+              observer.createSession(
+                {
+                  projectId: createTarget.projectId,
+                  agentId: createTarget.agentId,
+                  agentName: createTarget.agentName,
+                },
+                {
+                  name: sessionName,
+                  ...(typeof builderSystemPrompt === "string"
+                    ? { systemPrompt: builderSystemPrompt }
+                    : {}),
+                },
+              ),
             );
             sessionId = sessionIdFromCreateResult(created);
           } catch {
@@ -908,6 +1089,26 @@ async function ensureTaskSession(record: WorkshopTaskRecord): Promise<void> {
 
 function taskSessionPending(current: WorkshopTaskRecord | null): boolean {
   return Boolean(current?.sessionName && !current.sessionId);
+}
+
+function taskHasContent(task: WorkshopTaskRecord): boolean {
+  const snap = snapshots.value[task.taskId];
+  return Boolean(
+    task.title ||
+    task.specConfirmed ||
+    task.reviewActionRequested ||
+    task.testingFinished ||
+    task.deliveryFinished ||
+    snap?.specVersions.length ||
+    snap?.fileVersions.length ||
+    snap?.validations.length ||
+    snap?.installReceipts.length ||
+    snap?.templateVersions.length ||
+    snap?.testRounds.length ||
+    snap?.caseBook?.cases.length ||
+    snap?.envMounts.length ||
+    snap?.delivery,
+  );
 }
 
 /**
@@ -942,6 +1143,16 @@ function resetTaskEditingState() {
  */
 async function startTask(kind?: WorkshopArtifactKind) {
   const current = task.value;
+  // 还没开始的任务直接复用，避免连续点击产生一串未命名空记录。
+  // 显式选择类型也复用同一个空任务并回填类型；一旦有快照内容就按真正换任务处理。
+  if (current && !taskHasContent(current)) {
+    if (kind && current.kind !== kind) {
+      kindPending.value = false;
+      persistTask({ ...current, kind, endedAt: null });
+    }
+    if (current.sessionName && !current.sessionId) void ensureTaskSession(current);
+    return;
+  }
   // 点了当前任务已选中的类型：什么都不做，不然会无声地丢掉进度。
   if (kind && current && current.kind === kind && !kindPending.value) return;
   // 上一个任务还停在审阅页、正等审批：换任务后不再替用户批它的安装/保存/创建。
@@ -955,6 +1166,7 @@ async function startTask(kind?: WorkshopArtifactKind) {
     taskIndex.value = {
       version: 2,
       currentTaskId: taskIndex.value.currentTaskId,
+      currentTaskAt: taskIndex.value.currentTaskAt,
       tasks: { ...taskIndex.value.tasks, [closed.taskId]: closed },
     };
     saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
@@ -972,7 +1184,7 @@ async function startTask(kind?: WorkshopArtifactKind) {
     now,
   });
   kindPending.value = !kind;
-  persistTask(next);
+  persistTask(next, { setCurrent: true });
   taskSnapshots();
   persistSnapshots();
   // 换任务清空编辑残留与上一任务的选中对象：不能把旧任务的文件或 Spec 视图带过来。
@@ -1017,12 +1229,12 @@ watch(
   () => [specKind.value, specTitle.value] as const,
   ([parsedKind, title]) => {
     const current = task.value;
-    if (parsedKind === null || !current) return;
-    const nextKind = kindPending.value ? parsedKind : current.kind;
+    if (!current) return;
+    const nextKind = kindPending.value && parsedKind ? parsedKind : current.kind;
     const next = renameTask({ ...current, kind: nextKind }, title);
-    kindPending.value = false;
+    if (parsedKind) kindPending.value = false;
     // 类型或标题都没变时不写盘。
-    if (next === current && nextKind === current.kind) return;
+    if (next.title === current.title && nextKind === current.kind) return;
     persistTask(next);
   },
 );
@@ -1094,18 +1306,20 @@ function beginEditSpec() {
 
 async function saveSpecEdit() {
   const spec = derived.value.spec;
-  if (spec.status !== "valid") return;
+  const current = task.value;
+  if (spec.status !== "valid" || !current) return;
   try {
     // 只覆盖用户改了的字段，Spec 里其余内容原样保留。
     const next = applySpecEdits(spec.value, specForm.value);
     const compact = JSON.stringify(next, null, 2);
-    await sendWorkshopMessage(
+    const sent = await sendWorkshopMessage(
       `${t("workshop.messages.revisedSpec")}\n\n\`\`\`ghrah-spec\n${compact}\n\`\`\``,
+      current,
     );
-    // 发送成功才落快照、关表单：失败时用户的修改还在表单里，记录页也不会多一条
-    // 构造 Agent 从没收到过的「用户手改版」。
-    const snap = taskSnapshots();
-    snap?.specVersions.push({
+    if (!sent) return;
+    // 发送成功才落快照、关表单：快照和节点推进都绑定发起时的 taskId。
+    // 用户中途切走时只补旧任务自己的记录，不把新任务的数据或当前指针抢走。
+    snapshotsForTask(current.taskId).specVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `spec-${Date.now()}`,
       createdAt: new Date().toISOString(),
       source: "user",
@@ -1113,16 +1327,19 @@ async function saveSpecEdit() {
       valid: true,
     });
     persistSnapshots();
-    editingSpec.value = false;
-    // 保存即确认：构造侧把用户回传的 ghrah-spec 块当最终稿直接生成（SKILL.md 协议），
-    // 页面停在 Spec 页就是状态错位（2026-12-14 真机反馈）。推进到生成节点与构造进度对齐；
-    // 之后还想改走聊天自然语言，构造 Agent 会重起草。
-    if (task.value) {
-      persistTask(advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"));
+    const latest = taskIndex.value.tasks[current.taskId] ?? current;
+    patchTaskRecord(
+      current.taskId,
+      advanceTaskNode({ ...latest, specConfirmed: true }, "generation"),
+    );
+    if (task.value?.taskId === current.taskId) {
+      editingSpec.value = false;
       navigateToNode("generation");
     }
   } catch (error) {
-    specEditError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      specEditError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1132,17 +1349,23 @@ function cancelEditSpec() {
 }
 
 async function confirmSpec() {
-  if (derived.value.spec.status !== "valid" || !task.value) return;
+  const current = task.value;
+  if (derived.value.spec.status !== "valid" || !current) return;
   actionError.value = "";
   try {
-    await sendWorkshopMessage("\u786e\u8ba4 Spec");
-    persistTask({
-      ...advanceTaskNode({ ...task.value, specConfirmed: true }, "generation"),
-      specConfirmed: true,
-    });
-    navigateToNode("generation");
+    const sent = await sendWorkshopMessage("\u786e\u8ba4 Spec", current);
+    if (!sent) return;
+    // 确认已经发给旧任务时，节点推进也记在旧任务上；只有还停在旧任务才搬动中间面板。
+    const latest = taskIndex.value.tasks[current.taskId] ?? current;
+    patchTaskRecord(
+      current.taskId,
+      advanceTaskNode({ ...latest, specConfirmed: true }, "generation"),
+    );
+    if (task.value?.taskId === current.taskId) navigateToNode("generation");
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1171,23 +1394,44 @@ watch(
 
 /** 文件内容加载：以选中 file 对象 + draftId 为前提；构造 Agent 再次写文件/打包后也重新读取。 */
 watch(
-  () => [selectedPath.value, derived.value.artifacts.draftId, latestFileWriteKey.value] as const,
-  async ([path, draftId]) => {
+  () =>
+    [
+      task.value?.taskId ?? "",
+      selectedPath.value,
+      derived.value.artifacts.draftId,
+      latestFileWriteKey.value,
+    ] as const,
+  async ([taskId, path, draftId]) => {
+    const generation = ++fileReadGeneration;
     fileError.value = "";
     if (!path || !draftId || task.value?.kind === "agent_template") {
       fileContent.value = "";
+      fileLoading.value = false;
       return;
     }
     // 正在手改时不用后台生成内容覆盖用户草稿；保存/取消后下次依赖变化仍会刷新。
-    if (editingFile.value) return;
+    if (editingFile.value) {
+      fileLoading.value = false;
+      return;
+    }
     fileLoading.value = true;
     try {
       const result = await readDraftFile(draftId, path);
-      if (selectedPath.value === path && !editingFile.value) fileContent.value = result.content;
+      if (
+        generation === fileReadGeneration &&
+        task.value?.taskId === taskId &&
+        selectedPath.value === path &&
+        derived.value.artifacts.draftId === draftId &&
+        !editingFile.value
+      ) {
+        fileContent.value = result.content;
+      }
     } catch (error) {
-      fileError.value = error instanceof Error ? error.message : String(error);
+      if (generation === fileReadGeneration && task.value?.taskId === taskId) {
+        fileError.value = error instanceof Error ? error.message : String(error);
+      }
     } finally {
-      fileLoading.value = false;
+      if (generation === fileReadGeneration) fileLoading.value = false;
     }
   },
   { immediate: true },
@@ -1220,11 +1464,16 @@ watch(
     for (const path of files) {
       try {
         const result = await readDraftFile(draftId, path);
-        // 异步读完可能已经换了任务，不再写回。
-        if (task.value?.taskId !== currentTask.taskId) return;
-        const snap = taskSnapshots();
-        const latest = snap?.fileVersions.filter((item) => item.path === path).at(-1);
-        if (snap && latest?.content !== result.content) {
+        // 异步读完可能已经换了任务或草稿，不再写回。
+        if (
+          task.value?.taskId !== currentTask.taskId ||
+          derived.value.artifacts.draftId !== draftId
+        ) {
+          return;
+        }
+        const snap = snapshotsForTask(currentTask.taskId);
+        const latest = snap.fileVersions.filter((item) => item.path === path).at(-1);
+        if (latest?.content !== result.content) {
           snap.fileVersions.push({
             id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
             path,
@@ -1243,31 +1492,48 @@ watch(
 );
 
 async function saveFileEdit() {
-  if (!task.value || !selectedPath.value || !derived.value.artifacts.draftId) return;
+  const current = task.value;
+  const path = selectedPath.value;
+  const draftId = derived.value.artifacts.draftId;
+  if (!current || !path || !draftId) return;
+  const content = fileDraft.value;
+  const invalidateAfterNodeId = latestNodeId.value;
   try {
-    await writeDraftFile(derived.value.artifacts.draftId, selectedPath.value, fileDraft.value);
-    taskSnapshots()?.fileVersions.push({
+    await writeDraftFile(draftId, path, content);
+    snapshotsForTask(current.taskId).fileVersions.push({
       id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
-      path: selectedPath.value,
+      path,
       createdAt: new Date().toISOString(),
       source: "user",
-      content: fileDraft.value,
+      content,
     });
     persistSnapshots();
-    fileContent.value = fileDraft.value;
+    patchTaskRecord(current.taskId, { invalidateAfterNodeId });
+    if (task.value?.taskId !== current.taskId) {
+      // 文件已经按旧任务的 draft 写进去了，但通知消息不能再发：此刻发送会激活
+      // 新任务 session，反而把「我改了旧任务文件」说成新任务的输入。用户回到
+      // 旧任务后仍可显式要求重校验。
+      return;
+    }
+    fileContent.value = content;
     editingFile.value = false;
-    persistTask({ ...task.value, invalidateAfterNodeId: latestNodeId.value });
-    await sendWorkshopMessage(t("workshop.messages.fileEdited", { path: selectedPath.value }));
+    await sendWorkshopMessage(t("workshop.messages.fileEdited", { path }), current);
   } catch (error) {
-    fileError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      fileError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
 async function requestRevalidation() {
+  const current = task.value;
+  if (!current) return;
   try {
-    await sendWorkshopMessage(t("workshop.messages.revalidate"));
+    await sendWorkshopMessage(t("workshop.messages.revalidate"), current);
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1306,11 +1572,12 @@ const awaitedInstallDraftId = ref<string | null>(null);
 const autoApproveTemplateSteps = ref({ save: false, instantiate: false });
 
 async function confirmReviewAction() {
-  if (!task.value) return;
+  const current = task.value;
+  if (!current) return;
   actionError.value = "";
   agentNameError.value = "";
   try {
-    if (task.value.kind === "agent_template") {
+    if (current.kind === "agent_template") {
       if (!agentName.value.trim()) {
         // 报错就近：名字输入框旁显示并聚焦，不再只挤在页面顶部（真机上根本找不到输入框）。
         agentNameError.value = t("workshop.errors.agentNameRequired");
@@ -1318,26 +1585,30 @@ async function confirmReviewAction() {
         return;
       }
       autoApproveTemplateSteps.value = { save: true, instantiate: true };
-      await sendWorkshopMessage(t("workshop.messages.confirmSave"));
+      const sent = await sendWorkshopMessage(t("workshop.messages.confirmSave"), current);
+      if (!sent) return;
     } else {
       const draftId = derived.value.artifacts.draftId;
       // 先记下要等的草稿再发消息：构造 Agent 可能在消息回执返回前就触发审批。
       if (draftId) awaitedInstallDraftId.value = draftId;
-      await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5");
+      const sent = await sendWorkshopMessage("\u786e\u8ba4\u5b89\u88c5", current);
+      if (!sent) return;
     }
     // 模板链路把最终采用的名字写进任务记录：刷新后「确认创建」自动补发仍用同一个名字。
-    const confirmedName = task.value.kind === "agent_template" ? agentName.value.trim() : null;
-    persistTask({
-      ...task.value,
+    // 用户中途切任务时也只补发起任务自己的记录，不抢当前指针。
+    const confirmedName = current.kind === "agent_template" ? agentName.value.trim() : null;
+    patchTaskRecord(current.taskId, {
       reviewActionRequested: true,
       ...(confirmedName ? { agentName: confirmedName } : {}),
     });
   } catch (error) {
-    awaitedInstallDraftId.value = null;
-    // 发送失败 = 用户那次「确认」没生效，one-shot 代批旗标一并复位：
-    // 否则日后构造 Agent 的任何保存/创建审批会被页面在用户没点过确认的情况下静默代批。
-    autoApproveTemplateSteps.value = { save: false, instantiate: false };
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      awaitedInstallDraftId.value = null;
+      // 发送失败 = 用户那次「确认」没生效，one-shot 代批旗标一并复位：
+      // 否则日后构造 Agent 的任何保存/创建审批会被页面在用户没点过确认的情况下静默代批。
+      autoApproveTemplateSteps.value = { save: false, instantiate: false };
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -1389,20 +1660,27 @@ watch(
 
 /** 发「确认创建」：停止点协议靠前缀咬合，名字只能后缀拼接；Builder 按它填 instantiate 的 name。 */
 async function sendCreateConfirmation() {
+  const current = task.value;
   createConfirmationSent.value = true;
   const createdName = agentName.value.trim();
   // 用的是哪个名字就持久化哪个：用户点了「保存并创建」之后又改名的，
   // 刷新后自动补发要用这条真正发出去的名字，不是点按钮那一刻的旧名。
-  if (task.value && createdName && task.value.agentName !== createdName) {
-    persistTask({ ...task.value, agentName: createdName });
+  if (current && createdName && current.agentName !== createdName) {
+    patchTaskRecord(current.taskId, { agentName: createdName });
   }
   const confirmMessage = createdName
     ? `\u786e\u8ba4\u521b\u5efa\u3002\u65b0 Agent \u540d\u5b57\u53eb\u300c${createdName}\u300d\u3002`
     : "\u786e\u8ba4\u521b\u5efa";
-  await sendWorkshopMessage(confirmMessage).catch((error: unknown) => {
-    createConfirmationSent.value = false;
-    actionError.value = error instanceof Error ? error.message : String(error);
-  });
+  await sendWorkshopMessage(confirmMessage, current)
+    .then((sent) => {
+      if (!sent && task.value?.taskId === current?.taskId) createConfirmationSent.value = false;
+    })
+    .catch((error: unknown) => {
+      if (task.value?.taskId === current?.taskId) {
+        createConfirmationSent.value = false;
+        actionError.value = error instanceof Error ? error.message : String(error);
+      }
+    });
 }
 
 /** 构造 Agent 当前有没有挂起的保存/创建审批（按能力后缀精确匹配，与 matchedTemplateApproval 同规则）。 */
@@ -1535,39 +1813,79 @@ watch(
   },
 );
 
+watch(
+  () => [storeReady.value, task.value?.taskId ?? null, testTarget.value?.agentId ?? null] as const,
+  ([ready, taskId, agentId]) => {
+    if (!ready || !taskId || !agentId) return;
+    void repairMissingCaseTurns();
+  },
+  { immediate: true },
+);
+
 /**
  * 每任务测试 Agent：进入环境测试节点时页面自动创建 `test-<能力名>`。
- * 模板用实例上的 `local.testagent`（它和固定 testagent 同一个模板，干净、无预挂成员），
+ * 模板用出厂内置的 `ghrah.ability_tester`（Subject 启动期种入，干净、无预挂成员），
  * 创建后直接 start，随后「准备环境」把本次产物成员挂上去。
  * 创建通道与挂载通道同为页面自己的实体命令通道：点击/进入即授权，无模型参与。
+ *
+ * 自愈：记录里的测试 Agent 可能已被用户删除或随实例重置消失（stale）。每次
+ * 进入先鲜查项目 Agent 列表——确认不在就清掉记录重建；查不到（网络错误等
+ * 不确定情况）按仍有效处理，避免抖动网络下重复建 Agent。
  */
-const testAgentCreating = ref(false);
+const testAgentsCreating = ref<Set<string>>(new Set());
+const testAgentCreating = computed(() =>
+  task.value ? testAgentsCreating.value.has(task.value.taskId) : false,
+);
 
-function testAgentBaseName(): string {
+function markTestAgentCreating(taskId: string, creating: boolean) {
+  const next = new Set(testAgentsCreating.value);
+  if (creating) next.add(taskId);
+  else next.delete(taskId);
+  testAgentsCreating.value = next;
+}
+
+function testAgentBaseName(record: WorkshopTaskRecord | null = task.value): string {
   const member = artifactMemberRecords()[0]?.member ?? "";
   const key = (member.split(".").pop() ?? "")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   if (key) return `test-${key}`.slice(0, 48);
-  return `test-${(task.value?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
+  return `test-${(record?.taskId ?? "artifact").replace(/[^a-z0-9]/gi, "").slice(0, 8)}`;
+}
+
+/** 鲜查项目 Agent 列表确认测试 Agent 是否仍在：true 在 / false 确认不在 / null 查不准。 */
+async function testAgentExists(agentId: string): Promise<boolean | null> {
+  const list = await listProjectAgents(props.projectId).catch(() => null);
+  if (!list) return null;
+  return list.agents.some((agent) => agent.specification.agent_id === agentId);
 }
 
 async function ensureTestAgent() {
   const record = task.value;
-  if (!record || record.kind === "agent_template" || record.testAgent) return;
-  if (testAgentCreating.value) return;
+  if (!record || record.kind === "agent_template") return;
+  if (testAgentsCreating.value.has(record.taskId)) return;
   const client = observer.client.value;
   if (!client) return;
-  testAgentCreating.value = true;
+  const draftIdAtStart = derived.value.artifacts.draftId;
+  const base = testAgentBaseName(record);
+  const reportError = (message: string) => {
+    if (task.value?.taskId === record.taskId) testingError.value = message;
+  };
+  markTestAgentCreating(record.taskId, true);
   try {
-    const list = await agentTemplatesApi().list({ namespace: "local", name: "testagent" });
+    if (record.testAgent?.agentId) {
+      const exists = await testAgentExists(record.testAgent.agentId);
+      if (exists !== false) return;
+      // 确认已被删除/实例已重置：只清本任务这一个字段，不能用开始时的整份旧记录回写。
+      patchTaskRecord(record.taskId, { testAgent: null });
+    }
+    const list = await agentTemplatesApi().list({ namespace: "ghrah", name: "ability_tester" });
     const tpl = list.templates.find((item) => item.is_latest) ?? list.templates[0];
     if (!tpl) {
-      testingError.value = t("workshop.testing.noTestTemplate");
+      reportError(t("workshop.testing.noTestTemplate"));
       return;
     }
-    const base = testAgentBaseName();
     const existing = new Set(
       agents.agentsForProject(props.projectId).map((agent) => agent.agentName),
     );
@@ -1580,9 +1898,11 @@ async function ensureTestAgent() {
       revision: tpl.revision,
     });
     if (!created?.success) {
-      testingError.value = t("workshop.testing.createAgentFailed", {
-        detail: created?.error ?? t("workshop.testing.notRun.noReceipt"),
-      });
+      reportError(
+        t("workshop.testing.createAgentFailed", {
+          detail: created?.error ?? t("workshop.testing.notRun.noReceipt"),
+        }),
+      );
       return;
     }
     // 创建回执不直接给 agent_id：按名字从项目 agents 里认领（创建后即刻可查）。
@@ -1595,14 +1915,16 @@ async function ensureTestAgent() {
       if (!found) await sleep(500);
     }
     if (!found) {
-      testingError.value = t("workshop.testing.createAgentFailed", {
-        detail: t("workshop.testing.createAgentNotVisible"),
-      });
+      reportError(
+        t("workshop.testing.createAgentFailed", {
+          detail: t("workshop.testing.createAgentNotVisible"),
+        }),
+      );
       return;
     }
     // 登记被测对象到草稿：构造 Agent 的 read_trace 不填 agent_id 时由宿主
     // 代填这里记录的测试 Agent——不依赖浏览器，构造 Agent 不用猜名字。
-    const draftId = derived.value.artifacts.draftId;
+    const draftId = draftIdAtStart;
     if (draftId) {
       try {
         await registerTestTarget(draftId, {
@@ -1614,13 +1936,15 @@ async function ensureTestAgent() {
         console.warn("workshop: register test target failed", error);
       }
     }
-    persistTask({ ...record, testAgent: found });
+    patchTaskRecord(record.taskId, { testAgent: found });
   } catch (error) {
-    testingError.value = t("workshop.testing.createAgentFailed", {
-      detail: error instanceof Error ? error.message : String(error),
-    });
+    reportError(
+      t("workshop.testing.createAgentFailed", {
+        detail: error instanceof Error ? error.message : String(error),
+      }),
+    );
   } finally {
-    testAgentCreating.value = false;
+    markTestAgentCreating(record.taskId, false);
   }
 }
 
@@ -1662,7 +1986,7 @@ watch(
 
 /** 面板收起/展开与高度：组件生命周期内保留（第一版不写 localStorage）。 */
 const testPanelCollapsed = ref(true);
-const testPanelHeightRem = ref(16);
+const testPanelHeightRem = ref(22);
 /** 进入 testing 节点自动展开一次（含刷新后直接落在 testing 的场景）；离开不强制收起。 */
 watch(
   () => task.value?.currentNode,
@@ -1692,6 +2016,8 @@ const showEnvPrepareHint = computed(
  * 没有回执时按 authoredFiles 的成员名 + 包装版本兜底。 */
 function artifactMemberRecords(): Array<{ member: string; version: string }> {
   const install = derived.value.artifacts.install;
+  const testVersion = task.value?.selectedTestVersion;
+  const selectedVersion = testVersion === install?.version ? undefined : testVersion;
   const records = Array.isArray(install?.member_records) ? install.member_records : [];
   const pairs = records
     .map((record) => {
@@ -1703,14 +2029,19 @@ function artifactMemberRecords(): Array<{ member: string; version: string }> {
     .filter((pair): pair is { member: string; version: string } => pair !== null);
   if (pairs.length > 0) {
     const seen = new Map<string, { member: string; version: string }>();
-    for (const pair of pairs) seen.set(pair.member, pair);
+    for (const pair of pairs) {
+      seen.set(pair.member, {
+        member: pair.member,
+        version: selectedVersion || pair.version,
+      });
+    }
     return [...seen.values()];
   }
   const fallbackVersion =
     typeof install?.version === "string" ? install.version : (packageInfo.value?.version ?? "");
   return [
     ...new Set(derived.value.artifacts.authoredFiles.map((item) => item.member).filter(Boolean)),
-  ].map((member) => ({ member, version: fallbackVersion }));
+  ].map((member) => ({ member, version: selectedVersion || fallbackVersion }));
 }
 
 const prepareEnvBusy = ref(false);
@@ -1732,18 +2063,39 @@ function packageOfMember(member: string): string {
  * 取自本页面自己的挂载回执快照——同一测试 Agent 的挂载本来就由这里发起，
  * 它是唯一覆盖主路径的数据源（实体快照不暴露成员版本）。
  */
-async function prepareTestEnv() {
-  if (prepareEnvBusy.value) return;
-  const target = testTarget.value;
+async function prepareTestEnv(): Promise<AgentTarget | null> {
+  if (prepareEnvBusy.value) return null;
+  const current = task.value;
+  if (!current) return null;
   const members = artifactMemberRecords();
-  if (!target || members.length === 0) {
-    actionError.value = t("workshop.testing.envNoTarget");
-    return;
+  const initialTarget = testTarget.value;
+  const envMountsAtStart = [...envMounts.value];
+  const eventsAtStart = [...derived.value.events];
+  if (members.length === 0) {
+    actionError.value = t("workshop.testing.envNoMembers");
+    return null;
+  }
+  // 自愈（用户 2026-12-17 决定）：没有测试 Agent、或记录里的已被删除时，
+  // 先补建再挂载——不再出现「点了没反应」。ensureTestAgent 幂等且含 stale
+  // 校验；创建失败时具体原因已写进 testingError，这里只兜底一句。
+  await ensureTestAgent();
+  // 挂载可能跨越用户切任务：目标必须仍属于发起任务。优先读发起任务记录里
+  // ensure 刚补建好的 per-task Agent；模板链路或补建失败才退回开始时的目标。
+  const latestRecord = taskIndex.value.tasks[current.taskId] ?? current;
+  const perTask = latestRecord.testAgent;
+  const target = perTask?.agentId
+    ? { projectId: props.projectId, agentId: perTask.agentId, agentName: perTask.agentName }
+    : initialTarget;
+  if (!target) {
+    if (!testingError.value && task.value?.taskId === current.taskId) {
+      actionError.value = t("workshop.testing.envNoTestAgent");
+    }
+    return null;
   }
   const client = observer.client.value;
   if (!client) {
-    actionError.value = t("workshop.errors.noRoom");
-    return;
+    if (task.value?.taskId === current.taskId) actionError.value = t("workshop.errors.noRoom");
+    return null;
   }
   prepareEnvBusy.value = true;
   actionError.value = "";
@@ -1771,10 +2123,10 @@ async function prepareTestEnv() {
       set.add(version);
       candidateVersions.set(member, set);
     };
-    for (const mount of envMounts.value) {
+    for (const mount of envMountsAtStart) {
       if (mount.agentId === target.agentId) noteVersion(mount.member, mount.version);
     }
-    for (const event of derived.value.events) {
+    for (const event of eventsAtStart) {
       const records = (event.data as { member_records?: unknown }).member_records;
       if (!Array.isArray(records)) continue;
       for (const record of records) {
@@ -1830,21 +2182,30 @@ async function prepareTestEnv() {
     }
     // 按 member 去重写入快照：同成员的旧记录被本次覆盖，刷新页面后状态还在。
     // 被卸载的旧版本记录一并清除，否则刷新后快照还声称旧版本挂着。
-    const snap = taskSnapshots();
-    if (snap) {
-      const rest = snap.envMounts.filter(
-        (old) =>
-          !results.some((item) => item.member === old.member) &&
-          !unmountedKeys.has(`${old.member}@${old.version}`),
-      );
-      snap.envMounts = [...rest, ...results];
-      persistSnapshots();
-    }
-    if (failures.length > 0) {
+    const snap = snapshotsForTask(current.taskId);
+    const rest = snap.envMounts.filter(
+      (old) =>
+        !results.some((item) => item.member === old.member) &&
+        !unmountedKeys.has(`${old.member}@${old.version}`),
+    );
+    snap.envMounts = [...rest, ...results];
+    persistSnapshots();
+    if (failures.length > 0 && task.value?.taskId === current.taskId) {
       actionError.value = t("workshop.testing.envMountFailed", {
         detail: failures.join("; "),
       });
     }
+    const ok = new Set(["mounted", "already_mounted", "mounted_unbound"]);
+    const ready = members.every((item) =>
+      results.some(
+        (receipt) =>
+          receipt.member === item.member &&
+          receipt.version === item.version &&
+          receipt.error === "" &&
+          ok.has(receipt.status),
+      ),
+    );
+    return ready ? target : null;
   } finally {
     prepareEnvBusy.value = false;
   }
@@ -1897,7 +2258,8 @@ function removeCase(id: string) {
 async function uploadCases(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file) return;
+  const current = task.value;
+  if (!file || !current) return;
   const text = await file.text();
   const parsed = parseTestCasesFile(text);
   const imported: WorkshopTestCase[] = parsed.cases.map((item) => ({
@@ -1905,7 +2267,19 @@ async function uploadCases(event: Event) {
     id: globalThis.crypto?.randomUUID?.() ?? `case-${Date.now()}-${item.id}`,
     origin: "upload",
   }));
-  cases.value = [...cases.value, ...imported];
+  if (task.value?.taskId === current.taskId) {
+    cases.value = [...cases.value, ...imported];
+  } else if (imported.length > 0) {
+    // 文件读取可能跨越切任务：上传动作属于发起任务，不能把用例倒进新任务。
+    const snap = snapshotsForTask(current.taskId);
+    const book = snap.caseBook;
+    snap.caseBook = {
+      cases: [...(book?.cases ?? []), ...imported],
+      suppressedContents: book?.suppressedContents ?? [],
+      updatedAt: new Date().toISOString(),
+    };
+    persistSnapshots();
+  }
   const reasons = parsed.errors.map((error) => {
     switch (error.code) {
       case "row-empty":
@@ -1917,7 +2291,9 @@ async function uploadCases(event: Event) {
     }
   });
   // 读出了用例就只报具体哪几条有问题；一条都没读出来才说文件读不懂。
-  testingError.value = imported.length ? reasons.join("; ") : (reasons[0] ?? "");
+  if (task.value?.taskId === current.taskId) {
+    testingError.value = imported.length ? reasons.join("; ") : (reasons[0] ?? "");
+  }
   input.value = "";
 }
 
@@ -2014,26 +2390,28 @@ const CASE_POLL_BUDGET_MS = 120_000;
  * 一条用例这次没跑成的原因。页面不判通过或失败（那是用户的结论），这里只记
  * 「页面自己没把这条跑起来」的客观情况：发送失败、找不到对应的执行过程、超时。
  */
-function noteCaseNotRun(item: WorkshopTestCase, reason: string) {
-  testingError.value = `${item.id}：${reason}`;
+function noteCaseNotRun(item: WorkshopTestCase, reason: string, ownerTaskId: string) {
+  if (task.value?.taskId === ownerTaskId) {
+    testingError.value = `${item.id}：${reason}`;
+  }
 }
 
 /** 每跑完一轮就把当轮的用例和各自对应的轮次追加进 testRounds 快照，刷新页面不丢。 */
-function appendTestRoundSnapshot() {
-  if (!task.value) return;
-  const ran = cases.value.some((item) => item.turnId);
+function appendTestRoundSnapshot(taskId: string, roundCases: readonly WorkshopTestCase[]) {
+  const ran = roundCases.some((item) => item.turnId);
   if (!ran) return;
-  const serialized = JSON.parse(JSON.stringify(cases.value)) as WorkshopTestCase[];
-  const snap = taskSnapshots();
-  if (!snap) return;
+  const serialized = JSON.parse(JSON.stringify(roundCases)) as WorkshopTestCase[];
+  const snap = snapshotsForTask(taskId);
   const last = snap.testRounds.at(-1);
   if (last && JSON.stringify(last.cases) === JSON.stringify(serialized)) return;
-  snap.testRounds.push({
+  const round = {
     id: globalThis.crypto?.randomUUID?.() ?? `round-${Date.now()}`,
     createdAt: new Date().toISOString(),
     cases: serialized,
-  });
+  };
+  snap.testRounds.push(round);
   persistSnapshots();
+  return round;
 }
 
 /**
@@ -2051,9 +2429,8 @@ async function runOneCase(
   target: AgentTarget,
   item: WorkshopTestCase,
   consumedTurnIds: Set<string>,
+  ownerTaskId: string,
 ) {
-  // 每次重跑都先清掉上一轮的轮次：没跑成就不该还指着旧的执行过程。
-  item.turnId = undefined;
   // 1. 发送前记录最新轮次作 baseline：之后的「新轮次」才可能是本用例的。
   let baselineTurnId: string | null;
   try {
@@ -2065,6 +2442,7 @@ async function runOneCase(
       t("workshop.testing.notRun.baseline", {
         detail: error instanceof Error ? error.message : String(error),
       }),
+      ownerTaskId,
     );
     return;
   }
@@ -2073,7 +2451,7 @@ async function runOneCase(
   //    轮次可能已在服务端正常执行，继续走归属核验，核验不上再报。
   let sendInconclusive = false;
   if (!roomId.value) {
-    noteCaseNotRun(item, t("workshop.errors.noRoom"));
+    noteCaseNotRun(item, t("workshop.errors.noRoom"), ownerTaskId);
     return;
   }
   try {
@@ -2092,6 +2470,7 @@ async function runOneCase(
         t("workshop.testing.notRun.sendFailed", {
           detail: sent?.error ?? t("workshop.testing.notRun.noReceipt"),
         }),
+        ownerTaskId,
       );
       return;
     }
@@ -2136,6 +2515,7 @@ async function runOneCase(
       sendInconclusive
         ? t("workshop.testing.notRun.notFoundInconclusive")
         : t("workshop.testing.notRun.notFound"),
+      ownerTaskId,
     );
     return;
   }
@@ -2150,49 +2530,369 @@ async function runOneCase(
   }
   item.turnId = attributedTurnId;
   try {
-    turnDetails.value = { ...turnDetails.value, [item.id]: detail };
-    selectedCaseId.value = item.id;
-    // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
-    selectedArtifactId.value = "testing:trace";
-    artifactUserPicked.value = true;
+    if (task.value?.taskId === ownerTaskId) {
+      turnDetails.value = { ...turnDetails.value, [item.id]: detail };
+      selectedCaseId.value = item.id;
+      // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
+      selectedArtifactId.value = "testing:trace";
+      artifactUserPicked.value = true;
+    }
   } catch {
     // 轮次已记下，右栏读不到详情时仍可重试。
   }
+  return isTerminalTurnStatus(detail.turn.status);
 }
 
-async function runTests() {
-  const target = testTarget.value;
-  if (!target || testingBusy.value) return;
-  testingError.value = "";
-  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。未就绪时自动先准备一次：
-  // 用户改完产物升版后不该被要求记得多点一个按钮；准备失败则宁可不跑也不测错的。
-  if (!envReady.value) {
-    await prepareTestEnv();
-    if (!envReady.value) {
-      testingError.value = t("workshop.testing.envBlockedRun");
-      return;
-    }
-  }
+/** 「挂载并重跑用例」全程锁：与通用测试互斥，飞行中不允许改选中版本。 */
+const evolutionRerunBusy = ref(false);
+
+/**
+ * 按当前测试栏顺序逐条跑用例的共享执行体：通用「开始测试」与
+ * 「挂载并重跑用例」共用。右栏视角切到被测 Agent（测试问答以它为收件人）。
+ */
+async function runCasesInOrder(
+  target: AgentTarget,
+  roundCases: WorkshopTestCase[],
+  ownerTaskId: string,
+) {
   testingBusy.value = true;
-  // 右栏视角切到被测 Agent：测试问答以它为收件人，而聚焦过滤下构造视角里它们不可见——
-  // 用户点了「运行」就是要看测试过程，不该让右栏看起来什么都没发生。
-  // 发送目标随视角一起切合乎测试工作流语义；用户想跟构造说话可随时切回。
-  if (target.agentId) chatTargets.value = [target.agentId];
+  caseTurnRepairSignature = `${ownerTaskId}:running`;
+  for (const item of roundCases) item.turnId = undefined;
+  // 用户点了「运行」就是要看测试过程；用户想跟构造说话可随时切回。
+  if (task.value?.taskId === ownerTaskId) chatTargets.value = [target.agentId];
   // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
   const consumedTurnIds = new Set<string>();
+  const runnableCases = roundCases.filter((item) => item.content.trim());
+  let completedCases = 0;
   try {
-    for (const item of cases.value) {
-      if (!item.content.trim()) continue;
+    for (const item of runnableCases) {
       try {
-        await runOneCase(target, item, consumedTurnIds);
+        if (await runOneCase(target, item, consumedTurnIds, ownerTaskId)) completedCases += 1;
       } catch (error) {
-        noteCaseNotRun(item, error instanceof Error ? error.message : String(error));
+        noteCaseNotRun(item, error instanceof Error ? error.message : String(error), ownerTaskId);
       }
     }
   } finally {
     testingBusy.value = false;
-    appendTestRoundSnapshot();
   }
+  const round = appendTestRoundSnapshot(ownerTaskId, roundCases);
+  return completedCases > 0 && completedCases === runnableCases.length ? round?.id : undefined;
+}
+
+async function runTests() {
+  const current = task.value;
+  if (!current || testingBusy.value || evolutionRerunBusy.value) return;
+  const roundCases = cases.value;
+  const evolutionVersion = selectedEvolutionVersion.value;
+  const evolutionTaskId =
+    evolutionVersions.value.find((item) => item.version === evolutionVersion)?.evolutionTaskId ??
+    "";
+  const membersAtStart = artifactMemberRecords();
+  testingError.value = "";
+  // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。准备是否成功用本次调用的
+  // 返回值判断：用户中途切走时，不能拿新任务的 envReady 误杀/误放行旧任务这一轮。
+  const target = envReady.value ? testTarget.value : await prepareTestEnv();
+  if (!target) {
+    if (task.value?.taskId === current.taskId) {
+      testingError.value = t("workshop.testing.envBlockedRun");
+    }
+    return;
+  }
+  const roundId = await runCasesInOrder(target, roundCases, current.taskId);
+  // 通用入口的复测归属只看跑后权威核验：目标版本仍独占挂载才记，核验不上不记。
+  // 通用运行行为本身不受核验影响（保留既有入口语义）。
+  void maybeRecordEvolutionRetest(
+    current.taskId,
+    target,
+    evolutionVersion,
+    evolutionTaskId,
+    membersAtStart,
+    roundId,
+  );
+}
+
+/**
+ * 仅登记当次执行产生的复测轮次，并确认目标版本仍独占挂载。
+ */
+async function maybeRecordEvolutionRetest(
+  ownerTaskId: string,
+  target: AgentTarget,
+  version: string,
+  evolutionTaskId: string,
+  members: Array<{ member: string; version: string }>,
+  roundId: string | undefined,
+) {
+  if (!evolutionTaskId || !version || members.length === 0 || !roundId) return;
+  const snap = snapshotsForTask(ownerTaskId);
+  if (snap.evolutionTestRuns.some((run) => run.testRoundId === roundId)) return;
+  const verified = await verifyMountedVersionAuthority(target, version, members)
+    .then((result) => result.ok)
+    .catch(() => false);
+  if (!verified) {
+    if (task.value?.taskId === ownerTaskId) {
+      testingError.value = t("workshop.testing.evolution.retestUnverified");
+    }
+    return;
+  }
+  snap.evolutionTestRuns.push({
+    evolutionTaskId,
+    version,
+    testRoundId: roundId,
+    at: new Date().toISOString(),
+  });
+  persistSnapshots();
+  // 任务级复测轮次索引（用户确认的存储契约字段）；版本/任务 → 轮次映射本体在快照。
+  const record = taskIndex.value.tasks[ownerTaskId];
+  if (record) {
+    const ids = new Set(record.postEvolutionTestRunIds ?? []);
+    if (!ids.has(roundId)) {
+      ids.add(roundId);
+      patchTaskRecord(ownerTaskId, { postEvolutionTestRunIds: [...ids] });
+    }
+  }
+}
+
+/**
+ * 显式「挂载并重跑用例」：权威核验驱动的闭环——
+ * 1. 先读权威挂载视图（能力树）与包目录 digest，确定谁占着这个包的别名；
+ * 2. 卸载同包旧版本在权威视图里的全部获授成员，再挂载所选版本的产物成员；
+ * 3. 重新读权威状态确认只剩所选版本，核验不过绝不开跑；
+ * 4. 按当前测试栏顺序重跑；跑后再次核验通过才登记复测。
+ * 失败/超时/并发切换都如实报错且不误标；选择版本本身绝不触发换挂。
+ */
+async function mountSelectedVersionAndRerun(versionOverride?: string) {
+  const current = task.value;
+  if (!current || evolutionRerunBusy.value || testingBusy.value || prepareEnvBusy.value) return;
+  if (current.currentNode !== "testing") return;
+  const version = versionOverride ?? selectedEvolutionVersion.value;
+  if (!version) return;
+  const row = evolutionVersions.value.find((item) => item.version === version);
+  if (!row || !row.selectable) return;
+  const roundCases = cases.value;
+  if (!roundCases.some((item) => item.content.trim())) {
+    // 空用例保持未验证：提示补充用例，不挂不跑。
+    testingError.value = t("workshop.testing.evolution.emptyCases");
+    return;
+  }
+  testingError.value = "";
+  const ownerTaskId = current.taskId;
+  evolutionRerunBusy.value = true;
+  try {
+    await ensureTestAgent();
+    const latestRecord = taskIndex.value.tasks[ownerTaskId] ?? current;
+    const perTask = latestRecord.testAgent;
+    const target = perTask?.agentId
+      ? { projectId: props.projectId, agentId: perTask.agentId, agentName: perTask.agentName }
+      : testTarget.value;
+    const client = observer.client.value;
+    if (!target || !client) {
+      if (task.value?.taskId === ownerTaskId) {
+        testingError.value = t("workshop.testing.envNoTestAgent");
+      }
+      return;
+    }
+    // 终态提醒等入口带显式版本：先把选择落盘，保持「挂载的就是选中的」这一心智。
+    if (version !== selectedEvolutionVersion.value && task.value?.taskId === ownerTaskId) {
+      patchTaskRecord(ownerTaskId, { selectedTestVersion: version });
+    }
+    const members = artifactMemberRecords().map((item) => ({ ...item, version }));
+    if (members.length === 0) {
+      if (task.value?.taskId === ownerTaskId) {
+        testingError.value = t("workshop.testing.envNoMembers");
+      }
+      return;
+    }
+    const reportError = (message: string) => {
+      if (task.value?.taskId === ownerTaskId) testingError.value = message;
+    };
+    // 1. 权威预读：确认当前谁占着别名。读不到权威状态时不卸、不挂、不跑。
+    let preState: Awaited<ReturnType<typeof readAuthorityState>>;
+    try {
+      preState = await readAuthorityState(target, members);
+    } catch (error) {
+      reportError(
+        t("workshop.testing.evolution.authorityReadFailed", {
+          detail: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return;
+    }
+    const preCheck = preState.verify(version);
+    if (preCheck.unknownOccupier) {
+      reportError(t("workshop.testing.evolution.unknownOccupier"));
+      return;
+    }
+    // 2. 卸载同包旧版本的全部获授成员（键取自权威树，覆盖多成员/残留授权）。
+    //    单个卸载失败不中止——后置核验会把残留如实挡下。
+    const packageFullName = packageFullNameOfMember(members[0]?.member ?? "");
+    const unmountFailures: string[] = [];
+    for (const entry of preState.entries) {
+      const digest = typeof entry.version_digest === "string" ? entry.version_digest : "";
+      const entryVersion = digest ? preState.digestToVersion.get(digest) : undefined;
+      if (!entryVersion || entryVersion === version) continue;
+      const keys = new Set<string>();
+      for (const item of entry.skills ?? []) {
+        if (typeof item?.key === "string" && item.key) keys.add(item.key);
+      }
+      for (const item of entry.operations ?? []) {
+        if (typeof item?.key === "string" && item.key) keys.add(item.key);
+      }
+      for (const key of keys) {
+        try {
+          await client
+            .agent(target.projectId, target.agentId)
+            .members.unmount(`${packageFullName}.${key}`, entryVersion);
+        } catch (error) {
+          unmountFailures.push(
+            `${key}@${entryVersion}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+    // 3. 挂载所选版本的全部产物成员；任何一个失败都中止——绝不在残缺环境上开跑。
+    const results: WorkshopEnvMount[] = [];
+    const failures: string[] = [];
+    for (const item of members) {
+      try {
+        const receipt = await client
+          .agent(target.projectId, target.agentId)
+          .members.mount(item.member, item.version);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: typeof receipt.status === "string" ? receipt.status : "unknown",
+          error: "",
+          at: new Date().toISOString(),
+          agentId: target.agentId,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: "error",
+          error: message,
+          at: new Date().toISOString(),
+          agentId: target.agentId,
+        });
+        failures.push(`${item.member}: ${message}`);
+      }
+    }
+    // 挂载回执落快照：与通用入口共用同一份环境事实。本次按成员覆盖；
+    // 同包非目标版本的旧回执全部作废——权威卸载已执行，留着会虚报就绪。
+    const snap = snapshotsForTask(ownerTaskId);
+    const rest = snap.envMounts.filter(
+      (old) =>
+        !results.some((item) => item.member === old.member) &&
+        !(packageFullNameOfMember(old.member) === packageFullName && old.version !== version),
+    );
+    snap.envMounts = [...rest, ...results];
+    persistSnapshots();
+    if (failures.length > 0) {
+      reportError(t("workshop.testing.envMountFailed", { detail: failures.join("; ") }));
+      return;
+    }
+    if (unmountFailures.length > 0) {
+      // 卸载失败不直接致命（后置核验裁决），但要能让用户看见。
+      reportError(
+        t("workshop.testing.evolution.unmountFailed", { detail: unmountFailures.join("; ") }),
+      );
+    }
+    // 4. 重新读权威状态：只剩所选版本且成员齐全才开跑。
+    let postCheck: ReturnType<typeof verifyMountedMembers>;
+    try {
+      postCheck = (await readAuthorityState(target, members)).verify(version);
+    } catch (error) {
+      reportError(
+        t("workshop.testing.evolution.authorityReadFailed", {
+          detail: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return;
+    }
+    if (!postCheck.ok) {
+      reportError(
+        t("workshop.testing.evolution.verifyFailed", {
+          detail: verifyFailureDetail(postCheck),
+        }),
+      );
+      return;
+    }
+    // 5. 核验通过，按当前测试栏顺序重跑；跑后由 maybeRecordEvolutionRetest
+    //    再核验一次才登记复测（防运行途中被换挂误标）。
+    const roundId = await runCasesInOrder(target, roundCases, ownerTaskId);
+    await maybeRecordEvolutionRetest(
+      ownerTaskId,
+      target,
+      version,
+      row.evolutionTaskId,
+      members,
+      roundId,
+    );
+  } finally {
+    evolutionRerunBusy.value = false;
+    void refreshMountedVersion();
+  }
+}
+
+/** 核验失败细节的一句话摘要（冲突版本/缺失成员/未知占用）。 */
+function verifyFailureDetail(check: ReturnType<typeof verifyMountedMembers>): string {
+  const parts: string[] = [];
+  if (check.conflictingVersions.length > 0) {
+    parts.push(
+      t("workshop.testing.evolution.verifyConflicts", {
+        versions: check.conflictingVersions.join(", "),
+      }),
+    );
+  }
+  if (check.unknownOccupier) parts.push(t("workshop.testing.evolution.unknownOccupierShort"));
+  if (check.missingKeys.length > 0) {
+    parts.push(
+      t("workshop.testing.evolution.verifyMissing", { keys: check.missingKeys.join(", ") }),
+    );
+  }
+  if (parts.length === 0 && !check.mountedVersion) {
+    parts.push(t("workshop.testing.evolution.verifyAbsent"));
+  }
+  return parts.join("; ");
+}
+
+/** 权威状态读面：能力树条目 + 包目录 digest 反查表 + 针对指定成员的核验函数。 */
+async function readAuthorityState(
+  target: AgentTarget,
+  members: Array<{ member: string; version: string }>,
+) {
+  const firstMember = members[0]?.member ?? "";
+  const packageFullName = packageFullNameOfMember(firstMember);
+  const [tree, digestRows] = await Promise.all([
+    readAgentAbilityTree(target.projectId, target.agentId),
+    readAbilityPackageDigests(packageFullName),
+  ]);
+  const versionDigests: Record<string, string[]> = {};
+  const digestToVersion = new Map<string, string>();
+  for (const row of digestRows) {
+    versionDigests[row.version] = [...row.digests];
+    for (const digest of row.digests) {
+      if (digest && !digestToVersion.has(digest)) digestToVersion.set(digest, row.version);
+    }
+  }
+  const packageAlias = packageAliasOfMember(firstMember);
+  const entries = ((tree.abilities ?? []) as AbilityTreeEntryLike[]).filter(
+    (entry) => entry?.alias === packageAlias,
+  );
+  const memberKeys = members.map((item) => memberKeyOf(item.member));
+  return {
+    entries,
+    digestToVersion,
+    verify: (targetVersion: string) =>
+      verifyMountedMembers({
+        treeAbilities: (tree.abilities ?? []) as AbilityTreeEntryLike[],
+        versionDigests,
+        packageAlias,
+        memberKeys,
+        targetVersion,
+      }),
+  };
 }
 
 const selectedCase = computed(() =>
@@ -2200,6 +2900,67 @@ const selectedCase = computed(() =>
     ? (cases.value.find((item) => item.id === selectedCaseId.value) ?? null)
     : null,
 );
+
+/** 已按权威轮次恢复过一次的任务签名，避免每次轮询重复读全部 turn 详情。 */
+let caseTurnRepairSignature = "";
+
+/**
+ * 页面在逐条测试中刷新/重载时，后几个轮次可能已经完成但用例簿还没写入。
+ * 用被测 Agent 最近轮次的 opener 逐字匹配来补登记；不发送、不判通过、不覆盖编辑。
+ */
+async function repairMissingCaseTurns() {
+  const ownerTaskId = task.value?.taskId ?? null;
+  const target = testTarget.value;
+  if (!ownerTaskId || task.value?.currentNode !== "testing" || !target) return;
+  const pending = cases.value.filter((item) => !item.turnId && item.content.trim());
+  if (testingBusy.value || evolutionRerunBusy.value) return;
+  const signature = `${ownerTaskId}:${target.agentId}:${pending.map((item) => item.id).join(",")}`;
+  if (pending.length === 0 || caseTurnRepairSignature === signature) return;
+  // 已有测试记录时先走本地快照修复；只有快照修复不了才扫权威轮次，
+  // 避免没有跑过测试的任务在挂载时发起一轮无意义的详情读取。
+  const snapshotRound = snapshots.value[ownerTaskId]?.testRounds.at(-1) ?? null;
+  const snapshotReconciled = reconcileCaseBookWithRound({
+    cases: cases.value,
+    suppressedContents: [...suppressedCaseContents.value],
+    round: snapshotRound,
+  });
+  if (snapshotReconciled) {
+    cases.value = snapshotReconciled;
+    persistCaseBook();
+  }
+  caseTurnRepairSignature = signature;
+  if (!cases.value.some((item) => !item.turnId && item.content.trim())) return;
+  try {
+    const page = await listAgentTurns(target.projectId, target.agentId, 20);
+    const turnIds = (page.items ?? [])
+      .map((turn) => turn.turn_id)
+      .filter((turnId): turnId is string => typeof turnId === "string" && turnId.length > 0);
+    const turnDetails = await Promise.all(
+      turnIds.map(async (turnId) => {
+        try {
+          const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
+          return { turnId, nodes: detail.nodes };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (task.value?.taskId !== ownerTaskId || testTarget.value?.agentId !== target.agentId) return;
+    const matchedTurnDetails = turnDetails.flatMap((item) => {
+      if (item === null) return [];
+      return [{ turnId: item.turnId, nodes: item.nodes as readonly ActionNode[] }];
+    });
+    const reconciled = attributeMissingCasesToTurns({
+      cases: cases.value,
+      turnDetails: matchedTurnDetails,
+    });
+    if (!reconciled) return;
+    cases.value = reconciled;
+    persistCaseBook();
+  } catch {
+    // 服务端暂时不可读时下一次进入 testing 再试，不阻塞页面。
+  }
+}
 
 /**
  * 右栏要显示的那一轮。跑的时候存进 `turnDetails`；刷新页面后用例恢复了、详情却没了，
@@ -2216,14 +2977,22 @@ const selectedTurnDetail = computed(() =>
  */
 const latestTurnDetail = ref<TurnDetailView | null>(null);
 let tracePollTimer: ReturnType<typeof setInterval> | null = null;
-let tracePollInFlight = false;
+let tracePollKey = "";
 
 async function pollLatestTurn() {
   const target = testTarget.value;
-  if (!target || tracePollInFlight) return;
-  tracePollInFlight = true;
+  const ownerTaskId = task.value?.taskId ?? null;
+  if (!target || !ownerTaskId) return;
+  const pollKey = `${ownerTaskId}:${target.projectId}:${target.agentId}`;
+  if (tracePollKey === pollKey) return;
+  const stillCurrent = () =>
+    task.value?.taskId === ownerTaskId &&
+    testTarget.value?.projectId === target.projectId &&
+    testTarget.value?.agentId === target.agentId;
+  tracePollKey = pollKey;
   try {
     const page = await listAgentTurns(target.projectId, target.agentId, 1);
+    if (!stillCurrent()) return;
     const latest = page.items[0];
     if (!latest) {
       latestTurnDetail.value = null;
@@ -2237,15 +3006,12 @@ async function pollLatestTurn() {
       isTerminalTurnStatus(current.turn.status)
     )
       return;
-    latestTurnDetail.value = await readAgentTurnDetail(
-      target.projectId,
-      target.agentId,
-      latest.turn_id,
-    );
+    const detail = await readAgentTurnDetail(target.projectId, target.agentId, latest.turn_id);
+    if (stillCurrent()) latestTurnDetail.value = detail;
   } catch {
     // 单次轮询失败静默：被测 Agent 可能还没跑过任何轮次，下一轮再试。
   } finally {
-    tracePollInFlight = false;
+    if (tracePollKey === pollKey) tracePollKey = "";
   }
 }
 
@@ -2262,8 +3028,12 @@ function stopTracePolling() {
 }
 
 watch(
-  () => [viewNode.value, testTarget.value?.agentId ?? null] as const,
-  ([node, agentId]) => {
+  () => [task.value?.taskId ?? null, viewNode.value, testTarget.value?.agentId ?? null] as const,
+  ([taskId, node, agentId], previous) => {
+    if (previous && previous[0] !== taskId) {
+      latestTurnDetail.value = null;
+      stopTracePolling();
+    }
     if (node === "testing" && agentId) startTracePolling();
     else stopTracePolling();
   },
@@ -2288,6 +3058,9 @@ const tracePinnedToCase = computed(
 
 /** 跑过的用例（有对应轮次的）——右栏切换器只在它们之间翻页。 */
 const ranCases = computed(() => cases.value.filter((item) => Boolean(item.turnId)));
+const ranTestTurnIds = computed(() => [
+  ...new Set(ranCases.value.flatMap((item) => (item.turnId ? [item.turnId] : []))),
+]);
 /** 当前钉住的用例在已跑用例里的序号（0 起）；没钉住或钉的还没跑时为 -1。 */
 const pinnedRanIndex = computed(() =>
   ranCases.value.findIndex((item) => item.id === selectedCaseId.value),
@@ -2302,8 +3075,9 @@ function stepPinnedCase(direction: -1 | 1) {
   selectedCaseId.value = list[next].id;
 }
 watch(
-  () => [selectedCaseId.value, selectedCase.value?.turnId],
+  () => [task.value?.taskId ?? null, selectedCaseId.value, selectedCase.value?.turnId],
   async () => {
+    const taskId = task.value?.taskId ?? null;
     const item = selectedCase.value;
     const target = testTarget.value;
     const turnId = item?.turnId;
@@ -2311,7 +3085,9 @@ watch(
     try {
       const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
       // 异步读完可能已经换了选中项；只在仍是这条时写回。
-      if (selectedCaseId.value === item.id) turnDetails.value[item.id] = detail;
+      if (task.value?.taskId === taskId && selectedCaseId.value === item.id) {
+        turnDetails.value[item.id] = detail;
+      }
     } catch {
       // 读不到就让右栏显示「没有执行过程」，不弹错。
     }
@@ -2385,7 +3161,7 @@ function finishTesting() {
   }
   // runTests 每轮已追加快照；这里兜底（用户跑完后又手改了用例）。
   // appendTestRoundSnapshot 按内容去重，不会重复记录同一轮。
-  appendTestRoundSnapshot();
+  appendTestRoundSnapshot(task.value.taskId, cases.value);
   persistTask(advanceTaskNode({ ...task.value, testingFinished: true }, "delivery"));
   navigateToNode("delivery");
 }
@@ -2406,7 +3182,7 @@ const packageInfo = computed(() => {
     };
   }
   const spec = derived.value.spec;
-  if (spec.status === "valid" && spec.kind !== "agent_template") {
+  if (spec.status === "valid" && (spec.kind === "skill" || spec.kind === "operation")) {
     return (spec.value.package as { namespace?: string; name?: string; version?: string }) ?? {};
   }
   return derived.value.artifacts.packageInfo as {
@@ -2445,16 +3221,82 @@ const exportTarget = computed(() => {
 
 async function downloadExport() {
   const target = exportTarget.value;
-  if (!target || !task.value || downloadBusy.value) return;
+  const current = task.value;
+  if (!target || !current || downloadBusy.value) return;
   downloadBusy.value = true;
   actionError.value = "";
   try {
     await downloadWorkshopExport(target.path, target.filename);
-    persistTask({ ...task.value, packageDownloaded: true });
+    patchTaskRecord(current.taskId, { packageDownloaded: true });
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : String(error);
+    if (task.value?.taskId === current.taskId) {
+      actionError.value = error instanceof Error ? error.message : String(error);
+    }
   } finally {
     downloadBusy.value = false;
+  }
+}
+
+// ── 上传到 Hub（TASK-20）──
+// Hub 地址是实例级配置：进交付节点时查一次状态，未配置则按钮禁用并提示，
+// 不会出现点了报错。打包与「下载 zip」同字节（后端同一 build_package_archive）。
+// 上传结果只保存在页面运行态：重进交付页看不到上次结果，但 Hub 幂等
+// （同字节重传返回 already_registered），重点无害——持久化展示留作后续。
+const hubStatus = ref<HubStatusView | null>(null);
+const hubStatusLoading = ref(false);
+const hubPublishBusy = ref(false);
+const hubPublishResult = ref<HubPublishResultView | null>(null);
+const hubPublishError = ref("");
+
+async function ensureHubStatus() {
+  if (hubStatus.value || hubStatusLoading.value) return;
+  hubStatusLoading.value = true;
+  try {
+    hubStatus.value = await fetchHubStatus();
+  } catch {
+    hubStatus.value = null;
+  } finally {
+    hubStatusLoading.value = false;
+  }
+}
+
+watch(
+  () => viewNode.value,
+  (node) => {
+    if (node === "delivery") void ensureHubStatus();
+  },
+  { immediate: true },
+);
+
+/** 上传入口只对能力包任务开放：agent_template 交付的是模板包，不是 Hub 能力包格式。 */
+const hubUploadAvailable = computed(
+  () => task.value !== null && task.value.kind !== "agent_template" && packageInfo.value != null,
+);
+
+async function uploadToHub() {
+  const info = packageInfo.value;
+  if (!info?.namespace || !info.name || !info.version) return;
+  if (hubPublishBusy.value) return;
+  hubPublishBusy.value = true;
+  hubPublishError.value = "";
+  hubPublishResult.value = null;
+  try {
+    hubPublishResult.value = await publishPackageToHub(info.namespace, info.name, info.version);
+  } catch (error) {
+    const code =
+      error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : "";
+    const detail = error instanceof Error ? error.message : String(error);
+    if (code === "hub_unconfigured") {
+      hubPublishError.value = t("workshop.delivery.hubUnconfigured");
+    } else if (code === "hub_unreachable" || code === "hub_error") {
+      hubPublishError.value = t("workshop.delivery.hubUnreachable", { detail });
+    } else if (code === "hub_conflict") {
+      hubPublishError.value = t("workshop.delivery.hubConflict", { detail });
+    } else {
+      hubPublishError.value = t("workshop.delivery.hubFailed", { detail });
+    }
+  } finally {
+    hubPublishBusy.value = false;
   }
 }
 
@@ -2530,6 +3372,409 @@ watch(
 
 const reviewReached = computed(() => furthestIndex.value >= WORKSHOP_NODE_KEYS.indexOf("review"));
 
+/* ───────────── 自动进化结果与测试环境 ───────────── */
+
+const evolutionTasks = ref<WorkshopEvolutionTask[]>([]);
+const evolutionError = ref("");
+let evolutionPollTimer: ReturnType<typeof setInterval> | null = null;
+let evolutionPollInFlight = false;
+
+const abilityFullName = computed(() => {
+  const info = packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  return namespace && name ? `${namespace}.${name}` : "";
+});
+
+const taskEvolutionTasks = computed(() => {
+  const ids = new Set(task.value?.evolutionTaskIds ?? []);
+  return evolutionTasks.value.filter((item) => ids.has(item.task_id));
+});
+
+/** 同能力但还没关联进本任务的 Evolution 任务：提供显式关联入口，绝不自动误认。 */
+const unlinkedEvolutionTasks = computed(() => {
+  const ids = new Set(task.value?.evolutionTaskIds ?? []);
+  return evolutionTasks.value.filter((item) => !ids.has(item.task_id));
+});
+
+function evolutionTaskSort(left: WorkshopEvolutionTask, right: WorkshopEvolutionTask): number {
+  return (
+    (right.created_at ?? "").localeCompare(left.created_at ?? "") ||
+    right.task_id.localeCompare(left.task_id)
+  );
+}
+
+const evolutionTaskRows = computed(() => [...taskEvolutionTasks.value].sort(evolutionTaskSort));
+const unlinkedEvolutionTaskRows = computed(() =>
+  [...unlinkedEvolutionTasks.value].sort(evolutionTaskSort),
+);
+
+const baseArtifactVersion = computed(() =>
+  typeof packageInfo.value?.version === "string" ? packageInfo.value.version : "",
+);
+
+const evolutionVersions = computed(() =>
+  buildEvolutionVersionRows(taskEvolutionTasks.value, baseArtifactVersion.value),
+);
+
+const selectedEvolutionVersion = computed(
+  () => task.value?.selectedTestVersion ?? baseArtifactVersion.value,
+);
+
+/** 每个版本仍有效的复测记录（version → run）：空跑/未归属/轮次丢失都不算。 */
+const evolutionRetests = computed(() => {
+  const snap = task.value ? snapshots.value[task.value.taskId] : null;
+  const rounds = snap?.testRounds ?? [];
+  const runs = snap?.evolutionTestRuns ?? [];
+  const map: Record<string, (typeof runs)[number]> = {};
+  for (const row of evolutionVersions.value) {
+    const run = validRetestForVersion(row.version, runs, rounds);
+    if (run) map[row.version] = run;
+  }
+  return map;
+});
+
+/** 已有有效复测的版本清单（给用例面板渲染徽标用）。 */
+const evolutionRetestedVersions = computed(() => Object.keys(evolutionRetests.value));
+
+async function loadEvolutionTasks(): Promise<void> {
+  if (evolutionPollInFlight || !task.value || !abilityFullName.value) return;
+  evolutionPollInFlight = true;
+  try {
+    // 过滤在服务端做（进化库是唯一事实源）；前端不再拉全量后本地筛。
+    evolutionTasks.value = await listWorkshopEvolutionTasks(abilityFullName.value);
+    evolutionError.value = "";
+    void maybeDiscoverEvolutionAssociations();
+  } catch (cause) {
+    evolutionError.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    evolutionPollInFlight = false;
+  }
+}
+
+const evolutionRunning = computed(() =>
+  taskEvolutionTasks.value.some((item) => !isTerminalEvolutionStatus(item.status)),
+);
+
+/* ── 终态提醒：最新一条进入终态的关联任务；用户可显式关掉（内存态，不落地）。 ── */
+
+const dismissedEvolutionNoticeId = ref("");
+
+const evolutionNotice = computed(() => {
+  const latest = evolutionTaskRows.value.find((item) => isTerminalEvolutionStatus(item.status));
+  if (!latest || latest.task_id === dismissedEvolutionNoticeId.value) return null;
+  const version =
+    (typeof latest.adopted_version === "string" && latest.adopted_version) ||
+    (typeof latest.result_version === "string" && latest.result_version) ||
+    "";
+  const selectable = isEvolvedVersionSelectable(latest);
+  return {
+    taskId: latest.task_id,
+    status: latest.status,
+    decision: latest.decision ?? "",
+    version,
+    selectable,
+    retested: version !== "" && evolutionRetests.value[version] !== undefined,
+  };
+});
+
+function dismissEvolutionNotice() {
+  const notice = evolutionNotice.value;
+  if (notice) dismissedEvolutionNoticeId.value = notice.taskId;
+}
+
+/* ── 旧任务归属发现：项目 + 基线版本 + 源会话用例正文三重证据齐备才自动关联。 ── */
+
+let associationAttemptSignature = "";
+
+function workshopCaseTexts(taskId: string): Set<string> {
+  const snap = snapshots.value[taskId];
+  const texts = new Set<string>();
+  for (const item of snap?.caseBook?.cases ?? []) {
+    if (item.content.trim()) texts.add(item.content.trim());
+  }
+  for (const round of snap?.testRounds ?? []) {
+    for (const item of round.cases) {
+      if (item.content.trim()) texts.add(item.content.trim());
+    }
+  }
+  return texts;
+}
+
+/** 源会话里是否存在以本任务用例正文开场用户消息的轮次。逐字匹配，不模糊。 */
+async function evolutionSourceHasCaseContent(
+  sessionIds: readonly string[],
+  caseTexts: ReadonlySet<string>,
+): Promise<boolean> {
+  if (sessionIds.length === 0 || caseTexts.size === 0) return false;
+  const wantedSessions = new Set(sessionIds);
+  let agents: Array<{ agent_id?: string; specification?: { agent_id?: string } }>;
+  try {
+    const list = await listProjectAgents(props.projectId);
+    agents = (list.agents ?? []) as Array<{
+      agent_id?: string;
+      specification?: { agent_id?: string };
+    }>;
+  } catch {
+    return false;
+  }
+  for (const agent of agents) {
+    // 线形以 specification.agent_id 为权威（与 testAgentExists 同一事实源）；
+    // 顶层 agent_id 只是防御性兼容。
+    const agentId =
+      (typeof agent.specification?.agent_id === "string" && agent.specification.agent_id) ||
+      (typeof agent.agent_id === "string" ? agent.agent_id : "");
+    if (!agentId) continue;
+    let turns: Awaited<ReturnType<typeof listAgentTurns>>;
+    try {
+      turns = await listAgentTurns(props.projectId, agentId, 100);
+    } catch {
+      continue;
+    }
+    const candidates = (turns.items ?? []).filter((turn) =>
+      wantedSessions.has((turn as { session_id?: string }).session_id ?? ""),
+    );
+    // 细节读取有界：一个会话的取证最多读 8 条候选轮次，超了也不 deepen。
+    for (const turn of candidates.slice(0, 8)) {
+      const turnId = (turn as { turn_id?: string }).turn_id ?? "";
+      if (!turnId) continue;
+      try {
+        const detail = await readAgentTurnDetail(props.projectId, agentId, turnId);
+        for (const text of caseTexts) {
+          if (turnNodesOpenWithInput(detail.nodes, text)) return true;
+        }
+      } catch {
+        // 单条读失败不消耗结论；其它候选继续。
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 扫描同能力未关联任务，三重证据（源项目一致 + 基线版本就是本任务产出版本 +
+ * 源会话轮次正文逐字命中本任务用例）齐备且唯一命中时才自动写关联。
+ * 任何一项不成立都留在「未关联」列表里等用户显式操作——宁可漏认，也不错认。
+ * 每个（任务 × 未关联集合）签名只扫一次，轮询不反复放大读取成本。
+ */
+async function maybeDiscoverEvolutionAssociations(): Promise<void> {
+  const current = task.value;
+  const ability = abilityFullName.value;
+  if (!current || !ability) return;
+  const unlinked = unlinkedEvolutionTasks.value.filter((item) =>
+    isTerminalEvolutionStatus(item.status),
+  );
+  if (unlinked.length === 0) return;
+  const signature = `${current.taskId}:${ability}:${unlinked
+    .map((item) => item.task_id)
+    .sort()
+    .join(",")}`;
+  if (signature === associationAttemptSignature) return;
+  const caseTexts = workshopCaseTexts(current.taskId);
+  if (caseTexts.size === 0) return;
+  const baseVersion = baseArtifactVersion.value;
+  const matches: string[] = [];
+  // 传输层失败不消耗一次性签名：签名防的是「稳定不命中」的反复取证成本，
+  // 暂时性读失败必须允许下一轮重试，否则一次网络抖动就永远漏认。
+  let scanIncomplete = false;
+  for (const candidate of unlinked) {
+    try {
+      const detail = await getEvolutionTask(candidate.task_id);
+      const sessions = evolutionSourceSessions(detail);
+      const projectMatches = sessions.some((item) => item.projectId === props.projectId);
+      const baseVersionMatches = baseVersion !== "" && evolutionBaseVersion(detail) === baseVersion;
+      if (!projectMatches || !baseVersionMatches) continue;
+      const contentMatches = await evolutionSourceHasCaseContent(
+        sessions.filter((item) => item.projectId === props.projectId).map((item) => item.sessionId),
+        caseTexts,
+      );
+      if (
+        canAutoAssociate({
+          projectMatches,
+          baseVersionMatches,
+          caseContentMatches: contentMatches,
+        })
+      ) {
+        matches.push(candidate.task_id);
+      }
+    } catch {
+      // 取证失败按不命中处理；任务仍留在未关联列表里。
+      scanIncomplete = true;
+    }
+  }
+  if (!scanIncomplete) associationAttemptSignature = signature;
+  // 任务可能已切换；只有仍停留在发起任务且唯一命中时才写关联。
+  if (matches.length === 1 && task.value?.taskId === current.taskId) {
+    const latest = taskIndex.value.tasks[current.taskId];
+    if (latest) {
+      const ids = new Set(latest.evolutionTaskIds ?? []);
+      if (!ids.has(matches[0]!)) {
+        ids.add(matches[0]!);
+        patchTaskRecord(current.taskId, { evolutionTaskIds: [...ids] });
+      }
+    }
+  }
+}
+
+/** 用户显式把一条未关联任务并入本任务——手动操作本身就是最权威的归属证据。 */
+function linkEvolutionTask(taskId: string) {
+  const current = task.value;
+  if (!current) return;
+  const ids = new Set(current.evolutionTaskIds ?? []);
+  if (ids.has(taskId)) return;
+  ids.add(taskId);
+  patchTaskRecord(current.taskId, { evolutionTaskIds: [...ids] });
+}
+
+function unlinkEvolutionTask(taskId: string) {
+  const current = task.value;
+  if (!current) return;
+  const ids = (current.evolutionTaskIds ?? []).filter((id) => id !== taskId);
+  patchTaskRecord(current.taskId, { evolutionTaskIds: ids });
+}
+
+function startEvolutionPolling() {
+  if (evolutionPollTimer !== null) return;
+  evolutionPollTimer = setInterval(() => void loadEvolutionTasks(), 4000);
+}
+
+function stopEvolutionPolling() {
+  if (evolutionPollTimer === null) return;
+  clearInterval(evolutionPollTimer);
+  evolutionPollTimer = null;
+}
+
+watch(
+  [workshopActive, () => connection.state, () => task.value?.taskId, abilityFullName],
+  ([active, state, taskId, ability], previous) => {
+    if (previous && previous[2] !== taskId) associationAttemptSignature = "";
+    if (active && state === "connected" && taskId && ability) {
+      void loadEvolutionTasks();
+      startEvolutionPolling();
+      return;
+    }
+    stopEvolutionPolling();
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(stopEvolutionPolling);
+
+/* ── 实际挂载版本（权威能力树）与选中目标的区分高亮 ── */
+
+const mountedVersionAuthority = ref<string | null>(null);
+/** 权威读面是否成功回答过；失败/未读时高亮隐藏而不是乱指。 */
+const mountedVersionKnown = ref(false);
+
+function artifactPackageFullName(): string {
+  const first = artifactMemberRecords()[0]?.member ?? "";
+  return first ? packageFullNameOfMember(first) : "";
+}
+
+/** 读权威挂载视图 + 包目录 digest，核验目标版本是否独占挂载。 */
+async function verifyMountedVersionAuthority(
+  target: AgentTarget,
+  targetVersion: string,
+  members?: Array<{ member: string; version: string }>,
+): Promise<ReturnType<typeof verifyMountedMembers>> {
+  const effective = members ?? artifactMemberRecords();
+  return (await readAuthorityState(target, effective)).verify(targetVersion);
+}
+
+/** 周期性/事件驱动地刷新「实际挂载的是哪个版本」；读失败按未知处理，不乱指。 */
+async function refreshMountedVersion(): Promise<void> {
+  const target = testTarget.value;
+  const ownerTaskId = task.value?.taskId ?? null;
+  if (!target || artifactMemberRecords().length === 0 || !artifactPackageFullName()) {
+    mountedVersionAuthority.value = null;
+    mountedVersionKnown.value = false;
+    return;
+  }
+  try {
+    // 目标版本对高亮无关（只看谁占着别名），传当前选中即可。
+    const result = await verifyMountedVersionAuthority(target, selectedEvolutionVersion.value);
+    if (task.value?.taskId !== ownerTaskId) return;
+    mountedVersionAuthority.value = result.mountedVersion;
+    mountedVersionKnown.value = true;
+  } catch {
+    if (task.value?.taskId !== ownerTaskId) return;
+    mountedVersionAuthority.value = null;
+    mountedVersionKnown.value = false;
+  }
+}
+
+let mountedPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function startMountedPolling() {
+  if (mountedPollTimer !== null) return;
+  void refreshMountedVersion();
+  // 权威树比进化列表贵：10 秒一拍，只在测试节点活跃时跑。
+  mountedPollTimer = setInterval(() => void refreshMountedVersion(), 10000);
+}
+
+function stopMountedPolling() {
+  if (mountedPollTimer === null) return;
+  clearInterval(mountedPollTimer);
+  mountedPollTimer = null;
+}
+
+watch(
+  () =>
+    [
+      task.value?.taskId ?? null,
+      viewNode.value,
+      testTarget.value?.agentId ?? null,
+      artifactPackageFullName(),
+    ] as const,
+  ([taskId, node, agentId]) => {
+    if (!taskId || node !== "testing" || !agentId) {
+      stopMountedPolling();
+      return;
+    }
+    startMountedPolling();
+  },
+  { immediate: true },
+);
+onBeforeUnmount(stopMountedPolling);
+
+function selectEvolutionVersion(version: string) {
+  if (!task.value || version === selectedEvolutionVersion.value) return;
+  // 挂载/复跑在飞时不允许改目标：选择只是意图，绝不隐式换挂（用户确认的行为契约）。
+  if (evolutionRerunBusy.value || testingBusy.value) return;
+  patchTaskRecord(task.value.taskId, { selectedTestVersion: version });
+}
+
+function openEvolutionTask(taskId: string) {
+  emit("openEvolutionCheck", { projectId: props.projectId, taskId });
+}
+
+/** 版本行的「本轮轨迹」：选中该轮第一条有轨迹的用例，右栏切到执行过程。 */
+function openEvolutionRetestRound(version: string) {
+  const run = evolutionRetests.value[version];
+  const snap = task.value ? snapshots.value[task.value.taskId] : null;
+  if (!run || !snap) return;
+  const round = snap.testRounds.find((item) => item.id === run.testRoundId);
+  const roundCase = round?.cases.find((item) => typeof item.turnId === "string" && item.turnId);
+  if (!roundCase) return;
+  const current =
+    cases.value.find((item) => item.id === roundCase.id) ??
+    cases.value.find((item) => item.turnId === roundCase.turnId);
+  if (current) {
+    selectedCaseId.value = current.id;
+    selectedArtifactId.value = "testing:trace";
+    artifactUserPicked.value = true;
+  }
+}
+
+function onEvolutionCreated(taskId: string) {
+  if (!task.value) return;
+  const ids = new Set(task.value.evolutionTaskIds ?? []);
+  ids.add(taskId);
+  patchTaskRecord(task.value.taskId, { evolutionTaskIds: [...ids] });
+  evolutionDialogOpen.value = false;
+  void loadEvolutionTasks();
+}
+
 /** 安装前检查当前构造草稿，安装后按回执定位已安装版本。 */
 const qualityTarget = computed(() => {
   if (task.value?.kind !== "skill") return null;
@@ -2558,6 +3803,12 @@ const evolutionTarget = computed(() => {
   if (!namespace || !name) return null;
   return `${namespace}.${name}`;
 });
+
+async function readTestTurnDetail(turnId: string) {
+  const target = testTarget.value;
+  if (!target) throw new Error(t("workshop.testing.envNoTarget"));
+  return readAgentTurnDetail(target.projectId, target.agentId, turnId);
+}
 
 const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
@@ -2639,13 +3890,17 @@ interface RecordRow {
   testRoundCount: number;
 }
 
+function displayTaskTitle(task: WorkshopTaskRecord): string {
+  return task.title || t("workshop.records.draftTitle", { time: formatTime(task.startedAt) });
+}
+
 /** 新的在前；没有更新时间的排最后。 */
 const recordRows = computed<RecordRow[]>(() => {
   const rows = Object.values(taskIndex.value.tasks).map((task) => {
     const snap = snapshots.value[task.taskId];
     return {
       task,
-      title: task.title,
+      title: displayTaskTitle(task),
       specCount: snap?.specVersions.length ?? 0,
       fileCount: snap?.fileVersions.length ?? 0,
       hasInstall: Boolean(snap?.installReceipts.length),
@@ -2660,6 +3915,31 @@ function openRecords() {
 }
 
 function openRecord(taskId: string) {
+  const record = taskIndex.value.tasks[taskId];
+  if (!record) return;
+  if (!record.sessionId && !record.sessionName) {
+    openRecordHistory(taskId);
+    return;
+  }
+  const next = { ...record, endedAt: null, updatedAt: new Date().toISOString() };
+  taskIndex.value = {
+    version: 2,
+    currentTaskId: record.taskId,
+    currentTaskAt: new Date().toISOString(),
+    tasks: { ...taskIndex.value.tasks, [record.taskId]: next },
+  };
+  saveWorkshopTasks(storage(), props.projectId, taskIndex.value);
+  task.value = next;
+  resetTaskEditingState();
+  awaitedInstallDraftId.value = null;
+  autoApproveTemplateSteps.value = { save: false, instantiate: false };
+  createConfirmationSent.value = false;
+  navigateToNode(next.currentNode);
+  if (next.sessionName && !next.sessionId) void ensureTaskSession(next);
+  void activateTaskSession(next);
+}
+
+function openRecordHistory(taskId: string) {
   openedRecordId.value = taskId;
   recordSpecIndex.value = null;
   panelView.value = "record";
@@ -2689,7 +3969,9 @@ const openedRecord = computed(() => {
 });
 
 const openedSnapshots = computed(() =>
-  openedRecord.value ? (snapshots.value[openedRecord.value.taskId] ?? null) : null,
+  openedRecord.value
+    ? (snapshots.value[openedRecord.value.taskId] ?? blankTaskSnapshots(openedRecord.value.taskId))
+    : null,
 );
 
 /** 用户选中的那一版 Spec；没选就看最新一版。 */
@@ -2780,12 +4062,33 @@ watch(
   },
 );
 
-onMounted(loadLocalState);
+/**
+ * 启动顺序（TASK-12b 水合门）：先完成服务端水合（含 localStorage 遗留迁移），
+ * 再加载本地状态。倒过来会让 ensureTaskSession 这类即时写落在空镜像上，
+ * 水合覆盖后丢失。水合失败（服务端不可达）降级为 localStorage 模式，
+ * 行为同旧版，下次挂载自愈。
+ */
+onMounted(async () => {
+  await hydrateWorkshopStore(storage(), props.projectId, {
+    readDocuments: readWorkshopDocuments,
+    writeDocument: writeWorkshopDocument,
+  });
+  loadLocalState();
+  await repairMissingCaseTurns();
+  storeReady.value = true;
+});
 </script>
 
 <template>
   <section class="workshop-panel" :data-project-id="projectId">
-    <div v-if="!builder" class="workshop-empty-builder">
+    <p v-if="storeSyncError" class="workshop-sync-error" role="alert">
+      {{ t("workshop.syncError", { detail: storeSyncError }) }}
+    </p>
+    <div v-if="!storeReady" class="workshop-store-loading">
+      <h2>{{ t("workshop.title") }}</h2>
+      <p class="workshop-muted">{{ t("workshop.storeLoading") }}</p>
+    </div>
+    <div v-else-if="!builder" class="workshop-empty-builder">
       <h2>{{ t("workshop.title") }}</h2>
       <p>{{ t("workshop.noBuilder") }}</p>
       <p v-if="builderError" class="workshop-error" role="alert">{{ builderError }}</p>
@@ -2907,12 +4210,12 @@ onMounted(loadLocalState);
           </header>
 
           <div class="workshop-ide-shell">
-            <div class="workshop-ide-main">
+            <div ref="workshopGridEl" class="workshop-ide-main">
               <WorkshopColumnResizer
                 side="tree"
                 :width="workshopTreeWidthRem"
                 :min="WORKSHOP_TREE_WIDTH_MIN_REM"
-                :max="WORKSHOP_TREE_WIDTH_MAX_REM"
+                :max="workshopTreeMaxWidthRem()"
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopTreeWidth"
                 @commit="setWorkshopTreeWidth"
@@ -2923,7 +4226,7 @@ onMounted(loadLocalState);
                 side="chat"
                 :width="workshopChatWidthRem"
                 :min="WORKSHOP_CHAT_WIDTH_MIN_REM"
-                :max="WORKSHOP_CHAT_WIDTH_MAX_REM"
+                :max="workshopChatMaxWidthRem()"
                 :step="WORKSHOP_COLUMN_WIDTH_STEP_REM"
                 @preview="previewWorkshopChatWidth"
                 @commit="setWorkshopChatWidth"
@@ -3169,6 +4472,7 @@ onMounted(loadLocalState);
                       </template>
                     </div>
                   </template>
+                  <pre v-else class="workshop-code">{{ derived.spec.raw }}</pre>
                 </template>
 
                 <template v-else-if="selectedArtifact?.kind === 'agent-template'">
@@ -3229,6 +4533,12 @@ onMounted(loadLocalState);
                       rows="18"
                       spellcheck="false"
                     />
+                    <article
+                      v-else-if="selectedArtifact.format === 'markdown'"
+                      class="workshop-markdown-file"
+                    >
+                      <div class="markdown-body" v-html="renderMarkdown(fileContent)" />
+                    </article>
                     <pre v-else class="workshop-code">{{ fileContent }}</pre>
                   </div>
                   <div v-if="canEditFile" class="workshop-inline-actions">
@@ -3344,6 +4654,7 @@ onMounted(loadLocalState);
                     :turn="traceDisplay.turn"
                     :detail="traceDisplay"
                     :agent-display-name="testTarget?.agentName"
+                    :default-expanded="true"
                   />
                   <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
                 </template>
@@ -3376,17 +4687,57 @@ onMounted(loadLocalState);
                       <dd>{{ cases.length }}</dd>
                     </div>
                   </dl>
-                  <UiButton
-                    variant="primary"
-                    :disabled="!exportTarget || downloadBusy"
-                    @click="downloadExport"
-                  >
-                    {{
-                      downloadBusy
-                        ? t("workshop.delivery.downloading")
-                        : t("workshop.delivery.download")
-                    }}
-                  </UiButton>
+                  <div class="workshop-delivery-actions">
+                    <UiButton
+                      variant="primary"
+                      :disabled="!exportTarget || downloadBusy"
+                      @click="downloadExport"
+                    >
+                      {{
+                        downloadBusy
+                          ? t("workshop.delivery.downloading")
+                          : t("workshop.delivery.download")
+                      }}
+                    </UiButton>
+                    <UiButton
+                      v-if="hubUploadAvailable"
+                      variant="secondary"
+                      :disabled="hubPublishBusy || hubStatus?.configured !== true"
+                      :title="
+                        hubStatus?.configured === true
+                          ? undefined
+                          : t('workshop.delivery.hubNotConfiguredHint')
+                      "
+                      @click="uploadToHub"
+                    >
+                      {{
+                        hubPublishBusy
+                          ? t("workshop.delivery.hubUploading")
+                          : t("workshop.delivery.uploadToHub")
+                      }}
+                    </UiButton>
+                  </div>
+                  <div v-if="hubPublishResult" class="workshop-delivery-hub-result">
+                    <p>
+                      {{
+                        hubPublishResult.already_registered
+                          ? t("workshop.delivery.hubAlreadyRegistered")
+                          : t("workshop.delivery.hubUploaded")
+                      }}
+                    </p>
+                    <p class="workshop-muted">
+                      {{ hubPublishResult.namespace }}.{{ hubPublishResult.name }}@{{
+                        hubPublishResult.version
+                      }}
+                      · sha256 {{ hubPublishResult.sha256.slice(0, 16) }}… ·
+                      <a :href="hubPublishResult.hub_page_url" target="_blank" rel="noopener">
+                        {{ t("workshop.delivery.hubOpenPage") }}
+                      </a>
+                    </p>
+                  </div>
+                  <p v-if="hubPublishError" class="workshop-error" role="alert">
+                    {{ hubPublishError }}
+                  </p>
                   <p class="workshop-muted">{{ t("workshop.delivery.installedNote") }}</p>
                 </template>
 
@@ -3432,6 +4783,17 @@ onMounted(loadLocalState);
               :env-ready="envReady"
               :env-mounts="envMounts"
               :prepare-env-busy="prepareEnvBusy"
+              :evolution-enabled="Boolean(evolutionTarget)"
+              :evolution-tasks="evolutionTaskRows"
+              :unlinked-evolution-tasks="unlinkedEvolutionTaskRows"
+              :evolution-versions="evolutionVersions"
+              :selected-evolution-version="selectedEvolutionVersion"
+              :mounted-evolution-version="mountedVersionAuthority ?? ''"
+              :retested-versions="evolutionRetestedVersions"
+              :evolution-running="evolutionRunning"
+              :evolution-rerun-busy="evolutionRerunBusy"
+              :evolution-notice="evolutionNotice"
+              :evolution-error="evolutionError"
               @toggle-collapse="toggleTestPanel"
               @update-height="testPanelHeightRem = $event"
               @update-case="updateCaseContent"
@@ -3441,6 +4803,13 @@ onMounted(loadLocalState);
               @upload-cases="uploadCases"
               @run-tests="runTests"
               @prepare-env="prepareTestEnv"
+              @select-evolution-version="selectEvolutionVersion"
+              @open-evolution-task="openEvolutionTask"
+              @mount-rerun="mountSelectedVersionAndRerun"
+              @open-retest-round="openEvolutionRetestRound"
+              @link-evolution-task="linkEvolutionTask"
+              @unlink-evolution-task="unlinkEvolutionTask"
+              @dismiss-evolution-notice="dismissEvolutionNotice"
             />
           </div>
         </template>
@@ -3454,37 +4823,51 @@ onMounted(loadLocalState);
         </p>
         <ul v-else class="workshop-record-list">
           <li v-for="row in recordRows" :key="row.task.taskId">
-            <button type="button" class="workshop-record-row" @click="openRecord(row.task.taskId)">
-              <span class="workshop-record-main">
-                <strong>{{ row.title || t("workshop.records.untitled") }}</strong>
-                <span class="workshop-record-meta">
-                  {{ t(`workshop.kinds.${row.task.kind}`) }}
-                  ·
-                  {{
-                    t("workshop.records.reached", {
-                      node: t(`workshop.nodes.${row.task.furthestNode}`),
-                    })
-                  }}
-                  <template v-if="row.specCount">· Spec ×{{ row.specCount }}</template>
-                  <template v-if="row.fileCount">
-                    · {{ t("workshop.records.fileCount", { n: row.fileCount }) }}
-                  </template>
+            <div class="workshop-record-row">
+              <button
+                type="button"
+                class="workshop-record-resume"
+                :data-task-id="row.task.taskId"
+                @click="openRecord(row.task.taskId)"
+              >
+                <span class="workshop-record-main">
+                  <strong>{{ row.title }}</strong>
+                  <span class="workshop-record-meta">
+                    {{ t(`workshop.kinds.${row.task.kind}`) }}
+                    ·
+                    {{
+                      t("workshop.records.reached", {
+                        node: t(`workshop.nodes.${row.task.furthestNode}`),
+                      })
+                    }}
+                    <template v-if="row.specCount">· Spec ×{{ row.specCount }}</template>
+                    <template v-if="row.fileCount">
+                      · {{ t("workshop.records.fileCount", { n: row.fileCount }) }}
+                    </template>
+                  </span>
                 </span>
-              </span>
-              <span class="workshop-record-side">
-                <span
-                  :class="
-                    row.task.deliveryFinished ? 'workshop-record-done' : 'workshop-record-active'
-                  "
-                  >{{
-                    row.task.deliveryFinished
-                      ? t("workshop.records.finished")
-                      : t("workshop.records.current")
-                  }}</span
-                >
-                <time>{{ formatTime(row.task.updatedAt) }}</time>
-              </span>
-            </button>
+                <span class="workshop-record-side">
+                  <span
+                    :class="
+                      row.task.deliveryFinished ? 'workshop-record-done' : 'workshop-record-active'
+                    "
+                    >{{
+                      row.task.deliveryFinished
+                        ? t("workshop.records.finished")
+                        : t("workshop.records.current")
+                    }}</span
+                  >
+                  <time>{{ formatTime(row.task.updatedAt) }}</time>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="workshop-record-replay-button"
+                @click="openRecordHistory(row.task.taskId)"
+              >
+                {{ t("workshop.records.replay") }}
+              </button>
+            </div>
           </li>
         </ul>
       </section>
@@ -3494,7 +4877,7 @@ onMounted(loadLocalState);
         <template v-if="openedRecord && openedSnapshots">
           <header class="workshop-record-detail-head">
             <div>
-              <h3>{{ openedRecord.title || t("workshop.records.untitled") }}</h3>
+              <h3>{{ displayTaskTitle(openedRecord) }}</h3>
               <p class="workshop-muted">
                 {{ t(`workshop.kinds.${openedRecord.kind}`) }}
                 ·
@@ -3646,6 +5029,19 @@ onMounted(loadLocalState);
                 <pre class="workshop-code">{{ file.content }}</pre>
               </details>
             </section>
+
+            <section class="workshop-record-card workshop-record-card-wide">
+              <h4>{{ t("workshop.records.replay") }}</h4>
+              <WorkshopRecordReplay
+                v-if="builder"
+                :project-id="projectId"
+                :room-id="roomId"
+                :agent-id="builder.agentId"
+                :agent-display-name="builder.agentName"
+                :session-id="openedRecord.sessionId ?? null"
+              />
+              <p v-else class="workshop-muted">{{ t("workshop.records.replayNoBuilder") }}</p>
+            </section>
           </div>
         </template>
         <p v-else class="workshop-muted">{{ t("workshop.records.notFound") }}</p>
@@ -3665,6 +5061,9 @@ onMounted(loadLocalState);
     <WorkshopEvolutionDialog
       v-if="evolutionDialogOpen && evolutionTarget"
       :ability-full-name="evolutionTarget"
+      :test-turn-ids="ranTestTurnIds"
+      :read-turn-detail="readTestTurnDetail"
+      @created="onEvolutionCreated"
       @close="evolutionDialogOpen = false"
     />
   </section>
@@ -4080,6 +5479,14 @@ onMounted(loadLocalState);
   color: var(--color-text-muted);
 }
 
+.workshop-markdown-file {
+  min-width: 0;
+}
+
+.workshop-markdown-file :deep(.markdown-body) {
+  max-width: 100%;
+}
+
 .workshop-editor {
   width: 100%;
   box-sizing: border-box;
@@ -4256,18 +5663,31 @@ onMounted(loadLocalState);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-3);
+  gap: var(--spacing-2);
   width: 100%;
-  padding: var(--spacing-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
+  padding: var(--spacing-2);
   color: var(--color-text);
-  text-align: left;
-  cursor: pointer;
 }
 
-.workshop-record-row:hover {
+.workshop-record-resume {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.workshop-record-resume:hover,
+.workshop-record-replay-button:hover {
   border-color: var(--color-action);
 }
 
@@ -4296,6 +5716,18 @@ onMounted(loadLocalState);
 
 .workshop-record-active {
   color: var(--color-action);
+}
+
+.workshop-record-replay-button {
+  appearance: none;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  font-size: var(--font-ui-eyebrow);
+  padding: 0.25rem var(--spacing-2);
+  flex-shrink: 0;
 }
 
 /* 记录详情 */
@@ -4412,5 +5844,34 @@ onMounted(loadLocalState);
   .workshop-record-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.workshop-delivery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+.workshop-delivery-hub-result {
+  padding: var(--spacing-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  font-size: var(--font-ui-note);
+}
+
+.workshop-delivery-hub-result p {
+  margin: 0;
+}
+
+.workshop-sync-error {
+  margin: 0 0 var(--spacing-2);
+  padding: var(--spacing-2) var(--spacing-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
+  color: var(--color-text);
+  font-size: var(--font-ui-note);
 }
 </style>

@@ -134,6 +134,7 @@ class RoomLogFacts:
             human_state=human_state,
             node_id=node_id,
             ability=ability if isinstance(ability, str) else None,
+            sender_session_id=message.sender_session_id if message else None,
         )
 
     def transcript(self, page: RoomLogPage) -> RoomTranscriptView:

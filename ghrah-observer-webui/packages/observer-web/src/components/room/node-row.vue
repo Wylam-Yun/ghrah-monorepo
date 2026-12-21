@@ -59,6 +59,7 @@ const messages = computed(() =>
 );
 const title = computed(() => (metrics.value ? "" : nodeSummary(props.node)));
 const detailId = computed(() => `node-detail-${props.node.id}`);
+const defaultOpen = computed(() => props.node.messages_delta.length === 1);
 </script>
 
 <template>
@@ -82,7 +83,7 @@ const detailId = computed(() => `node-detail-${props.node.id}`);
       <p v-if="compactLabels.length" class="node-meta">{{ compactLabels.join(" · ") }}</p>
       <p v-if="error" class="node-error">{{ error }}</p>
       <p v-for="(warning, index) in warnings" :key="index" class="node-error">{{ warning }}</p>
-      <details v-if="messages.length || metrics">
+      <details v-if="messages.length || metrics" :open="defaultOpen">
         <summary :aria-controls="detailId">
           {{ metrics ? t("actionChain.compactSnapshotTitle") : t("actionChain.detailMessages") }}
         </summary>

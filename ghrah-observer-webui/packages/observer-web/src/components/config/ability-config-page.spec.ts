@@ -11,6 +11,12 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AbilityConfigPage from "./ability-config-page.vue";
 
+const downloadMock = vi.hoisted(() => vi.fn());
+vi.mock("@/utils/download", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/utils/download")>();
+  return { ...actual, downloadAuthenticatedFile: downloadMock };
+});
+
 function status(
   source: "builtin" | "legacy",
   tree: boolean,
@@ -309,6 +315,55 @@ describe("AbilityConfigPage", () => {
       "Package management stays closed while the legacy source is in use.",
     );
     expect(buttonByText(wrapper, "Install package")?.attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("installed 版本展开后显示下载 zip 按钮并触发导出下载", async () => {
+    downloadMock.mockReset();
+    const read = vi.fn(async () => status("builtin", true, true));
+    const packageGroups = vi.fn(async () => groups("1.0.0", "installed"));
+    const profile = vi.fn(async () => versionProfile("1.0.0"));
+    setAbilityControlClientFactory(
+      () => ({ status: read, packageGroups, packageVersionProfile: profile }) as never,
+    );
+    const wrapper = mount(AbilityConfigPage);
+    await flushPromises();
+
+    // 展开卡片（单元包点头即展开）。
+    const head = wrapper.find(".ability-package-head");
+    expect(head.exists()).toBe(true);
+    await head.trigger("click");
+    await flushPromises();
+
+    const button = buttonByText(wrapper, "Download zip");
+    expect(button).toBeTruthy();
+    await button!.trigger("click");
+    await flushPromises();
+
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(downloadMock).toHaveBeenCalledWith(
+      "/api/v1/ability-creator/export/package/sample/reader/1.0.0",
+      "sample.reader-1.0.0.zip",
+    );
+    wrapper.unmount();
+  });
+
+  it("builtin 版本不显示下载 zip 按钮（内置件不在安装根，导出覆盖不到）", async () => {
+    downloadMock.mockReset();
+    const read = vi.fn(async () => status("builtin", true, true));
+    const packageGroups = vi.fn(async () => groups("1.0.0", "builtin"));
+    const profile = vi.fn(async () => versionProfile("1.0.0"));
+    setAbilityControlClientFactory(
+      () => ({ status: read, packageGroups, packageVersionProfile: profile }) as never,
+    );
+    const wrapper = mount(AbilityConfigPage);
+    await flushPromises();
+
+    const head = wrapper.find(".ability-package-head");
+    await head.trigger("click");
+    await flushPromises();
+
+    expect(buttonByText(wrapper, "Download zip")).toBeUndefined();
     wrapper.unmount();
   });
 });

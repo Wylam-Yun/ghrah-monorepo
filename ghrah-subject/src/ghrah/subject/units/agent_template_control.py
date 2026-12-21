@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -65,6 +65,7 @@ __all__ = [
     "AgentTemplateControlUnit",
     "build_agent_template_control_router",
     "ensure_builder_template",
+    "ensure_tester_template",
 ]
 
 logger = logging.getLogger(__name__)
@@ -91,15 +92,60 @@ def _default_llm_endpoint() -> str | None:
         return None
 
 
-async def ensure_builder_template(service: AgentTemplateService) -> None:
-    """启动期把构造模板的出厂拷贝种入模板库（纯种入，不覆盖既有修订）。
+async def _ensure_shipped_template(
+    service: AgentTemplateService,
+    *,
+    namespace: str,
+    name: str,
+    create_payload: Callable[[], dict[str, Any]],
+) -> None:
+    """启动期把出厂模板的拷贝种入模板库（纯种入，不覆盖既有修订）。
 
-    出厂数据在 ``shipped_agent_templates/builder_template.py``；库里有该身份的
-    未归档最新版时视为已出生，什么都不做——出生后模板归实例所有，源码
-    升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。种入时把
-    ``model.endpoint_name`` 补成 agentconf 目录里的第一个 LLM 端点
-    （装配层要求端点必填，且平台无默认端点兜底）。种入失败记诊断
+    库里有该身份的未归档最新版时视为已出生，什么都不做——出生后模板归
+    实例所有，源码升级不悄悄覆盖（同 ShippedAbilityUnit 的幂等语义）。
+    种入时把 ``model.endpoint_name`` 补成 agentconf 目录里的第一个 LLM
+    端点（装配层要求端点必填，且平台无默认端点兜底）。种入失败记诊断
     错误并继续启动，不阻断 Subject。
+    """
+    label = f"{namespace}.{name}"
+    try:
+        listing = await service.list(namespace=namespace, name=name)
+        if listing:
+            return
+        payload = create_payload()
+        endpoint = _default_llm_endpoint()
+        if endpoint:
+            payload["model"] = {"endpoint_name": endpoint}
+        else:
+            logger.warning(
+                "%s: agentconf 无 LLM 端点，模板端点留空（建 Agent 前需先在「模型与 MCP」配置端点）",
+                label,
+            )
+        record = await service.create(payload)
+        logger.info(
+            "%s template seeded (%s, revision %s, endpoint=%s)",
+            label,
+            record.template_id,
+            record.revision,
+            endpoint,
+        )
+    except TemplateIdentityConflictError:
+        # 身份下只剩归档修订：list 查不到未归档版于是走 create，又撞上含归档的
+        # 身份唯一约束。这是用户手工归档后的稳态，不能静默重建——按实例所有
+        # 语义，恢复或删除是用户的显式操作。
+        logger.warning(
+            "%s template seed skipped: 身份下只有已归档修订，需手工恢复或删除后才能重新种入",
+            label,
+        )
+    except Exception:  # noqa: BLE001 — 种入失败不阻断模板管理面
+        logger.exception("%s template seed failed", label)
+
+
+async def ensure_builder_template(service: AgentTemplateService) -> None:
+    """启动期种入构造模板（``ghrah.ability_builder``）的出厂拷贝。
+
+    出厂数据在 ``shipped_agent_templates/builder_template.py``；幂等语义见
+    :func:`_ensure_shipped_template`。
     """
     from ghrah.subject.shipped_agent_templates.builder_template import (
         BUILDER_TEMPLATE_NAME,
@@ -107,31 +153,33 @@ async def ensure_builder_template(service: AgentTemplateService) -> None:
         builder_template_create_payload,
     )
 
-    try:
-        listing = await service.list(
-            namespace=BUILDER_TEMPLATE_NAMESPACE,
-            name=BUILDER_TEMPLATE_NAME,
-        )
-        if listing:
-            return
-        payload = builder_template_create_payload()
-        endpoint = _default_llm_endpoint()
-        if endpoint:
-            payload["model"] = {"endpoint_name": endpoint}
-        else:
-            logger.warning(
-                "builder template: agentconf 无 LLM 端点，模板端点留空"
-                "（建 Agent 前需先在「模型与 MCP」配置端点）"
-            )
-        record = await service.create(payload)
-        logger.info(
-            "builder template seeded (%s, revision %s, endpoint=%s)",
-            record.template_id,
-            record.revision,
-            endpoint,
-        )
-    except Exception:  # noqa: BLE001 — 种入失败不阻断模板管理面
-        logger.exception("builder template seed failed")
+    await _ensure_shipped_template(
+        service,
+        namespace=BUILDER_TEMPLATE_NAMESPACE,
+        name=BUILDER_TEMPLATE_NAME,
+        create_payload=builder_template_create_payload,
+    )
+
+
+async def ensure_tester_template(service: AgentTemplateService) -> None:
+    """启动期种入测试模板（``ghrah.ability_tester``）的出厂拷贝。
+
+    出厂数据在 ``shipped_agent_templates/tester_template.py``；幂等语义见
+    :func:`_ensure_shipped_template`。工坊环境测试节点的每任务测试 Agent
+    统一从该模板实例化，新实例开箱即可进入环境测试。
+    """
+    from ghrah.subject.shipped_agent_templates.tester_template import (
+        TESTER_TEMPLATE_NAME,
+        TESTER_TEMPLATE_NAMESPACE,
+        tester_template_create_payload,
+    )
+
+    await _ensure_shipped_template(
+        service,
+        namespace=TESTER_TEMPLATE_NAMESPACE,
+        name=TESTER_TEMPLATE_NAME,
+        create_payload=tester_template_create_payload,
+    )
 
 
 def _metadata(record: AgentTemplateRecord) -> AgentTemplateMetadataView:
@@ -459,6 +507,7 @@ class AgentTemplateControlUnit(SubjectUnit):
         service = AgentTemplateService(store)
         self._service = service
         await ensure_builder_template(service)
+        await ensure_tester_template(service)
         router = build_agent_template_control_router(
             config=self._config, service=service, catalog=catalog
         )

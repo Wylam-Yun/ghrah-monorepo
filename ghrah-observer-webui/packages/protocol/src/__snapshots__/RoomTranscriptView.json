@@ -26,7 +26,8 @@
           "queue_position": 0,
           "queue_reason": null,
           "cancelable": false,
-          "injection_step": 2
+          "injection_step": 2,
+          "target_session_id": null
         }
       ],
       "turn_id": null,
@@ -34,7 +35,8 @@
       "injection_step": 2,
       "human_state": "injected",
       "node_id": null,
-      "ability": null
+      "ability": null,
+      "sender_session_id": null
     }
   ],
   "turns": [

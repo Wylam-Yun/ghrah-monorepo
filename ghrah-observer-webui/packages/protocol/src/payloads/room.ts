@@ -195,6 +195,8 @@ export const TranscriptDeliverySchema = z.object({
   queue_reason: z.string().nullable(),
   cancelable: z.boolean(),
   injection_step: z.number().int().positive().nullable(),
+  // 投递目标 session：人类消息按 session 归属的精确依据（与 Python 侧 additive 对齐）。
+  target_session_id: z.string().nullable().optional(),
 });
 
 export const TranscriptEntrySchema = z.object({
@@ -214,6 +216,8 @@ export const TranscriptEntrySchema = z.object({
   human_state: z.string().nullable(),
   node_id: z.string().nullable(),
   ability: z.string().nullable().optional(),
+  // 发送方 session 归属：按任务 session 精确回放对话的过滤依据（additive）。
+  sender_session_id: z.string().nullable().optional(),
 });
 
 export const RoomTranscriptSchema = z.object({

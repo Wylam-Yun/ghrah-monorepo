@@ -25,8 +25,8 @@ export type WorkshopArtifactNodeKind =
   | "delivery"
   | "empty";
 
-/** 第一版只分两档：常见文本扩展可编辑，其余只读。未来要专用 viewer 时再扩枚举。 */
-export type WorkshopArtifactFormat = "text" | "unknown";
+/** 文件预览形态：markdown 单独渲染，其他常见文本用源码预览，其余未知。 */
+export type WorkshopArtifactFormat = "markdown" | "text" | "unknown";
 
 export interface WorkshopArtifactNode {
   id: string;
@@ -47,7 +47,6 @@ export interface WorkshopArtifactNode {
 }
 
 const TEXT_EXTENSIONS = new Set([
-  "md",
   "py",
   "yaml",
   "yml",
@@ -64,11 +63,13 @@ const TEXT_EXTENSIONS = new Set([
   "css",
 ]);
 
-/** 常见文本扩展 → text；其余 → unknown。 */
+/** Markdown → markdown；常见文本扩展 → text；其余 → unknown。 */
 export function artifactFormat(path: string): WorkshopArtifactFormat {
   const dot = path.lastIndexOf(".");
   if (dot <= 0) return "unknown";
-  return TEXT_EXTENSIONS.has(path.slice(dot + 1).toLowerCase()) ? "text" : "unknown";
+  const extension = path.slice(dot + 1).toLowerCase();
+  if (extension === "md" || extension === "markdown") return "markdown";
+  return TEXT_EXTENSIONS.has(extension) ? "text" : "unknown";
 }
 
 function sectionNode(
@@ -146,7 +147,9 @@ function buildFileTree(
       path,
       format: artifactFormat(path),
       selectable: true,
-      editable: artifactFormat(path) === "text" && nodeUnlocked("review", unlocked),
+      editable:
+        (artifactFormat(path) === "markdown" || artifactFormat(path) === "text") &&
+        nodeUnlocked("review", unlocked),
     });
   }
   sortTree(root);

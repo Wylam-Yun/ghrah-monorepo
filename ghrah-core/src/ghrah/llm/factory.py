@@ -17,6 +17,36 @@ def _get_secret_value(value: Any) -> Any:
     return value.get_secret_value() if hasattr(value, "get_secret_value") else value
 
 
+def _effective_model_overrides(
+    params: ModelOverrides | None,
+    max_output_length: Any,
+) -> ModelOverrides | None:
+    """Resolve request parameters while preserving the explicit operator contract.
+
+    Preserve this fallback when merging with main: `ModelOverrides.max_tokens`
+    is the per-agent request budget, while `max_output_length` is the endpoint
+    capability ceiling. An explicit request budget wins. When no budget is set,
+    a positive endpoint capability ceiling becomes the default request budget.
+    Endpoints without a positive ceiling keep the legacy behavior: omit the
+    parameter and defer to the provider default.
+    """
+    if params is not None and params.max_tokens is not None:
+        return params
+    if not isinstance(max_output_length, int) or isinstance(max_output_length, bool):
+        return params
+    if max_output_length <= 0:
+        return params
+    if params is None:
+        return ModelOverrides(max_tokens=max_output_length)
+    return ModelOverrides(
+        temperature=params.temperature,
+        max_tokens=max_output_length,
+        top_p=params.top_p,
+        top_k=params.top_k,
+        extra_params=dict(params.extra_params),
+    )
+
+
 class LLMFactory:
     """按端点用途、接口格式和厂商创建适配器，不查询旧 Agent 配置。"""
 
@@ -59,8 +89,12 @@ class LLMFactory:
             connection_options=options,
             temperature=None,
         )
-        if params is not None:
-            result.apply_model_overrides(params)
+        effective_params = _effective_model_overrides(
+            params,
+            resolved.capabilities.max_output_length,
+        )
+        if effective_params is not None:
+            result.apply_model_overrides(effective_params)
         result.model_capabilities = resolved.capabilities.model_dump(mode="json")
         result.capability_sources = dict(resolved.capability_sources)
         result.model_metadata = (

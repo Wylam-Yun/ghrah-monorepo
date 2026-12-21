@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ghrah.protocol.ability_tree import BindToolRequest, RevokeAbilityRequest, UnbindToolRequest
 
+from ghrah.ability.access.backends import file_member_paths
 from ghrah.ability.access.errors import AccessError
 from ghrah.ability.access.facts import GrantFacts, skill_scope_facts, stored_facts
 from ghrah.ability.access.startup import AuthorizedToolTable, StartupGrantError, _instance_id
@@ -221,12 +223,15 @@ async def mount_member(
     snapshot = await instances.get(agent)
     if snapshot is None:
         raise MountError("agent_not_found", f"实例快照不存在：{agent}")
-    if _in_snapshot(snapshot, member, version):
-        return MountResult(ALREADY_MOUNTED, member, key_of(member), changed=False)
-
     namespace, package_name, key = split_member(member)
     package = f"{namespace}.{package_name}"
-    instance_id = _instance_id(package, version)
+    origin = materializer._source.origins.get(package)  # noqa: SLF001
+    is_kernel = origin is not None and origin.kind == "builtin"
+    package_version: str | None = None if is_kernel else version
+    if _in_snapshot(snapshot, member, package_version):
+        return MountResult(ALREADY_MOUNTED, member, key_of(member), changed=False)
+
+    instance_id = _instance_id(package, package_version)
 
     # 1. 登记包版本（幂等；不撤销其它 Agent 的既有授予）。
     try:
@@ -234,7 +239,7 @@ async def mount_member(
             materializer._source.definitions(),  # noqa: SLF001
             package,
             {key},
-            package_version=version,
+            package_version=package_version,
             invalidate_grants=False,
         )
     except StartupGrantError as error:
@@ -254,7 +259,10 @@ async def mount_member(
     elif key in definition.get("skills", {}):
         kind, wanted = "skill", before.union(skill_scope_facts(definition, key))
     else:
-        raise MountError("member_not_found", f"包 {package}@{version} 里没有成员 {key}")
+        raise MountError("member_not_found", f"包 {package}@{package_version} 里没有成员 {key}")
+    allowed_roots = tuple(before_record.roots) if before_record is not None else ()
+    if file_member_paths(definition, key) and not allowed_roots:
+        allowed_roots = (str(Path(str(materializer._workspace_root)).resolve()),)  # noqa: SLF001
     try:
         await store.write_grant(
             actor,
@@ -263,7 +271,7 @@ async def mount_member(
                 alias=package_name,
                 instance_id=instance_id,
                 expected_revision=await store.agent_revision(actor, agent),
-                allowed_roots=tuple(before_record.roots) if before_record is not None else (),
+                allowed_roots=allowed_roots,
             ),
         )
     except AccessError as error:
@@ -299,7 +307,7 @@ async def mount_member(
             member=member,
             alias=package_name,
             key=key,
-            version=version,
+            version=package_version,
             bind=bind,
             kind=kind,
         )
@@ -359,7 +367,13 @@ async def _attach(
             )
             fresh = [item for item in built if item.name not in {a.name for a in table}]
             if not fresh:
-                raise MountError("instantiate_failed", f"成员 {member} 未能物化出执行对象")
+                existing_names = {item.name for item in built}
+                if not any(item.name in existing_names for item in table):
+                    raise MountError("instantiate_failed", f"成员 {member} 未能物化出执行对象")
+                tool_name = key
+                await instances.add_member(agent, entry)
+                await _apply_bind(table, tool_name, bind)
+                return tool_name
             run = store.current_run(agent)
             for ability in fresh:
                 table.append(ability)
@@ -404,7 +418,7 @@ async def _apply_bind(table: AuthorizedToolTable, target: str, bind: bool) -> No
 
 
 def _snapshot_entry(
-    materializer: Any, member: str, version: str, bind: bool, kind: str
+    materializer: Any, member: str, version: str | None, bind: bool, kind: str
 ) -> dict[str, Any]:
     """按创建线的同一段解析产出快照成员条目。
 
@@ -421,7 +435,7 @@ def _snapshot_entry(
             {
                 "member": member,
                 "type": kind,
-                "ability_type": "external",
+                "ability_type": "kernel" if version is None else "external",
                 "version": version,
                 "axes": {"visible": True, "bind": bind},
             }

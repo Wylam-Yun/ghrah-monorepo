@@ -138,6 +138,7 @@ class MessageFactsView(BaseModel):
     room_data: dict[str, Any] = Field(default_factory=dict)
     room_has_message: bool = True
     turn_id: str | None = None
+    sender_session_id: str | None = None
 
 
 class TranscriptDeliveryView(BaseModel):
@@ -158,6 +159,9 @@ class TranscriptDeliveryView(BaseModel):
     queue_reason: str | None = None
     cancelable: bool = False
     injection_step: Annotated[int, Field(gt=0)] | None = None
+    # 投递目标 session（mm_deliveries.target_session_id 透出）：人类消息没有
+    # sender_session_id，回放按 session 归属人类发言的唯一精确依据。additive。
+    target_session_id: str | None = None
 
 
 class RoomNodeTurnView(RoomNodeReference):
@@ -198,6 +202,10 @@ class TranscriptEntryView(BaseModel):
     human_state: str | None = None
     node_id: str | None = None
     ability: str | None = None
+    # 发送方的 session 归属（mm_messages.sender_session_id 透出）：
+    # 工坊记录页按任务 session 精确回放对话的过滤依据；无 session 概念
+    # 的老消息/外部消息为 None。additive，老消费者不受影响。
+    sender_session_id: str | None = None
 
 
 class RoomTranscriptView(BaseModel):

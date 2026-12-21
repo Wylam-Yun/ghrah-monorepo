@@ -61,6 +61,21 @@ def test_session_activate_restores_state_and_messages() -> None:
     assert [message.text for message in cm.message_store.current_messages] == ["main-message"]
 
 
+def test_explicit_session_prompt_wins_over_activated_session_prompt() -> None:
+    """新 Session 的显式提示词不被此前激活的旧 Session 运行态覆盖。"""
+    cm = _manager()
+    cm.create_session(name="old", system_prompt="old prompt", initial_state={})
+    cm.activate_session(cm.create_session(name="active", initial_state={}).session_id)
+
+    created = cm.create_session(
+        name="workshop",
+        system_prompt="builder template prompt",
+        initial_state={},
+    )
+
+    assert created.system_prompt == "builder template prompt"
+
+
 def test_derived_session_copies_context_without_cross_session_parent() -> None:
     """基于节点新建 Session 只记录来源，Root 不跨 Session 连边。"""
     cm = _manager()

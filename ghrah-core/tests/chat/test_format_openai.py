@@ -9,6 +9,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 import pytest
 
 from ghrah.chat.content import (
@@ -71,6 +75,14 @@ class TestOpenAIFormatInit:
         assert fmt._temperature == 0.5
         assert fmt._max_tokens == 100
         assert fmt._top_p == 0.9
+
+    def test_default_http_client_bypasses_environment_proxy(self) -> None:
+        fmt = OpenAIFormat(model="gpt-4o", api_key="sk-test")
+        client = fmt._get_client()
+        http_client = client._client
+
+        assert isinstance(http_client, httpx.AsyncClient)
+        assert isinstance(http_client._transport, httpx.AsyncHTTPTransport)
 
 
 class TestOpenAIFormatApplyModelOverrides:

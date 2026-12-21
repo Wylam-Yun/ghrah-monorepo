@@ -48,6 +48,16 @@ async def test_seed_creates_builder_template(service: AgentTemplateService) -> N
     assert "ghrah.core.conversation" in members
     assert "ghrah.core.end_task" in members
     assert "ghrah.core.load_skill" in members
+    assert "ghrah.shell.execute_command" in members
+    assert {
+        "ghrah.fs.delete_file",
+        "ghrah.fs.edit_file",
+        "ghrah.fs.list_directory",
+        "ghrah.fs.move_file",
+        "ghrah.fs.read_file",
+        "ghrah.fs.search_files",
+        "ghrah.fs.write_file",
+    } <= members
 
 
 async def test_seed_is_idempotent(service: AgentTemplateService) -> None:
