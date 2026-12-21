@@ -842,6 +842,19 @@ describe("ObserverClient", () => {
       expect(parsed.payload.delivery_policy).toBe("inject");
       expect(parsed.payload.data).toEqual({ message: "hello" });
     });
+
+    it("roomSend routes an explicit target session inside the data map", async () => {
+      await connectClient(client, mockWs);
+      const parsed = await runRequest(
+        client.roomSend("r1", { message: "hello" }, undefined, undefined, {
+          targetSessionId: "session-1",
+        }),
+      );
+      expect(parsed.payload.data).toEqual({
+        message: "hello",
+        target_session_id: "session-1",
+      });
+    });
   });
 
   describe("project methods", () => {

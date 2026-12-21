@@ -742,7 +742,10 @@ async function sendWorkshopMessage(
   }
   // 工坊消息只发给构造 Agent。Room 里后续还会有测试 Agent / 业务 Agent，
   // 不传 targets 时后端会默认投递给整室 Agent，造成串任务和误触发。
-  const send = () => observer.roomSend(target, Date.now(), content, [current.agentId]);
+  const send = () =>
+    observer.roomSend(target, Date.now(), content, [current.agentId], undefined, {
+      targetSessionId: ownerRecord?.sessionId ?? undefined,
+    });
   let result: Awaited<ReturnType<typeof observer.roomSend>>;
   if (ownerRecord?.sessionId) {
     const activation = beginActivation(

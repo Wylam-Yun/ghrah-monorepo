@@ -12,8 +12,9 @@ import { roomKey, type AgentTarget, type RoomTarget } from "../scope.js";
 
 export const DEFAULT_HUMAN_AUTHOR = "user";
 
-export interface RoomSendAttempt extends Required<RoomSendOptions> {
+export interface RoomSendAttempt extends Omit<Required<RoomSendOptions>, "targetSessionId"> {
   blocks: ChatBlock[];
+  targetSessionId?: string;
 }
 
 export interface OptimisticChatEntry extends ChatEntry {

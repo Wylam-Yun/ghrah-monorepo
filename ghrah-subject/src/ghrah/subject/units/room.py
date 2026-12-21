@@ -245,6 +245,12 @@ class RoomUnit(SubjectUnit):
                     if has_message or blocks is not None
                     else []
                 )
+                target_session_id = payload.data.get("target_session_id")
+                target_sessions = (
+                    {target: str(target_session_id) for target in targets}
+                    if isinstance(target_session_id, str) and target_session_id
+                    else None
+                )
                 if payload.delivery_policy == "inject":
                     meta["allowed_injection_turn_ids"] = await injection_turns(
                         room, project["project_root_locator"], targets
@@ -257,6 +263,7 @@ class RoomUnit(SubjectUnit):
                         idempotency_key=key,
                         metadata=meta,
                         content_blocks=blocks,
+                        target_sessions=target_sessions,
                         delivery_policy=payload.delivery_policy,
                         await_reply=payload.delivery_policy == "queue",
                     )

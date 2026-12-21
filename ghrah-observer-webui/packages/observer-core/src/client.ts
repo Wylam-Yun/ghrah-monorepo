@@ -49,6 +49,7 @@ export interface RoomLifecycleTarget {
 export interface RoomSendOptions {
   deliveryPolicy?: RoomSendPayload["delivery_policy"];
   requestId?: string;
+  targetSessionId?: string;
 }
 
 export interface ProjectLifecycleTarget {
@@ -939,7 +940,10 @@ export class ObserverClient extends ServerClient {
         room_id: roomId,
         author,
         author_type: authorType,
-        data,
+        data: {
+          ...data,
+          ...(options.targetSessionId && { target_session_id: options.targetSessionId }),
+        },
         ...(options.deliveryPolicy && { delivery_policy: options.deliveryPolicy }),
       },
       request_id: options.requestId ?? generateRequestId(),

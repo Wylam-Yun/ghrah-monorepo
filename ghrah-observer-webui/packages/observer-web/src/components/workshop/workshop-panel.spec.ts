@@ -495,6 +495,8 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
       expect.any(Number),
       "确认安装",
       ["builder-1"],
+      undefined,
+      { targetSessionId: undefined },
     );
     expect(observerMock.sendHitlResponse).not.toHaveBeenCalled();
 
@@ -1064,6 +1066,8 @@ describe("WorkshopPanel 新建能力", () => {
         expect.any(Number),
         "确认 Spec",
         ["builder-1"],
+        undefined,
+        { targetSessionId: "s1" },
       );
     } finally {
       vi.useRealTimers();
@@ -1511,6 +1515,8 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
       expect.any(Number),
       "确认 Spec",
       [BUILDER.agentId],
+      undefined,
+      { targetSessionId: undefined },
     );
   });
 

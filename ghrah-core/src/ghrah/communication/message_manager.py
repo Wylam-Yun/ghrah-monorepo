@@ -591,6 +591,7 @@ class MessageManager:
         content: str,
         idempotency_key: str,
         metadata: Mapping[str, object] | None = None,
+        target_sessions: Mapping[str, str] | None = None,
         delivery_policy: Literal["inject", "queue"] = "queue",
         await_reply: bool = True,
     ) -> MessageRecord:
@@ -604,6 +605,7 @@ class MessageManager:
             kind=MessageKind.REQUEST,
             idempotency_key=idempotency_key,
             metadata=metadata,
+            target_sessions=target_sessions,
             _external_sender=True,
             delivery_policy=delivery_policy,
             await_reply=await_reply,
