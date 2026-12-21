@@ -197,7 +197,7 @@ describe("AgentConfigPayloadSchema", () => {
   it("parses with required name only", () => {
     const result = AgentConfigPayloadSchema.parse({ name: "test-agent" });
     expect(result.name).toBe("test-agent");
-    expect(result.max_iterations).toBe(10);
+    expect(result.max_iterations).toBe(-1);
     expect(result.description).toBe("");
     expect(result.system_prompt).toBe("");
     expect(result.endpoint_name).toBeUndefined();
@@ -636,7 +636,7 @@ describe("Event payload schemas", () => {
     expect(result.name).toBe("agent-1");
     expect(result.agent_id).toBe("stable-1");
     expect(result.recovery_mode).toBe("restored");
-    expect(result.config.max_iterations).toBe(10);
+    expect(result.config.max_iterations).toBe(-1);
   });
 
   it("AgentTerminatedPayloadSchema", () => {

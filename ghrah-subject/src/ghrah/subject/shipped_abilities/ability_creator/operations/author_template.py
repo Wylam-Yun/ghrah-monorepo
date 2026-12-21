@@ -22,7 +22,7 @@ PERMISSIONS: dict[str, object] = {}
 TITLE = "Author Template"
 SUMMARY = (
     "把 Agent Template Spec 渲染成标准模板请求体（不保存）。必须包含 ghrah.core.conversation "
-    "和 ghrah.core.end_task 两个控制成员，max_iterations 必须是正整数。"
+    "和 ghrah.core.end_task 两个控制成员，max_iterations 必须是正整数或 -1（默认不限制）。"
     "model.endpoint_name 可以不填，不填就沿用当前 Agent 自己在用的模型端点；"
     "填了则必须是实例里已登记的名字（区分大小写），不存在会被拦下并列出可用的。"
     "返回完整请求体，供用户确认后交给 save_template。"

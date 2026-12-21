@@ -102,7 +102,7 @@ def test_payload_shape_matches_create_contract() -> None:
         "permission_request",
         "path_request",
     }
-    assert payload["context_policy"]["max_iterations"] == 30
+    assert payload["context_policy"]["max_iterations"] == -1
     assert payload["prompt"]["system_prompt"] is BUILDER_SYSTEM_PROMPT
     # 成员版本与各自宿主登记的包版本一致（升版要同步多处之一）。
     from ghrah.subject.core_cluster.registry import ABILITY_CREATOR_VERSION

@@ -14,7 +14,7 @@ export const AgentConfigPayloadSchema = z
     endpoint_name: z.string().nullable().optional(),
     description: z.string().optional().default(""),
     system_prompt: z.string().optional().default(""),
-    max_iterations: z.number().int().optional().default(10),
+    max_iterations: z.number().int().optional().default(-1),
     communication_timeout: z.number().optional(),
     window: z.record(z.unknown()).nullable().optional(),
     context: z.record(z.unknown()).nullable().optional(),

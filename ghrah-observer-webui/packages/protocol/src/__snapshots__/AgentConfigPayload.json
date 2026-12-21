@@ -3,5 +3,5 @@
   "endpoint_name": null,
   "description": "",
   "system_prompt": "",
-  "max_iterations": 10
+  "max_iterations": -1
 }

@@ -185,7 +185,7 @@ def builder_template_create_payload() -> dict[str, Any]:
         "model": {},
         "prompt": {"system_prompt": _load_prompt()},
         "context_policy": {
-            "max_iterations": 30,
+            "max_iterations": -1,
             "communication_timeout": 300,
             "window": None,
             "overrides": None,

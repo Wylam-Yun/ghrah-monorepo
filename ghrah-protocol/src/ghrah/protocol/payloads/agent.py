@@ -26,7 +26,7 @@ class AgentConfigPayload(EndpointReferenceModel):
     endpoint_name: str | None = None
     description: str = ""
     system_prompt: str = ""
-    max_iterations: int = 10
+    max_iterations: int = -1
     communication_timeout: float = 300.0
     window: dict[str, Any] | None = None
     context: dict[str, Any] | None = None

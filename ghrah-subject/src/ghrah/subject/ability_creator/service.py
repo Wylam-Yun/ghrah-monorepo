@@ -448,7 +448,8 @@ class CreatorService:
         checks.append(
             {
                 "name": "max_iterations",
-                "ok": request["context_policy"]["max_iterations"] > 0,
+                "ok": request["context_policy"]["max_iterations"] == -1
+                or request["context_policy"]["max_iterations"] > 0,
                 "detail": f"max_iterations={request['context_policy']['max_iterations']}",
             }
         )

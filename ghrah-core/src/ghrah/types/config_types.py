@@ -120,7 +120,7 @@ class AgentConfig:
         endpoint_name: agentconf 模型端点名称；默认工厂要求显式指定
         description: Agent 能力描述（用于 Agent 发现和路由）
         system_prompt: 系统提示词
-        max_iterations: 最大推理迭代次数（生命周期语义，防止死循环的安全阀）
+        max_iterations: 最大推理迭代次数（生命周期语义，防止死循环的安全阀；-1 表示不限制）
         communication_timeout: Agent 间通信超时时间（秒），-1 表示无限等待
         resources: 资源配置，如 {"CPU": 2, "GPU": 1}
         window: 窗口管理配置，None 表示不启用窗口管理
@@ -139,7 +139,7 @@ class AgentConfig:
     endpoint_name: str | None = None
     description: str = ""
     system_prompt: str = ""
-    max_iterations: int = 10
+    max_iterations: int = -1
     communication_timeout: float = 300.0
     resources: dict[str, Any] = field(default_factory=dict)
     window: WindowConfig | None = None

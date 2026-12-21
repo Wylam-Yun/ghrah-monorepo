@@ -566,7 +566,7 @@ def config_from_snapshot(data: dict[str, Any]) -> AgentConfig:
         endpoint_name=data.get("endpoint_name"),
         description=str(data.get("description") or ""),
         system_prompt=str(data.get("system_prompt") or ""),
-        max_iterations=int(data.get("max_iterations", 10)),
+        max_iterations=int(data.get("max_iterations", -1)),
         communication_timeout=float(data.get("communication_timeout", 300.0)),
         window=WindowConfig(**window) if isinstance(window, dict) else None,
         context=ContextConfig(**context) if isinstance(context, dict) else None,

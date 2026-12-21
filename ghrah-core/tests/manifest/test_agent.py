@@ -48,6 +48,10 @@ class TestAgentMetadata:
         assert meta.namespace == "my_project"
         assert meta.name == "dev_agent"
 
+    def test_default_max_iterations_is_unlimited(self) -> None:
+        manifest = _make_agent_manifest()
+        assert manifest.max_iterations == -1
+
     def test_namespace_pattern_invalid(self) -> None:
         with pytest.raises(ValidationError):
             AgentMetadata(namespace="Invalid", name="dev_agent")
@@ -215,7 +219,7 @@ class TestAgentManifest:
 
     def test_default_max_iterations(self) -> None:
         manifest = _make_agent_manifest()
-        assert manifest.max_iterations == 10
+        assert manifest.max_iterations == -1
 
     def test_communication_timeout_default(self) -> None:
         manifest = _make_agent_manifest()

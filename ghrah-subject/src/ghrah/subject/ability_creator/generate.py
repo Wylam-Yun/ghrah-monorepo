@@ -59,7 +59,7 @@ REQUIRED_CONTROL_MEMBERS: tuple[str, ...] = (
     "ghrah.core.end_task",
 )
 
-DEFAULT_MAX_ITERATIONS = 30
+DEFAULT_MAX_ITERATIONS = -1
 
 
 class ArtifactError(ValueError):
@@ -530,9 +530,11 @@ def validate_template_spec(spec: Mapping[str, Any]) -> None:
     policy = spec.get("context_policy")
     if isinstance(policy, Mapping):
         max_iterations = policy.get("max_iterations")
-    if max_iterations is None or not isinstance(max_iterations, int) or max_iterations <= 0:
+    if max_iterations is None:
+        max_iterations = DEFAULT_MAX_ITERATIONS
+    if not isinstance(max_iterations, int) or max_iterations < -1 or max_iterations == 0:
         raise ArtifactError(
-            "context_policy.max_iterations", "必须设为正整数上限（不要用 -1 表示不限）"
+            "context_policy.max_iterations", "必须是正整数，或 -1 表示不限制；0 无效"
         )
 
 
@@ -540,6 +542,7 @@ def render_template_request(spec: Mapping[str, Any]) -> dict[str, Any]:
     """把模板 Spec 渲染成 ``POST /api/v1/agent-templates`` 的请求体。"""
     validate_template_spec(spec)
     metadata = dict(spec["metadata"])
+    context_policy = spec.get("context_policy", {})
     request: dict[str, Any] = {
         "metadata": {
             "namespace": metadata["namespace"],
@@ -556,7 +559,7 @@ def render_template_request(spec: Mapping[str, Any]) -> dict[str, Any]:
         },
         "prompt": {"system_prompt": spec["prompt"]["system_prompt"]},
         "context_policy": {
-            "max_iterations": int(spec["context_policy"]["max_iterations"]),
+            "max_iterations": int(context_policy.get("max_iterations", DEFAULT_MAX_ITERATIONS)),
             "communication_timeout": 300.0,
             "window": None,
             "overrides": None,

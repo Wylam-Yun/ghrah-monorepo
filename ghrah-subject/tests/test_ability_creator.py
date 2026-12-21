@@ -507,7 +507,7 @@ def test_generated_operation_runs_and_normalizes_text() -> None:
     assert result.data == {"text": "登录 失败"}
 
 
-def test_template_request_requires_control_members_and_iteration_cap() -> None:
+def test_template_request_requires_control_members_and_valid_iteration_policy() -> None:
     spec = _template_spec(CONTROL_MEMBERS)
     request = render_template_request(spec)
     assert request["context_policy"]["max_iterations"] == 30
@@ -515,9 +515,18 @@ def test_template_request_requires_control_members_and_iteration_cap() -> None:
     with pytest.raises(ArtifactError) as caught:
         render_template_request(_template_spec(CONTROL_MEMBERS[1:]))
     assert caught.value.path == "available_members"
+    unlimited = render_template_request({**spec, "context_policy": {"max_iterations": -1}})
+    assert unlimited["context_policy"]["max_iterations"] == -1
     with pytest.raises(ArtifactError) as caught:
-        render_template_request({**spec, "context_policy": {"max_iterations": -1}})
+        render_template_request({**spec, "context_policy": {"max_iterations": 0}})
     assert caught.value.path == "context_policy.max_iterations"
+
+
+def test_template_request_defaults_to_unlimited_iterations() -> None:
+    spec = _template_spec(CONTROL_MEMBERS)
+    del spec["context_policy"]
+    request = render_template_request(spec)
+    assert request["context_policy"]["max_iterations"] == -1
 
 
 def _template_spec(members: list[dict[str, Any]]) -> dict[str, Any]:

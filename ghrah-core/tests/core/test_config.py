@@ -17,7 +17,7 @@ class TestAgentConfig:
         assert config.endpoint_name is None
         assert config.description == ""
         assert config.system_prompt == ""
-        assert config.max_iterations == 10
+        assert config.max_iterations == -1
         assert config.communication_timeout == 300.0
         assert config.resources == {}
         assert config.window is None

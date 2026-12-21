@@ -42,7 +42,7 @@ class IterationState:
     """
 
     iteration: int = 0
-    max_iterations: int = 10
+    max_iterations: int = -1
     last_action_result: ActionResult | None = None
     pending_route: str | None = None
 

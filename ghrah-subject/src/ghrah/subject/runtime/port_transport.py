@@ -188,7 +188,7 @@ class PortClusterHandle:
             endpoint_name=getattr(config, "endpoint_name", None),
             description=getattr(config, "description", "") or "",
             system_prompt=getattr(config, "system_prompt", "") or "",
-            max_iterations=int(getattr(config, "max_iterations", 10) or 10),
+            max_iterations=int(getattr(config, "max_iterations", -1) or -1),
             communication_timeout=float(getattr(config, "communication_timeout", 300.0) or 300.0),
             window=getattr(config, "window", None),
             context=getattr(config, "context", None),

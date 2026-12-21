@@ -20,7 +20,7 @@ class TestIterationStateDefaults:
         """默认值正确。"""
         state = IterationState()
         assert state.iteration == 0
-        assert state.max_iterations == 10
+        assert state.max_iterations == -1
         assert state.last_action_result is None
         assert state.pending_route is None
 

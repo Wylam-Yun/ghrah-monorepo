@@ -134,7 +134,7 @@ def _spec_from_template(template: AgentTemplateSpec, agent_id: str | None) -> Ag
         endpoint_name=model.endpoint_name if model is not None else None,
         description=template.description,
         system_prompt=template.prompt.system_prompt if template.prompt is not None else "",
-        max_iterations=policy.max_iterations if policy is not None else 10,
+        max_iterations=policy.max_iterations if policy is not None else -1,
         communication_timeout=policy.communication_timeout if policy is not None else 300.0,
         window=policy.window if policy is not None else None,
         model_overrides=model.model_overrides if model is not None else None,
