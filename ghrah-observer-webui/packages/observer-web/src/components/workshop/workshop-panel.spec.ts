@@ -3221,11 +3221,7 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     expect(observerMock.roomSend).not.toHaveBeenCalled();
     expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
     const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
-    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
-      "turn-1",
-      "turn-2",
-      "turn-3",
-    ]);
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual(["turn-1", "turn-2", "turn-3"]);
   });
 
   it("轮询间隔重复触发：非终态轮次会刷新详情", async () => {
@@ -4202,11 +4198,7 @@ describe("WorkshopPanel 环境测试页：用例切换器", () => {
     expect(boxes).toHaveLength(3);
     expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
     const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
-    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
-      "turn-1",
-      "turn-2",
-      "turn-3",
-    ]);
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual(["turn-1", "turn-2", "turn-3"]);
   });
 
   function navButtons(wrapper: ReturnType<typeof mount>) {
