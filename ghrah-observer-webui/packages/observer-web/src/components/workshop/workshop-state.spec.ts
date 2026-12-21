@@ -19,6 +19,8 @@ import {
   parseTestCaseBlocks,
   parseTestCaseTexts,
   parseTestCasesFile,
+  attributeMissingCasesToTurns,
+  reconcileCaseBookWithRound,
   mergeSyncedTestCases,
   specDocument,
   specIdentity,
@@ -569,22 +571,24 @@ describe("ghrah-spec parsing", () => {
     }
   });
 
-  it("reports missing fields", () => {
+  it("leaves artifact field validation to the build tools", () => {
     const result = parseGhrahSpecTexts(['```ghrah-spec\n{"kind":"skill"}\n```']);
-    expect(result.status).toBe("invalid");
-    if (result.status === "invalid") expect(result.missing).toContain("package");
+    expect(result).toMatchObject({ status: "valid", kind: "skill", value: { kind: "skill" } });
   });
 
-  it.each(["app", "workbench-app-agent"])("%s is not coerced into the Skill format", (kind) => {
-    const block = `\`\`\`ghrah-spec\n{"kind":"${kind}"}\n\`\`\``;
-    const result = parseGhrahSpecTexts([block]);
-    expect(result.status).toBe("invalid");
-    if (result.status === "invalid") {
-      expect(result.missing).toEqual([kind]);
-      expect(result.unsupportedKind).toBe(kind);
-      expect(result.error).toBe(`Unsupported Spec kind: ${kind}`);
-    }
-  });
+  it.each(["app", "workbench-app-agent", "future-kind"])(
+    "accepts %s as a generic Spec and preserves its fields",
+    (kind) => {
+      const value = { kind, title: "App", app: { entry: "index.html" } };
+      const raw = JSON.stringify(value);
+      expect(parseGhrahSpecTexts([`\`\`\`ghrah-spec\n${raw}\n\`\`\``])).toEqual({
+        status: "valid",
+        raw,
+        value,
+        kind: null,
+      });
+    },
+  );
 });
 
 describe("test cases: one ```test-case block per case", () => {
@@ -1145,6 +1149,86 @@ describe("turn attribution by opener text", () => {
         metadata: {},
       }),
     ).toBe("ab");
+  });
+
+  it("最近测试轮次只回填同正文缺失的 turnId，不覆盖已运行用例", () => {
+    const cases = [
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二" },
+      { id: "case-3", content: "用例三" },
+      { id: "case-4", content: "已被删除" },
+    ];
+    const round = {
+      id: "round-1",
+      cases: [
+        { id: "case-1", content: "用例一", turnId: "turn-1" },
+        { id: "case-2", content: "用例二", turnId: "turn-2" },
+        { id: "case-3", content: "用例三", turnId: "turn-3" },
+        { id: "case-deleted", content: "已被删除", turnId: "turn-4" },
+      ],
+    };
+
+    const reconciled = reconcileCaseBookWithRound({
+      cases,
+      suppressedContents: ["已被删除"],
+      round,
+    });
+    expect(reconciled).toEqual([
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二", turnId: "turn-2" },
+      { id: "case-3", content: "用例三", turnId: "turn-3" },
+      { id: "case-4", content: "已被删除" },
+    ]);
+    expect(
+      reconcileCaseBookWithRound({ cases, suppressedContents: ["用例二"], round: round }),
+    ).toEqual([
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二" },
+      { id: "case-3", content: "用例三", turnId: "turn-3" },
+      { id: "case-4", content: "已被删除", turnId: "turn-4" },
+    ]);
+    expect(
+      reconcileCaseBookWithRound({
+        cases: [{ id: "case-1", content: "用例一", turnId: "turn-1" }],
+        suppressedContents: [],
+        round: null,
+      }),
+    ).toBeNull();
+  });
+
+  it("按 opener 正文补齐缺失用例轨迹，且同一轮只归一条用例", () => {
+    const cases = [
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二" },
+      { id: "case-3", content: "用例三" },
+      { id: "case-4", content: "没有轨迹" },
+    ];
+    const turnDetails = [
+      { turnId: "turn-1", nodes: [openerNode("用例一")] },
+      { turnId: "turn-2", nodes: [openerNode("用例二")] },
+      { turnId: "turn-3", nodes: [openerNode("用例三")] },
+    ];
+
+    expect(attributeMissingCasesToTurns({ cases, turnDetails })).toEqual([
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二", turnId: "turn-2" },
+      { id: "case-3", content: "用例三", turnId: "turn-3" },
+      { id: "case-4", content: "没有轨迹" },
+    ]);
+    expect(
+      attributeMissingCasesToTurns({
+        cases,
+        turnDetails: [
+          { turnId: "turn-2", nodes: [openerNode("用例二")] },
+          { turnId: "turn-2-duplicate", nodes: [openerNode("用例二")] },
+        ],
+      }),
+    ).toEqual([
+      { id: "case-1", content: "用例一", turnId: "turn-1" },
+      { id: "case-2", content: "用例二", turnId: "turn-2" },
+      { id: "case-3", content: "用例三" },
+      { id: "case-4", content: "没有轨迹" },
+    ]);
   });
 });
 

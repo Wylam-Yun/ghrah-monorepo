@@ -196,3 +196,98 @@ export async function writeWorkshopDocument(
   );
   return receipt.updated_at;
 }
+
+export type { WorkshopEvolutionTaskSummary } from "./workshop-evolution";
+import type { WorkshopEvolutionTaskSummary } from "./workshop-evolution";
+
+/** 兼容旧引用：任务摘要类型现在由 workshop-evolution 纯逻辑模块定义。 */
+export type WorkshopEvolutionTask = WorkshopEvolutionTaskSummary;
+
+export interface WorkshopEvolutionTaskList {
+  items: WorkshopEvolutionTask[];
+  next_cursor: string | null;
+}
+
+/**
+ * 拉取指定能力的 Evolution 任务摘要：过滤在服务端做（进化库才是事实源），
+ * cursor 分页逐页取尽，避免实例上任务多了以后漏掉早期任务。
+ * 详情与报告仍以 Evolution 页面/DB 为权威，工坊不复制。
+ */
+export async function listWorkshopEvolutionTasks(
+  abilityFullName?: string,
+): Promise<WorkshopEvolutionTask[]> {
+  const items: WorkshopEvolutionTask[] = [];
+  let cursor: string | null = null;
+  // 后端 cursor 异常时也不能死循环；连续 2000 页足以覆盖单能力一亿条摘要。
+  const maxPages = 2000;
+  for (let page = 0; page < maxPages; page += 1) {
+    const query: Record<string, string | number> = { limit: 100 };
+    if (abilityFullName) query.ability_full_name = abilityFullName;
+    if (cursor) query.cursor = cursor;
+    const payload = await workshopHttpClient().get<WorkshopEvolutionTaskList>(
+      "/api/v1/evolution/tasks",
+      { query },
+    );
+    items.push(...(Array.isArray(payload.items) ? payload.items : []));
+    cursor = typeof payload.next_cursor === "string" ? payload.next_cursor : null;
+    if (!cursor) break;
+  }
+  if (cursor) {
+    throw new Error(
+      "Evolution task pagination exceeded the safety limit; refine the ability filter",
+    );
+  }
+  return items;
+}
+
+/** 单个 Evolution 任务详情（含 pool refs / 基线版本）——只用于归属取证，不落地复制。 */
+export async function getEvolutionTask(taskId: string): Promise<Record<string, unknown>> {
+  return workshopHttpClient().get<Record<string, unknown>>(
+    `/api/v1/evolution/tasks/${encodeURIComponent(taskId)}`,
+  );
+}
+
+/** 权威挂载视图：Agent 能力树（授权条目带 version_digest 与获授成员子集）。 */
+export async function readAgentAbilityTree(
+  projectId: string,
+  agentId: string,
+): Promise<{ abilities?: unknown[] }> {
+  return workshopHttpClient().get<{ abilities?: unknown[] }>(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}/ability-tree`,
+  );
+}
+
+export interface AbilityPackageVersionDigest {
+  version: string;
+  digests: string[];
+}
+
+/**
+ * 包目录的版本 → 内容 digest 映射：lock 记录值与实算值都收，实例用哪一份
+ * 都能被权威核验认出。目录读面本身就是已安装事实的权威来源。
+ */
+export async function readAbilityPackageDigests(
+  fullName: string,
+): Promise<AbilityPackageVersionDigest[]> {
+  const [namespace, name] = fullName.split(".");
+  if (!namespace || !name) return [];
+  const payload = await workshopHttpClient().get<{ versions?: unknown[] }>(
+    `/api/v1/ability-packages/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`,
+  );
+  const rows = Array.isArray(payload.versions) ? payload.versions : [];
+  const out: AbilityPackageVersionDigest[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const record = row as Record<string, unknown>;
+    if (typeof record.version !== "string") continue;
+    const verify =
+      record.verify && typeof record.verify === "object"
+        ? (record.verify as Record<string, unknown>)
+        : {};
+    const digests = [verify.package_digest, verify.actual_digest].filter(
+      (item): item is string => typeof item === "string" && item.length > 0,
+    );
+    out.push({ version: record.version, digests: [...new Set(digests)] });
+  }
+  return out;
+}

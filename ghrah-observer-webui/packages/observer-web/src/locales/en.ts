@@ -481,8 +481,6 @@ export default {
       title: "Spec document",
       empty: "The builder agent has not drafted a Spec yet.",
       invalid: "Spec format is invalid: {error}. Ask the builder agent to output it again.",
-      unsupportedKind:
-        "This format (“{kind}”) is not a supported formal artifact yet. Keep chatting with the builder agent on this task to revise the Spec.",
       edit: "Edit",
       save: "Save and send to builder",
       example: "Input / output example",
@@ -579,6 +577,54 @@ export default {
     },
     testing: {
       cases: "Test cases",
+      evolution: {
+        title: "Auto-evolution versions",
+        running: "Evolution task is running…",
+        original: "Original version",
+        installedUnverified: "Installed · not verified",
+        installedRetested: "Installed · retested",
+        viewReport: "View report",
+        tasksTitle: "Evolution tasks",
+        versionsTitle: "Version verification",
+        noTasks: "No evolution task has been started from this workshop task yet.",
+        empty: "No version can be tested yet.",
+        mountAndRerun: "Mount and rerun cases",
+        mountingAndRunning: "Mounting and rerunning…",
+        singleVersionNote:
+          "The test agent can only mount one version at a time; switching replaces the old one. Selecting a version never remounts by itself.",
+        candidate: "Candidate",
+        patches: "patches {n}",
+        evalSummary:
+          "eval {cases} cases · fixed clusters {fixed} · unfixed clusters {unfixed} · regressions {regressions}",
+        noticeTerminal: "Evolution task {id} reached a terminal state: {status}.",
+        dismissNotice: "Dismiss",
+        mountedChip: "mounted",
+        openRetestRound: "This round's traces",
+        link: "Link",
+        unlink: "Unlink",
+        unlinkedTitle: "Unlinked tasks for this ability",
+        emptyCases:
+          "No runnable test cases yet — nothing was mounted or run. Add cases, then mount and rerun.",
+        retestUnverified:
+          "Could not confirm the target version stayed mounted after the run — this round is not counted as a retest.",
+        authorityReadFailed:
+          "Could not read the authoritative mount state ({detail}); nothing was changed.",
+        unknownOccupier:
+          "The version occupying the mount cannot be matched to the package catalog — aborting without changes.",
+        unknownOccupierShort: "an unidentified version occupies the mount",
+        unmountFailed: "Some old versions failed to unmount: {detail}",
+        verifyFailed: "Post-mount verification failed, so the run did not start: {detail}",
+        verifyConflicts: "conflicting versions still mounted: {versions}",
+        verifyMissing: "missing members: {keys}",
+        verifyAbsent: "the target version is not mounted",
+        phase: {
+          ingest: "Ingesting data",
+          analyze: "Analyzing members",
+          synthesize: "Synthesizing patches",
+          packaging: "Packaging candidate",
+          evaluate: "Evaluating & installing",
+        },
+      },
       addCase: "Add case",
       upload: "Upload case file",
       formatHint:

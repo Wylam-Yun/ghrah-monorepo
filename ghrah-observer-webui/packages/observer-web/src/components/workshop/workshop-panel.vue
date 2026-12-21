@@ -17,7 +17,7 @@ import {
   useTranscriptStore,
   type AgentTarget,
 } from "@ghrah/observer-core";
-import type { RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
+import type { ActionNode, RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
@@ -72,16 +72,35 @@ import {
   type HubPublishResultView,
   type HubStatusView,
   fetchBuilderTemplate,
+  getEvolutionTask,
+  listWorkshopEvolutionTasks,
   listAgentTurns,
   listProjectAgents,
   packageExportPath,
+  readAgentAbilityTree,
   readAgentTurnDetail,
+  readAbilityPackageDigests,
   readDraftFile,
   registerTestTarget,
   writeDraftFile,
   readWorkshopDocuments,
+  type WorkshopEvolutionTask,
   writeWorkshopDocument,
 } from "./workshop-api";
+import {
+  buildEvolutionVersionRows,
+  canAutoAssociate,
+  evolutionBaseVersion,
+  evolutionSourceSessions,
+  isEvolvedVersionSelectable,
+  isTerminalEvolutionStatus,
+  memberKeyOf,
+  packageAliasOfMember,
+  packageFullNameOfMember,
+  validRetestForVersion,
+  verifyMountedMembers,
+  type AbilityTreeEntryLike,
+} from "./workshop-evolution";
 import {
   WORKSHOP_NODE_KEYS,
   type WorkshopArtifactKind,
@@ -100,6 +119,8 @@ import {
   parseGhrahSpecTexts,
   parseTestCaseTexts,
   parseTestCasesFile,
+  attributeMissingCasesToTurns,
+  reconcileCaseBookWithRound,
   specDocument,
   syncCasesForTask,
   templatePreviewModel,
@@ -131,6 +152,7 @@ import {
 const props = defineProps<{ projectId: string }>();
 const emit = defineEmits<{
   openQualityCheck: [target: { projectId: string; checkId: string }];
+  openEvolutionCheck: [target: { projectId: string; taskId: string }];
 }>();
 
 const { t } = useI18n();
@@ -277,11 +299,23 @@ watch(
           ? (snapshots.value[taskId]?.testRounds.at(-1) ?? null)
           : null,
     });
-    if (!next) return;
-    // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
-    if (casesOwnerTaskId.value !== taskId) selectedCaseId.value = "";
-    casesOwnerTaskId.value = next.ownerTaskId;
-    cases.value = next.cases;
+    if (next) {
+      // 换了任务时选中项也要清掉，否则右栏还指着上一个任务的那一轮。
+      if (casesOwnerTaskId.value !== taskId) selectedCaseId.value = "";
+      casesOwnerTaskId.value = next.ownerTaskId;
+      cases.value = next.cases;
+    }
+    // 用例簿是任务级草稿，最近测试轮次是运行结果；页面刷新或并发写导致
+    // 二者短暂分叉时，只按正文回填缺失的 turnId，不覆盖用户编辑/删除。
+    const snap = taskId ? (snapshots.value[taskId] ?? null) : null;
+    const reconciled = reconcileCaseBookWithRound({
+      cases: cases.value,
+      suppressedContents: [...suppressedCaseContents.value],
+      round: snap?.testRounds.at(-1) ?? null,
+    });
+    if (!reconciled || casesOwnerTaskId.value !== taskId) return;
+    cases.value = reconciled;
+    persistCaseBook();
   },
   { immediate: true },
 );
@@ -1166,10 +1200,6 @@ async function startTask(kind?: WorkshopArtifactKind) {
 }
 
 /** Spec 页给人看的部分：Skill 是文档，Operation 是字段表，Agent 模板保持原样。 */
-const unsupportedSpecKind = computed(() =>
-  derived.value.spec.status === "invalid" ? (derived.value.spec.unsupportedKind ?? "") : "",
-);
-const isUnsupportedSpecKind = computed(() => Boolean(unsupportedSpecKind.value));
 const specDoc = computed(() =>
   derived.value.spec.status === "valid"
     ? specDocument(derived.value.spec.value, derived.value.spec.kind)
@@ -1189,13 +1219,6 @@ const specKind = computed<WorkshopArtifactKind | null>(() => {
   const spec = derived.value.spec;
   return spec.status === "valid" ? spec.kind : null;
 });
-const specError = computed(() =>
-  isUnsupportedSpecKind.value
-    ? t("workshop.spec.unsupportedKind", { kind: unsupportedSpecKind.value })
-    : derived.value.spec.status === "invalid"
-      ? t("workshop.spec.invalid", { error: derived.value.spec.error })
-      : "",
-);
 
 /**
  * Spec 出来或被修改后，同步两样东西到任务记录：
@@ -1206,12 +1229,12 @@ watch(
   () => [specKind.value, specTitle.value] as const,
   ([parsedKind, title]) => {
     const current = task.value;
-    if (parsedKind === null || !current) return;
-    const nextKind = kindPending.value ? parsedKind : current.kind;
+    if (!current) return;
+    const nextKind = kindPending.value && parsedKind ? parsedKind : current.kind;
     const next = renameTask({ ...current, kind: nextKind }, title);
-    kindPending.value = false;
+    if (parsedKind) kindPending.value = false;
     // 类型或标题都没变时不写盘。
-    if (next === current && nextKind === current.kind) return;
+    if (next.title === current.title && nextKind === current.kind) return;
     persistTask(next);
   },
 );
@@ -1328,7 +1351,6 @@ function cancelEditSpec() {
 async function confirmSpec() {
   const current = task.value;
   if (derived.value.spec.status !== "valid" || !current) return;
-  if (isUnsupportedSpecKind.value) return;
   actionError.value = "";
   try {
     const sent = await sendWorkshopMessage("\u786e\u8ba4 Spec", current);
@@ -1791,6 +1813,15 @@ watch(
   },
 );
 
+watch(
+  () => [storeReady.value, task.value?.taskId ?? null, testTarget.value?.agentId ?? null] as const,
+  ([ready, taskId, agentId]) => {
+    if (!ready || !taskId || !agentId) return;
+    void repairMissingCaseTurns();
+  },
+  { immediate: true },
+);
+
 /**
  * 每任务测试 Agent：进入环境测试节点时页面自动创建 `test-<能力名>`。
  * 模板用出厂内置的 `ghrah.ability_tester`（Subject 启动期种入，干净、无预挂成员），
@@ -1955,7 +1986,7 @@ watch(
 
 /** 面板收起/展开与高度：组件生命周期内保留（第一版不写 localStorage）。 */
 const testPanelCollapsed = ref(true);
-const testPanelHeightRem = ref(16);
+const testPanelHeightRem = ref(22);
 /** 进入 testing 节点自动展开一次（含刷新后直接落在 testing 的场景）；离开不强制收起。 */
 watch(
   () => task.value?.currentNode,
@@ -1985,6 +2016,8 @@ const showEnvPrepareHint = computed(
  * 没有回执时按 authoredFiles 的成员名 + 包装版本兜底。 */
 function artifactMemberRecords(): Array<{ member: string; version: string }> {
   const install = derived.value.artifacts.install;
+  const testVersion = task.value?.selectedTestVersion;
+  const selectedVersion = testVersion === install?.version ? undefined : testVersion;
   const records = Array.isArray(install?.member_records) ? install.member_records : [];
   const pairs = records
     .map((record) => {
@@ -1996,14 +2029,19 @@ function artifactMemberRecords(): Array<{ member: string; version: string }> {
     .filter((pair): pair is { member: string; version: string } => pair !== null);
   if (pairs.length > 0) {
     const seen = new Map<string, { member: string; version: string }>();
-    for (const pair of pairs) seen.set(pair.member, pair);
+    for (const pair of pairs) {
+      seen.set(pair.member, {
+        member: pair.member,
+        version: selectedVersion || pair.version,
+      });
+    }
     return [...seen.values()];
   }
   const fallbackVersion =
     typeof install?.version === "string" ? install.version : (packageInfo.value?.version ?? "");
   return [
     ...new Set(derived.value.artifacts.authoredFiles.map((item) => item.member).filter(Boolean)),
-  ].map((member) => ({ member, version: fallbackVersion }));
+  ].map((member) => ({ member, version: selectedVersion || fallbackVersion }));
 }
 
 const prepareEnvBusy = ref(false);
@@ -2366,12 +2404,14 @@ function appendTestRoundSnapshot(taskId: string, roundCases: readonly WorkshopTe
   const snap = snapshotsForTask(taskId);
   const last = snap.testRounds.at(-1);
   if (last && JSON.stringify(last.cases) === JSON.stringify(serialized)) return;
-  snap.testRounds.push({
+  const round = {
     id: globalThis.crypto?.randomUUID?.() ?? `round-${Date.now()}`,
     createdAt: new Date().toISOString(),
     cases: serialized,
-  });
+  };
+  snap.testRounds.push(round);
   persistSnapshots();
+  return round;
 }
 
 /**
@@ -2391,8 +2431,6 @@ async function runOneCase(
   consumedTurnIds: Set<string>,
   ownerTaskId: string,
 ) {
-  // 每次重跑都先清掉上一轮的轮次：没跑成就不该还指着旧的执行过程。
-  item.turnId = undefined;
   // 1. 发送前记录最新轮次作 baseline：之后的「新轮次」才可能是本用例的。
   let baselineTurnId: string | null;
   try {
@@ -2502,12 +2540,54 @@ async function runOneCase(
   } catch {
     // 轮次已记下，右栏读不到详情时仍可重试。
   }
+  return isTerminalTurnStatus(detail.turn.status);
+}
+
+/** 「挂载并重跑用例」全程锁：与通用测试互斥，飞行中不允许改选中版本。 */
+const evolutionRerunBusy = ref(false);
+
+/**
+ * 按当前测试栏顺序逐条跑用例的共享执行体：通用「开始测试」与
+ * 「挂载并重跑用例」共用。右栏视角切到被测 Agent（测试问答以它为收件人）。
+ */
+async function runCasesInOrder(
+  target: AgentTarget,
+  roundCases: WorkshopTestCase[],
+  ownerTaskId: string,
+) {
+  testingBusy.value = true;
+  caseTurnRepairSignature = `${ownerTaskId}:running`;
+  for (const item of roundCases) item.turnId = undefined;
+  // 用户点了「运行」就是要看测试过程；用户想跟构造说话可随时切回。
+  if (task.value?.taskId === ownerTaskId) chatTargets.value = [target.agentId];
+  // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
+  const consumedTurnIds = new Set<string>();
+  const runnableCases = roundCases.filter((item) => item.content.trim());
+  let completedCases = 0;
+  try {
+    for (const item of runnableCases) {
+      try {
+        if (await runOneCase(target, item, consumedTurnIds, ownerTaskId)) completedCases += 1;
+      } catch (error) {
+        noteCaseNotRun(item, error instanceof Error ? error.message : String(error), ownerTaskId);
+      }
+    }
+  } finally {
+    testingBusy.value = false;
+  }
+  const round = appendTestRoundSnapshot(ownerTaskId, roundCases);
+  return completedCases > 0 && completedCases === runnableCases.length ? round?.id : undefined;
 }
 
 async function runTests() {
   const current = task.value;
-  if (!current || testingBusy.value) return;
+  if (!current || testingBusy.value || evolutionRerunBusy.value) return;
   const roundCases = cases.value;
+  const evolutionVersion = selectedEvolutionVersion.value;
+  const evolutionTaskId =
+    evolutionVersions.value.find((item) => item.version === evolutionVersion)?.evolutionTaskId ??
+    "";
+  const membersAtStart = artifactMemberRecords();
   testingError.value = "";
   // 被测 Agent 必须先挂着本次产物，否则测的是旧产物。准备是否成功用本次调用的
   // 返回值判断：用户中途切走时，不能拿新任务的 envReady 误杀/误放行旧任务这一轮。
@@ -2518,30 +2598,301 @@ async function runTests() {
     }
     return;
   }
-  testingBusy.value = true;
-  // 右栏视角切到被测 Agent：测试问答以它为收件人，而聚焦过滤下构造视角里它们不可见——
-  // 用户点了「运行」就是要看测试过程，不该让右栏看起来什么都没发生。
-  // 发送目标随视角一起切合乎测试工作流语义；用户想跟构造说话可随时切回。
-  if (task.value?.taskId === current.taskId) chatTargets.value = [target.agentId];
-  // 本轮内已被归属的轮次：后续用例核验候选时排除，防止相同输入的用例重复认领同一轮。
-  const consumedTurnIds = new Set<string>();
+  const roundId = await runCasesInOrder(target, roundCases, current.taskId);
+  // 通用入口的复测归属只看跑后权威核验：目标版本仍独占挂载才记，核验不上不记。
+  // 通用运行行为本身不受核验影响（保留既有入口语义）。
+  void maybeRecordEvolutionRetest(
+    current.taskId,
+    target,
+    evolutionVersion,
+    evolutionTaskId,
+    membersAtStart,
+    roundId,
+  );
+}
+
+/**
+ * 仅登记当次执行产生的复测轮次，并确认目标版本仍独占挂载。
+ */
+async function maybeRecordEvolutionRetest(
+  ownerTaskId: string,
+  target: AgentTarget,
+  version: string,
+  evolutionTaskId: string,
+  members: Array<{ member: string; version: string }>,
+  roundId: string | undefined,
+) {
+  if (!evolutionTaskId || !version || members.length === 0 || !roundId) return;
+  const snap = snapshotsForTask(ownerTaskId);
+  if (snap.evolutionTestRuns.some((run) => run.testRoundId === roundId)) return;
+  const verified = await verifyMountedVersionAuthority(target, version, members)
+    .then((result) => result.ok)
+    .catch(() => false);
+  if (!verified) {
+    if (task.value?.taskId === ownerTaskId) {
+      testingError.value = t("workshop.testing.evolution.retestUnverified");
+    }
+    return;
+  }
+  snap.evolutionTestRuns.push({
+    evolutionTaskId,
+    version,
+    testRoundId: roundId,
+    at: new Date().toISOString(),
+  });
+  persistSnapshots();
+  // 任务级复测轮次索引（用户确认的存储契约字段）；版本/任务 → 轮次映射本体在快照。
+  const record = taskIndex.value.tasks[ownerTaskId];
+  if (record) {
+    const ids = new Set(record.postEvolutionTestRunIds ?? []);
+    if (!ids.has(roundId)) {
+      ids.add(roundId);
+      patchTaskRecord(ownerTaskId, { postEvolutionTestRunIds: [...ids] });
+    }
+  }
+}
+
+/**
+ * 显式「挂载并重跑用例」：权威核验驱动的闭环——
+ * 1. 先读权威挂载视图（能力树）与包目录 digest，确定谁占着这个包的别名；
+ * 2. 卸载同包旧版本在权威视图里的全部获授成员，再挂载所选版本的产物成员；
+ * 3. 重新读权威状态确认只剩所选版本，核验不过绝不开跑；
+ * 4. 按当前测试栏顺序重跑；跑后再次核验通过才登记复测。
+ * 失败/超时/并发切换都如实报错且不误标；选择版本本身绝不触发换挂。
+ */
+async function mountSelectedVersionAndRerun(versionOverride?: string) {
+  const current = task.value;
+  if (!current || evolutionRerunBusy.value || testingBusy.value || prepareEnvBusy.value) return;
+  if (current.currentNode !== "testing") return;
+  const version = versionOverride ?? selectedEvolutionVersion.value;
+  if (!version) return;
+  const row = evolutionVersions.value.find((item) => item.version === version);
+  if (!row || !row.selectable) return;
+  const roundCases = cases.value;
+  if (!roundCases.some((item) => item.content.trim())) {
+    // 空用例保持未验证：提示补充用例，不挂不跑。
+    testingError.value = t("workshop.testing.evolution.emptyCases");
+    return;
+  }
+  testingError.value = "";
+  const ownerTaskId = current.taskId;
+  evolutionRerunBusy.value = true;
   try {
-    for (const item of roundCases) {
-      if (!item.content.trim()) continue;
-      try {
-        await runOneCase(target, item, consumedTurnIds, current.taskId);
-      } catch (error) {
-        noteCaseNotRun(
-          item,
-          error instanceof Error ? error.message : String(error),
-          current.taskId,
-        );
+    await ensureTestAgent();
+    const latestRecord = taskIndex.value.tasks[ownerTaskId] ?? current;
+    const perTask = latestRecord.testAgent;
+    const target = perTask?.agentId
+      ? { projectId: props.projectId, agentId: perTask.agentId, agentName: perTask.agentName }
+      : testTarget.value;
+    const client = observer.client.value;
+    if (!target || !client) {
+      if (task.value?.taskId === ownerTaskId) {
+        testingError.value = t("workshop.testing.envNoTestAgent");
+      }
+      return;
+    }
+    // 终态提醒等入口带显式版本：先把选择落盘，保持「挂载的就是选中的」这一心智。
+    if (version !== selectedEvolutionVersion.value && task.value?.taskId === ownerTaskId) {
+      patchTaskRecord(ownerTaskId, { selectedTestVersion: version });
+    }
+    const members = artifactMemberRecords().map((item) => ({ ...item, version }));
+    if (members.length === 0) {
+      if (task.value?.taskId === ownerTaskId) {
+        testingError.value = t("workshop.testing.envNoMembers");
+      }
+      return;
+    }
+    const reportError = (message: string) => {
+      if (task.value?.taskId === ownerTaskId) testingError.value = message;
+    };
+    // 1. 权威预读：确认当前谁占着别名。读不到权威状态时不卸、不挂、不跑。
+    let preState: Awaited<ReturnType<typeof readAuthorityState>>;
+    try {
+      preState = await readAuthorityState(target, members);
+    } catch (error) {
+      reportError(
+        t("workshop.testing.evolution.authorityReadFailed", {
+          detail: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return;
+    }
+    const preCheck = preState.verify(version);
+    if (preCheck.unknownOccupier) {
+      reportError(t("workshop.testing.evolution.unknownOccupier"));
+      return;
+    }
+    // 2. 卸载同包旧版本的全部获授成员（键取自权威树，覆盖多成员/残留授权）。
+    //    单个卸载失败不中止——后置核验会把残留如实挡下。
+    const packageFullName = packageFullNameOfMember(members[0]?.member ?? "");
+    const unmountFailures: string[] = [];
+    for (const entry of preState.entries) {
+      const digest = typeof entry.version_digest === "string" ? entry.version_digest : "";
+      const entryVersion = digest ? preState.digestToVersion.get(digest) : undefined;
+      if (!entryVersion || entryVersion === version) continue;
+      const keys = new Set<string>();
+      for (const item of entry.skills ?? []) {
+        if (typeof item?.key === "string" && item.key) keys.add(item.key);
+      }
+      for (const item of entry.operations ?? []) {
+        if (typeof item?.key === "string" && item.key) keys.add(item.key);
+      }
+      for (const key of keys) {
+        try {
+          await client
+            .agent(target.projectId, target.agentId)
+            .members.unmount(`${packageFullName}.${key}`, entryVersion);
+        } catch (error) {
+          unmountFailures.push(
+            `${key}@${entryVersion}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     }
+    // 3. 挂载所选版本的全部产物成员；任何一个失败都中止——绝不在残缺环境上开跑。
+    const results: WorkshopEnvMount[] = [];
+    const failures: string[] = [];
+    for (const item of members) {
+      try {
+        const receipt = await client
+          .agent(target.projectId, target.agentId)
+          .members.mount(item.member, item.version);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: typeof receipt.status === "string" ? receipt.status : "unknown",
+          error: "",
+          at: new Date().toISOString(),
+          agentId: target.agentId,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({
+          member: item.member,
+          version: item.version,
+          status: "error",
+          error: message,
+          at: new Date().toISOString(),
+          agentId: target.agentId,
+        });
+        failures.push(`${item.member}: ${message}`);
+      }
+    }
+    // 挂载回执落快照：与通用入口共用同一份环境事实。本次按成员覆盖；
+    // 同包非目标版本的旧回执全部作废——权威卸载已执行，留着会虚报就绪。
+    const snap = snapshotsForTask(ownerTaskId);
+    const rest = snap.envMounts.filter(
+      (old) =>
+        !results.some((item) => item.member === old.member) &&
+        !(packageFullNameOfMember(old.member) === packageFullName && old.version !== version),
+    );
+    snap.envMounts = [...rest, ...results];
+    persistSnapshots();
+    if (failures.length > 0) {
+      reportError(t("workshop.testing.envMountFailed", { detail: failures.join("; ") }));
+      return;
+    }
+    if (unmountFailures.length > 0) {
+      // 卸载失败不直接致命（后置核验裁决），但要能让用户看见。
+      reportError(
+        t("workshop.testing.evolution.unmountFailed", { detail: unmountFailures.join("; ") }),
+      );
+    }
+    // 4. 重新读权威状态：只剩所选版本且成员齐全才开跑。
+    let postCheck: ReturnType<typeof verifyMountedMembers>;
+    try {
+      postCheck = (await readAuthorityState(target, members)).verify(version);
+    } catch (error) {
+      reportError(
+        t("workshop.testing.evolution.authorityReadFailed", {
+          detail: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return;
+    }
+    if (!postCheck.ok) {
+      reportError(
+        t("workshop.testing.evolution.verifyFailed", {
+          detail: verifyFailureDetail(postCheck),
+        }),
+      );
+      return;
+    }
+    // 5. 核验通过，按当前测试栏顺序重跑；跑后由 maybeRecordEvolutionRetest
+    //    再核验一次才登记复测（防运行途中被换挂误标）。
+    const roundId = await runCasesInOrder(target, roundCases, ownerTaskId);
+    await maybeRecordEvolutionRetest(
+      ownerTaskId,
+      target,
+      version,
+      row.evolutionTaskId,
+      members,
+      roundId,
+    );
   } finally {
-    testingBusy.value = false;
-    appendTestRoundSnapshot(current.taskId, roundCases);
+    evolutionRerunBusy.value = false;
+    void refreshMountedVersion();
   }
+}
+
+/** 核验失败细节的一句话摘要（冲突版本/缺失成员/未知占用）。 */
+function verifyFailureDetail(check: ReturnType<typeof verifyMountedMembers>): string {
+  const parts: string[] = [];
+  if (check.conflictingVersions.length > 0) {
+    parts.push(
+      t("workshop.testing.evolution.verifyConflicts", {
+        versions: check.conflictingVersions.join(", "),
+      }),
+    );
+  }
+  if (check.unknownOccupier) parts.push(t("workshop.testing.evolution.unknownOccupierShort"));
+  if (check.missingKeys.length > 0) {
+    parts.push(
+      t("workshop.testing.evolution.verifyMissing", { keys: check.missingKeys.join(", ") }),
+    );
+  }
+  if (parts.length === 0 && !check.mountedVersion) {
+    parts.push(t("workshop.testing.evolution.verifyAbsent"));
+  }
+  return parts.join("; ");
+}
+
+/** 权威状态读面：能力树条目 + 包目录 digest 反查表 + 针对指定成员的核验函数。 */
+async function readAuthorityState(
+  target: AgentTarget,
+  members: Array<{ member: string; version: string }>,
+) {
+  const firstMember = members[0]?.member ?? "";
+  const packageFullName = packageFullNameOfMember(firstMember);
+  const [tree, digestRows] = await Promise.all([
+    readAgentAbilityTree(target.projectId, target.agentId),
+    readAbilityPackageDigests(packageFullName),
+  ]);
+  const versionDigests: Record<string, string[]> = {};
+  const digestToVersion = new Map<string, string>();
+  for (const row of digestRows) {
+    versionDigests[row.version] = [...row.digests];
+    for (const digest of row.digests) {
+      if (digest && !digestToVersion.has(digest)) digestToVersion.set(digest, row.version);
+    }
+  }
+  const packageAlias = packageAliasOfMember(firstMember);
+  const entries = ((tree.abilities ?? []) as AbilityTreeEntryLike[]).filter(
+    (entry) => entry?.alias === packageAlias,
+  );
+  const memberKeys = members.map((item) => memberKeyOf(item.member));
+  return {
+    entries,
+    digestToVersion,
+    verify: (targetVersion: string) =>
+      verifyMountedMembers({
+        treeAbilities: (tree.abilities ?? []) as AbilityTreeEntryLike[],
+        versionDigests,
+        packageAlias,
+        memberKeys,
+        targetVersion,
+      }),
+  };
 }
 
 const selectedCase = computed(() =>
@@ -2549,6 +2900,67 @@ const selectedCase = computed(() =>
     ? (cases.value.find((item) => item.id === selectedCaseId.value) ?? null)
     : null,
 );
+
+/** 已按权威轮次恢复过一次的任务签名，避免每次轮询重复读全部 turn 详情。 */
+let caseTurnRepairSignature = "";
+
+/**
+ * 页面在逐条测试中刷新/重载时，后几个轮次可能已经完成但用例簿还没写入。
+ * 用被测 Agent 最近轮次的 opener 逐字匹配来补登记；不发送、不判通过、不覆盖编辑。
+ */
+async function repairMissingCaseTurns() {
+  const ownerTaskId = task.value?.taskId ?? null;
+  const target = testTarget.value;
+  if (!ownerTaskId || task.value?.currentNode !== "testing" || !target) return;
+  const pending = cases.value.filter((item) => !item.turnId && item.content.trim());
+  if (testingBusy.value || evolutionRerunBusy.value) return;
+  const signature = `${ownerTaskId}:${target.agentId}:${pending.map((item) => item.id).join(",")}`;
+  if (pending.length === 0 || caseTurnRepairSignature === signature) return;
+  // 已有测试记录时先走本地快照修复；只有快照修复不了才扫权威轮次，
+  // 避免没有跑过测试的任务在挂载时发起一轮无意义的详情读取。
+  const snapshotRound = snapshots.value[ownerTaskId]?.testRounds.at(-1) ?? null;
+  const snapshotReconciled = reconcileCaseBookWithRound({
+    cases: cases.value,
+    suppressedContents: [...suppressedCaseContents.value],
+    round: snapshotRound,
+  });
+  if (snapshotReconciled) {
+    cases.value = snapshotReconciled;
+    persistCaseBook();
+  }
+  caseTurnRepairSignature = signature;
+  if (!cases.value.some((item) => !item.turnId && item.content.trim())) return;
+  try {
+    const page = await listAgentTurns(target.projectId, target.agentId, 20);
+    const turnIds = (page.items ?? [])
+      .map((turn) => turn.turn_id)
+      .filter((turnId): turnId is string => typeof turnId === "string" && turnId.length > 0);
+    const turnDetails = await Promise.all(
+      turnIds.map(async (turnId) => {
+        try {
+          const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
+          return { turnId, nodes: detail.nodes };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (task.value?.taskId !== ownerTaskId || testTarget.value?.agentId !== target.agentId) return;
+    const matchedTurnDetails = turnDetails.flatMap((item) => {
+      if (item === null) return [];
+      return [{ turnId: item.turnId, nodes: item.nodes as readonly ActionNode[] }];
+    });
+    const reconciled = attributeMissingCasesToTurns({
+      cases: cases.value,
+      turnDetails: matchedTurnDetails,
+    });
+    if (!reconciled) return;
+    cases.value = reconciled;
+    persistCaseBook();
+  } catch {
+    // 服务端暂时不可读时下一次进入 testing 再试，不阻塞页面。
+  }
+}
 
 /**
  * 右栏要显示的那一轮。跑的时候存进 `turnDetails`；刷新页面后用例恢复了、详情却没了，
@@ -2770,7 +3182,7 @@ const packageInfo = computed(() => {
     };
   }
   const spec = derived.value.spec;
-  if (spec.status === "valid" && spec.kind !== "agent_template") {
+  if (spec.status === "valid" && (spec.kind === "skill" || spec.kind === "operation")) {
     return (spec.value.package as { namespace?: string; name?: string; version?: string }) ?? {};
   }
   return derived.value.artifacts.packageInfo as {
@@ -2960,6 +3372,409 @@ watch(
 
 const reviewReached = computed(() => furthestIndex.value >= WORKSHOP_NODE_KEYS.indexOf("review"));
 
+/* ───────────── 自动进化结果与测试环境 ───────────── */
+
+const evolutionTasks = ref<WorkshopEvolutionTask[]>([]);
+const evolutionError = ref("");
+let evolutionPollTimer: ReturnType<typeof setInterval> | null = null;
+let evolutionPollInFlight = false;
+
+const abilityFullName = computed(() => {
+  const info = packageInfo.value;
+  const namespace = typeof info?.namespace === "string" ? info.namespace : "";
+  const name = typeof info?.name === "string" ? info.name : "";
+  return namespace && name ? `${namespace}.${name}` : "";
+});
+
+const taskEvolutionTasks = computed(() => {
+  const ids = new Set(task.value?.evolutionTaskIds ?? []);
+  return evolutionTasks.value.filter((item) => ids.has(item.task_id));
+});
+
+/** 同能力但还没关联进本任务的 Evolution 任务：提供显式关联入口，绝不自动误认。 */
+const unlinkedEvolutionTasks = computed(() => {
+  const ids = new Set(task.value?.evolutionTaskIds ?? []);
+  return evolutionTasks.value.filter((item) => !ids.has(item.task_id));
+});
+
+function evolutionTaskSort(left: WorkshopEvolutionTask, right: WorkshopEvolutionTask): number {
+  return (
+    (right.created_at ?? "").localeCompare(left.created_at ?? "") ||
+    right.task_id.localeCompare(left.task_id)
+  );
+}
+
+const evolutionTaskRows = computed(() => [...taskEvolutionTasks.value].sort(evolutionTaskSort));
+const unlinkedEvolutionTaskRows = computed(() =>
+  [...unlinkedEvolutionTasks.value].sort(evolutionTaskSort),
+);
+
+const baseArtifactVersion = computed(() =>
+  typeof packageInfo.value?.version === "string" ? packageInfo.value.version : "",
+);
+
+const evolutionVersions = computed(() =>
+  buildEvolutionVersionRows(taskEvolutionTasks.value, baseArtifactVersion.value),
+);
+
+const selectedEvolutionVersion = computed(
+  () => task.value?.selectedTestVersion ?? baseArtifactVersion.value,
+);
+
+/** 每个版本仍有效的复测记录（version → run）：空跑/未归属/轮次丢失都不算。 */
+const evolutionRetests = computed(() => {
+  const snap = task.value ? snapshots.value[task.value.taskId] : null;
+  const rounds = snap?.testRounds ?? [];
+  const runs = snap?.evolutionTestRuns ?? [];
+  const map: Record<string, (typeof runs)[number]> = {};
+  for (const row of evolutionVersions.value) {
+    const run = validRetestForVersion(row.version, runs, rounds);
+    if (run) map[row.version] = run;
+  }
+  return map;
+});
+
+/** 已有有效复测的版本清单（给用例面板渲染徽标用）。 */
+const evolutionRetestedVersions = computed(() => Object.keys(evolutionRetests.value));
+
+async function loadEvolutionTasks(): Promise<void> {
+  if (evolutionPollInFlight || !task.value || !abilityFullName.value) return;
+  evolutionPollInFlight = true;
+  try {
+    // 过滤在服务端做（进化库是唯一事实源）；前端不再拉全量后本地筛。
+    evolutionTasks.value = await listWorkshopEvolutionTasks(abilityFullName.value);
+    evolutionError.value = "";
+    void maybeDiscoverEvolutionAssociations();
+  } catch (cause) {
+    evolutionError.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    evolutionPollInFlight = false;
+  }
+}
+
+const evolutionRunning = computed(() =>
+  taskEvolutionTasks.value.some((item) => !isTerminalEvolutionStatus(item.status)),
+);
+
+/* ── 终态提醒：最新一条进入终态的关联任务；用户可显式关掉（内存态，不落地）。 ── */
+
+const dismissedEvolutionNoticeId = ref("");
+
+const evolutionNotice = computed(() => {
+  const latest = evolutionTaskRows.value.find((item) => isTerminalEvolutionStatus(item.status));
+  if (!latest || latest.task_id === dismissedEvolutionNoticeId.value) return null;
+  const version =
+    (typeof latest.adopted_version === "string" && latest.adopted_version) ||
+    (typeof latest.result_version === "string" && latest.result_version) ||
+    "";
+  const selectable = isEvolvedVersionSelectable(latest);
+  return {
+    taskId: latest.task_id,
+    status: latest.status,
+    decision: latest.decision ?? "",
+    version,
+    selectable,
+    retested: version !== "" && evolutionRetests.value[version] !== undefined,
+  };
+});
+
+function dismissEvolutionNotice() {
+  const notice = evolutionNotice.value;
+  if (notice) dismissedEvolutionNoticeId.value = notice.taskId;
+}
+
+/* ── 旧任务归属发现：项目 + 基线版本 + 源会话用例正文三重证据齐备才自动关联。 ── */
+
+let associationAttemptSignature = "";
+
+function workshopCaseTexts(taskId: string): Set<string> {
+  const snap = snapshots.value[taskId];
+  const texts = new Set<string>();
+  for (const item of snap?.caseBook?.cases ?? []) {
+    if (item.content.trim()) texts.add(item.content.trim());
+  }
+  for (const round of snap?.testRounds ?? []) {
+    for (const item of round.cases) {
+      if (item.content.trim()) texts.add(item.content.trim());
+    }
+  }
+  return texts;
+}
+
+/** 源会话里是否存在以本任务用例正文开场用户消息的轮次。逐字匹配，不模糊。 */
+async function evolutionSourceHasCaseContent(
+  sessionIds: readonly string[],
+  caseTexts: ReadonlySet<string>,
+): Promise<boolean> {
+  if (sessionIds.length === 0 || caseTexts.size === 0) return false;
+  const wantedSessions = new Set(sessionIds);
+  let agents: Array<{ agent_id?: string; specification?: { agent_id?: string } }>;
+  try {
+    const list = await listProjectAgents(props.projectId);
+    agents = (list.agents ?? []) as Array<{
+      agent_id?: string;
+      specification?: { agent_id?: string };
+    }>;
+  } catch {
+    return false;
+  }
+  for (const agent of agents) {
+    // 线形以 specification.agent_id 为权威（与 testAgentExists 同一事实源）；
+    // 顶层 agent_id 只是防御性兼容。
+    const agentId =
+      (typeof agent.specification?.agent_id === "string" && agent.specification.agent_id) ||
+      (typeof agent.agent_id === "string" ? agent.agent_id : "");
+    if (!agentId) continue;
+    let turns: Awaited<ReturnType<typeof listAgentTurns>>;
+    try {
+      turns = await listAgentTurns(props.projectId, agentId, 100);
+    } catch {
+      continue;
+    }
+    const candidates = (turns.items ?? []).filter((turn) =>
+      wantedSessions.has((turn as { session_id?: string }).session_id ?? ""),
+    );
+    // 细节读取有界：一个会话的取证最多读 8 条候选轮次，超了也不 deepen。
+    for (const turn of candidates.slice(0, 8)) {
+      const turnId = (turn as { turn_id?: string }).turn_id ?? "";
+      if (!turnId) continue;
+      try {
+        const detail = await readAgentTurnDetail(props.projectId, agentId, turnId);
+        for (const text of caseTexts) {
+          if (turnNodesOpenWithInput(detail.nodes, text)) return true;
+        }
+      } catch {
+        // 单条读失败不消耗结论；其它候选继续。
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 扫描同能力未关联任务，三重证据（源项目一致 + 基线版本就是本任务产出版本 +
+ * 源会话轮次正文逐字命中本任务用例）齐备且唯一命中时才自动写关联。
+ * 任何一项不成立都留在「未关联」列表里等用户显式操作——宁可漏认，也不错认。
+ * 每个（任务 × 未关联集合）签名只扫一次，轮询不反复放大读取成本。
+ */
+async function maybeDiscoverEvolutionAssociations(): Promise<void> {
+  const current = task.value;
+  const ability = abilityFullName.value;
+  if (!current || !ability) return;
+  const unlinked = unlinkedEvolutionTasks.value.filter((item) =>
+    isTerminalEvolutionStatus(item.status),
+  );
+  if (unlinked.length === 0) return;
+  const signature = `${current.taskId}:${ability}:${unlinked
+    .map((item) => item.task_id)
+    .sort()
+    .join(",")}`;
+  if (signature === associationAttemptSignature) return;
+  const caseTexts = workshopCaseTexts(current.taskId);
+  if (caseTexts.size === 0) return;
+  const baseVersion = baseArtifactVersion.value;
+  const matches: string[] = [];
+  // 传输层失败不消耗一次性签名：签名防的是「稳定不命中」的反复取证成本，
+  // 暂时性读失败必须允许下一轮重试，否则一次网络抖动就永远漏认。
+  let scanIncomplete = false;
+  for (const candidate of unlinked) {
+    try {
+      const detail = await getEvolutionTask(candidate.task_id);
+      const sessions = evolutionSourceSessions(detail);
+      const projectMatches = sessions.some((item) => item.projectId === props.projectId);
+      const baseVersionMatches = baseVersion !== "" && evolutionBaseVersion(detail) === baseVersion;
+      if (!projectMatches || !baseVersionMatches) continue;
+      const contentMatches = await evolutionSourceHasCaseContent(
+        sessions.filter((item) => item.projectId === props.projectId).map((item) => item.sessionId),
+        caseTexts,
+      );
+      if (
+        canAutoAssociate({
+          projectMatches,
+          baseVersionMatches,
+          caseContentMatches: contentMatches,
+        })
+      ) {
+        matches.push(candidate.task_id);
+      }
+    } catch {
+      // 取证失败按不命中处理；任务仍留在未关联列表里。
+      scanIncomplete = true;
+    }
+  }
+  if (!scanIncomplete) associationAttemptSignature = signature;
+  // 任务可能已切换；只有仍停留在发起任务且唯一命中时才写关联。
+  if (matches.length === 1 && task.value?.taskId === current.taskId) {
+    const latest = taskIndex.value.tasks[current.taskId];
+    if (latest) {
+      const ids = new Set(latest.evolutionTaskIds ?? []);
+      if (!ids.has(matches[0]!)) {
+        ids.add(matches[0]!);
+        patchTaskRecord(current.taskId, { evolutionTaskIds: [...ids] });
+      }
+    }
+  }
+}
+
+/** 用户显式把一条未关联任务并入本任务——手动操作本身就是最权威的归属证据。 */
+function linkEvolutionTask(taskId: string) {
+  const current = task.value;
+  if (!current) return;
+  const ids = new Set(current.evolutionTaskIds ?? []);
+  if (ids.has(taskId)) return;
+  ids.add(taskId);
+  patchTaskRecord(current.taskId, { evolutionTaskIds: [...ids] });
+}
+
+function unlinkEvolutionTask(taskId: string) {
+  const current = task.value;
+  if (!current) return;
+  const ids = (current.evolutionTaskIds ?? []).filter((id) => id !== taskId);
+  patchTaskRecord(current.taskId, { evolutionTaskIds: ids });
+}
+
+function startEvolutionPolling() {
+  if (evolutionPollTimer !== null) return;
+  evolutionPollTimer = setInterval(() => void loadEvolutionTasks(), 4000);
+}
+
+function stopEvolutionPolling() {
+  if (evolutionPollTimer === null) return;
+  clearInterval(evolutionPollTimer);
+  evolutionPollTimer = null;
+}
+
+watch(
+  [workshopActive, () => connection.state, () => task.value?.taskId, abilityFullName],
+  ([active, state, taskId, ability], previous) => {
+    if (previous && previous[2] !== taskId) associationAttemptSignature = "";
+    if (active && state === "connected" && taskId && ability) {
+      void loadEvolutionTasks();
+      startEvolutionPolling();
+      return;
+    }
+    stopEvolutionPolling();
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(stopEvolutionPolling);
+
+/* ── 实际挂载版本（权威能力树）与选中目标的区分高亮 ── */
+
+const mountedVersionAuthority = ref<string | null>(null);
+/** 权威读面是否成功回答过；失败/未读时高亮隐藏而不是乱指。 */
+const mountedVersionKnown = ref(false);
+
+function artifactPackageFullName(): string {
+  const first = artifactMemberRecords()[0]?.member ?? "";
+  return first ? packageFullNameOfMember(first) : "";
+}
+
+/** 读权威挂载视图 + 包目录 digest，核验目标版本是否独占挂载。 */
+async function verifyMountedVersionAuthority(
+  target: AgentTarget,
+  targetVersion: string,
+  members?: Array<{ member: string; version: string }>,
+): Promise<ReturnType<typeof verifyMountedMembers>> {
+  const effective = members ?? artifactMemberRecords();
+  return (await readAuthorityState(target, effective)).verify(targetVersion);
+}
+
+/** 周期性/事件驱动地刷新「实际挂载的是哪个版本」；读失败按未知处理，不乱指。 */
+async function refreshMountedVersion(): Promise<void> {
+  const target = testTarget.value;
+  const ownerTaskId = task.value?.taskId ?? null;
+  if (!target || artifactMemberRecords().length === 0 || !artifactPackageFullName()) {
+    mountedVersionAuthority.value = null;
+    mountedVersionKnown.value = false;
+    return;
+  }
+  try {
+    // 目标版本对高亮无关（只看谁占着别名），传当前选中即可。
+    const result = await verifyMountedVersionAuthority(target, selectedEvolutionVersion.value);
+    if (task.value?.taskId !== ownerTaskId) return;
+    mountedVersionAuthority.value = result.mountedVersion;
+    mountedVersionKnown.value = true;
+  } catch {
+    if (task.value?.taskId !== ownerTaskId) return;
+    mountedVersionAuthority.value = null;
+    mountedVersionKnown.value = false;
+  }
+}
+
+let mountedPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function startMountedPolling() {
+  if (mountedPollTimer !== null) return;
+  void refreshMountedVersion();
+  // 权威树比进化列表贵：10 秒一拍，只在测试节点活跃时跑。
+  mountedPollTimer = setInterval(() => void refreshMountedVersion(), 10000);
+}
+
+function stopMountedPolling() {
+  if (mountedPollTimer === null) return;
+  clearInterval(mountedPollTimer);
+  mountedPollTimer = null;
+}
+
+watch(
+  () =>
+    [
+      task.value?.taskId ?? null,
+      viewNode.value,
+      testTarget.value?.agentId ?? null,
+      artifactPackageFullName(),
+    ] as const,
+  ([taskId, node, agentId]) => {
+    if (!taskId || node !== "testing" || !agentId) {
+      stopMountedPolling();
+      return;
+    }
+    startMountedPolling();
+  },
+  { immediate: true },
+);
+onBeforeUnmount(stopMountedPolling);
+
+function selectEvolutionVersion(version: string) {
+  if (!task.value || version === selectedEvolutionVersion.value) return;
+  // 挂载/复跑在飞时不允许改目标：选择只是意图，绝不隐式换挂（用户确认的行为契约）。
+  if (evolutionRerunBusy.value || testingBusy.value) return;
+  patchTaskRecord(task.value.taskId, { selectedTestVersion: version });
+}
+
+function openEvolutionTask(taskId: string) {
+  emit("openEvolutionCheck", { projectId: props.projectId, taskId });
+}
+
+/** 版本行的「本轮轨迹」：选中该轮第一条有轨迹的用例，右栏切到执行过程。 */
+function openEvolutionRetestRound(version: string) {
+  const run = evolutionRetests.value[version];
+  const snap = task.value ? snapshots.value[task.value.taskId] : null;
+  if (!run || !snap) return;
+  const round = snap.testRounds.find((item) => item.id === run.testRoundId);
+  const roundCase = round?.cases.find((item) => typeof item.turnId === "string" && item.turnId);
+  if (!roundCase) return;
+  const current =
+    cases.value.find((item) => item.id === roundCase.id) ??
+    cases.value.find((item) => item.turnId === roundCase.turnId);
+  if (current) {
+    selectedCaseId.value = current.id;
+    selectedArtifactId.value = "testing:trace";
+    artifactUserPicked.value = true;
+  }
+}
+
+function onEvolutionCreated(taskId: string) {
+  if (!task.value) return;
+  const ids = new Set(task.value.evolutionTaskIds ?? []);
+  ids.add(taskId);
+  patchTaskRecord(task.value.taskId, { evolutionTaskIds: [...ids] });
+  evolutionDialogOpen.value = false;
+  void loadEvolutionTasks();
+}
+
 /** 安装前检查当前构造草稿，安装后按回执定位已安装版本。 */
 const qualityTarget = computed(() => {
   if (task.value?.kind !== "skill") return null;
@@ -2999,7 +3814,7 @@ const nextEnabled = computed(() => {
   if (!task.value || readonlyView.value) return false;
   const key = viewNode.value;
   if (key === "requirements") return derived.value.spec.status !== "none";
-  if (key === "spec") return derived.value.spec.status === "valid" && !isUnsupportedSpecKind.value;
+  if (key === "spec") return derived.value.spec.status === "valid";
   if (key === "generation") return derived.value.validation.passed;
   if (key === "review") return !hitlWaiting.value;
   if (key === "testing") return testingComplete.value;
@@ -3259,6 +4074,7 @@ onMounted(async () => {
     writeDocument: writeWorkshopDocument,
   });
   loadLocalState();
+  await repairMissingCaseTurns();
   storeReady.value = true;
 });
 </script>
@@ -3445,7 +4261,7 @@ onMounted(async () => {
                   </p>
                   <template v-else-if="derived.spec.status === 'invalid'">
                     <p class="workshop-error" role="alert">
-                      {{ specError }}
+                      {{ t("workshop.spec.invalid", { error: derived.spec.error }) }}
                     </p>
                     <pre>{{ derived.spec.raw }}</pre>
                   </template>
@@ -3656,6 +4472,7 @@ onMounted(async () => {
                       </template>
                     </div>
                   </template>
+                  <pre v-else class="workshop-code">{{ derived.spec.raw }}</pre>
                 </template>
 
                 <template v-else-if="selectedArtifact?.kind === 'agent-template'">
@@ -3837,6 +4654,7 @@ onMounted(async () => {
                     :turn="traceDisplay.turn"
                     :detail="traceDisplay"
                     :agent-display-name="testTarget?.agentName"
+                    :default-expanded="true"
                   />
                   <p v-else class="workshop-muted">{{ t("workshop.testing.noTrace") }}</p>
                 </template>
@@ -3965,6 +4783,17 @@ onMounted(async () => {
               :env-ready="envReady"
               :env-mounts="envMounts"
               :prepare-env-busy="prepareEnvBusy"
+              :evolution-enabled="Boolean(evolutionTarget)"
+              :evolution-tasks="evolutionTaskRows"
+              :unlinked-evolution-tasks="unlinkedEvolutionTaskRows"
+              :evolution-versions="evolutionVersions"
+              :selected-evolution-version="selectedEvolutionVersion"
+              :mounted-evolution-version="mountedVersionAuthority ?? ''"
+              :retested-versions="evolutionRetestedVersions"
+              :evolution-running="evolutionRunning"
+              :evolution-rerun-busy="evolutionRerunBusy"
+              :evolution-notice="evolutionNotice"
+              :evolution-error="evolutionError"
               @toggle-collapse="toggleTestPanel"
               @update-height="testPanelHeightRem = $event"
               @update-case="updateCaseContent"
@@ -3974,6 +4803,13 @@ onMounted(async () => {
               @upload-cases="uploadCases"
               @run-tests="runTests"
               @prepare-env="prepareTestEnv"
+              @select-evolution-version="selectEvolutionVersion"
+              @open-evolution-task="openEvolutionTask"
+              @mount-rerun="mountSelectedVersionAndRerun"
+              @open-retest-round="openEvolutionRetestRound"
+              @link-evolution-task="linkEvolutionTask"
+              @unlink-evolution-task="unlinkEvolutionTask"
+              @dismiss-evolution-notice="dismissEvolutionNotice"
             />
           </div>
         </template>
@@ -4227,6 +5063,7 @@ onMounted(async () => {
       :ability-full-name="evolutionTarget"
       :test-turn-ids="ranTestTurnIds"
       :read-turn-detail="readTestTurnDetail"
+      @created="onEvolutionCreated"
       @close="evolutionDialogOpen = false"
     />
   </section>

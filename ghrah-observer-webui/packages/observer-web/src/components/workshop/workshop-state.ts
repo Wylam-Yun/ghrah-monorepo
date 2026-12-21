@@ -50,14 +50,13 @@ export interface DeriveWorkshopStateInput {
 
 export type SpecParseResult =
   | { status: "none" }
+  | { status: "invalid"; raw: string; error: string }
   | {
-      status: "invalid";
+      status: "valid";
       raw: string;
-      error: string;
-      missing: string[];
-      unsupportedKind?: string;
-    }
-  | { status: "valid"; raw: string; value: Record<string, unknown>; kind: WorkshopArtifactKind };
+      value: Record<string, unknown>;
+      kind: WorkshopArtifactKind | null;
+    };
 
 export interface ValidationCheck {
   name: string;
@@ -215,57 +214,22 @@ function specBlocks(text: string): string[] {
   return blocks;
 }
 
-function missingSpecFields(value: Record<string, unknown>): {
-  kind: WorkshopArtifactKind;
-  missing: string[];
-  unsupportedKind?: string;
-} {
-  const rawKind = typeof value.kind === "string" ? value.kind : "";
-  const knownKinds = new Set([
-    "skill",
-    "operation",
-    "agent_template",
-    "agent-template",
-    "template",
-  ]);
-  if (rawKind && !knownKinds.has(rawKind)) {
-    return {
-      kind: "skill",
-      missing: [rawKind],
-      unsupportedKind: rawKind,
-    };
+function specPreviewKind(value: Record<string, unknown>): WorkshopArtifactKind | null {
+  switch (value.kind) {
+    case "skill":
+    case "operation":
+      return value.kind;
+    case "agent_template":
+    case "agent-template":
+    case "template":
+      return "agent_template";
+    case undefined:
+      return value.metadata !== undefined && value.available_members !== undefined
+        ? "agent_template"
+        : null;
+    default:
+      return null;
   }
-  const isTemplate =
-    rawKind === "agent_template" ||
-    rawKind === "agent-template" ||
-    rawKind === "template" ||
-    (value.metadata !== undefined && value.available_members !== undefined);
-  if (isTemplate) {
-    const required = ["metadata", "model", "prompt", "context_policy", "available_members"];
-    return {
-      kind: "agent_template",
-      missing: required.filter((key) => value[key] === undefined || value[key] === null),
-    };
-  }
-  if (rawKind === "operation") {
-    const required = [
-      "kind",
-      "package",
-      "key",
-      "recipe",
-      "title",
-      "summary",
-      "tags",
-      "input",
-      "output",
-      "example",
-    ];
-    return { kind: "operation", missing: required.filter((key) => value[key] === undefined) };
-  }
-  const required = ["kind", "package", "key", "title", "description", "tags", "body"];
-  const missing = required.filter((key) => value[key] === undefined);
-  if (rawKind !== "skill") missing.unshift("kind");
-  return { kind: "skill", missing: [...new Set(missing)] };
 }
 
 /** Spec 页上给人看的一个字段（标签 + 值）。 */
@@ -357,7 +321,8 @@ export type SpecDocument =
       /** 输入输出例子，原样展示（JSON）。 */
       example: { input: string; output: string };
     }
-  | { view: "template"; kind: "agent_template"; title: string; model: TemplatePreviewModel };
+  | { view: "template"; kind: "agent_template"; title: string; model: TemplatePreviewModel }
+  | { view: "raw"; title: string };
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -385,8 +350,11 @@ export function specIdentity(spec: Record<string, unknown>): string {
 
 export function specDocument(
   spec: Record<string, unknown>,
-  kind: WorkshopArtifactKind,
+  kind: WorkshopArtifactKind | null,
 ): SpecDocument {
+  if (kind === null) {
+    return { view: "raw", title: text(spec.title) || text(asRecord(spec.metadata).title) };
+  }
   if (kind === "operation") {
     const example = (spec.example ?? {}) as Record<string, unknown>;
     const list = (value: unknown): string =>
@@ -499,28 +467,15 @@ export function parseGhrahSpecTexts(texts: readonly string[]): SpecParseResult {
   try {
     const value = JSON.parse(latest) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return { status: "invalid", raw: latest, error: "Spec must be a JSON object", missing: [] };
+      return { status: "invalid", raw: latest, error: "Spec must be a JSON object" };
     }
     const record = value as Record<string, unknown>;
-    const shape = missingSpecFields(record);
-    if (shape.missing.length > 0) {
-      return {
-        status: "invalid",
-        raw: latest,
-        error: shape.unsupportedKind
-          ? `Unsupported Spec kind: ${shape.unsupportedKind}`
-          : `Missing required fields: ${shape.missing.join(", ")}`,
-        missing: shape.missing,
-        ...(shape.unsupportedKind ? { unsupportedKind: shape.unsupportedKind } : {}),
-      };
-    }
-    return { status: "valid", raw: latest, value: record, kind: shape.kind };
+    return { status: "valid", raw: latest, value: record, kind: specPreviewKind(record) };
   } catch (error) {
     return {
       status: "invalid",
       raw: latest,
       error: error instanceof Error ? error.message : String(error),
-      missing: [],
     };
   }
 }
@@ -1145,4 +1100,69 @@ export function turnNodesOpenWithInput(nodes: readonly ActionNode[], input: stri
     }
   }
   return false;
+}
+
+/**
+ * 用最新测试轮次修复用例簿的轨迹归属。
+ *
+ * 页面可能在逐条用例运行中刷新或丢失内存状态，但 `testRounds` 已保存了当轮结果。
+ * 这里只在同一用例正文缺少 `turnId` 时回填，不覆盖用户编辑、不恢复已删除用例；
+ * 返回 null 表示无需写回，避免循环水合时反复推进 `caseBook.updatedAt`。
+ */
+export function reconcileCaseBookWithRound(input: {
+  cases: readonly WorkshopTestCase[];
+  suppressedContents: readonly string[];
+  round: StoredTestRound | null;
+}): WorkshopTestCase[] | null {
+  if (!input.round) return null;
+  const suppressed = new Set(input.suppressedContents.map(testCaseContentKey));
+  let changed = false;
+  const roundCases = input.round.cases
+    .map((raw) => coerceTestCase(raw, 0))
+    .filter((item): item is WorkshopTestCase => item !== null)
+    .filter((item) => !suppressed.has(testCaseContentKey(item.content)));
+  if (roundCases.length === 0) return null;
+
+  const cases = input.cases.map((item) => {
+    if (item.turnId || !item.content.trim()) return item;
+    const matched = roundCases.find(
+      (roundCase) => testCaseContentKey(roundCase.content) === testCaseContentKey(item.content),
+    );
+    if (!matched?.turnId) return item;
+    changed = true;
+    return { ...item, turnId: matched.turnId };
+  });
+  return changed ? cases : null;
+}
+
+/**
+ * 把最近轮次按 opener 正文逐字归属到缺失轨迹的用例。
+ *
+ * 只处理还没有 `turnId` 的用例，避免把历史轮次覆盖到后来手改过的正文；
+ * 同一 turn 只消费一次，防止完全相同的用例互相抢轨迹。
+ */
+export function attributeMissingCasesToTurns(input: {
+  cases: readonly WorkshopTestCase[];
+  turnDetails: ReadonlyArray<{ turnId: string; nodes: readonly ActionNode[] }>;
+}): WorkshopTestCase[] | null {
+  const pending = input.cases.filter((item) => !item.turnId && item.content.trim());
+  if (pending.length === 0 || input.turnDetails.length === 0) return null;
+  const consumed = new Set<string>();
+  const attributed = new Map<string, string>();
+  for (const item of pending) {
+    const matched = input.turnDetails.find(
+      (turn) =>
+        !consumed.has(turn.turnId) &&
+        !input.cases.some((entry) => entry.turnId === turn.turnId) &&
+        turnNodesOpenWithInput(turn.nodes, item.content),
+    );
+    if (!matched) continue;
+    consumed.add(matched.turnId);
+    attributed.set(item.id, matched.turnId);
+  }
+  if (attributed.size === 0) return null;
+  return input.cases.map((item) => {
+    const turnId = attributed.get(item.id);
+    return turnId ? { ...item, turnId } : item;
+  });
 }

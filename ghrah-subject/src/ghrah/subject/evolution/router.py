@@ -100,15 +100,19 @@ def create_router(
         limit: int = 50,
         cursor: str | None = None,
         status_filter: str | None = Query(None, alias="status"),
+        ability_full_name: str | None = None,
         view: str = "summary",
     ) -> Any:
         if view == "full":
-            return await _call(resolved.list_tasks)
+            if ability_full_name is None:
+                return await _call(resolved.list_tasks)
+            return await _call(resolved.list_tasks, ability_full_name=ability_full_name)
         return await _call(
             resolved.list_task_summaries,
             limit=limit,
             cursor=cursor,
             status=status_filter,
+            ability_full_name=ability_full_name,
         )
 
     @router.post("/tasks", status_code=status.HTTP_201_CREATED)

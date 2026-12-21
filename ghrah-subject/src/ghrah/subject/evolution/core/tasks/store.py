@@ -548,6 +548,7 @@ class TaskStore:
         limit: int = 50,
         cursor: tuple[str, str] | None = None,
         status: str | None = None,
+        ability_full_name: str | None = None,
     ) -> list[dict[str, Any]]:
         """一条聚合查询返回任务列表摘要；不反序列化阶段 payload。"""
         if limit < 1:
@@ -558,6 +559,9 @@ class TaskStore:
             self._check_status(status)
             clauses.append("t.status = ?")
             values.append(status)
+        if ability_full_name is not None:
+            clauses.append("json_extract(c.context_json, '$.ability.full_name') = ?")
+            values.append(ability_full_name)
         if cursor is not None:
             clauses.append("(t.created_at < ? or (t.created_at = ? and t.task_id < ?))")
             values.extend((cursor[0], cursor[0], cursor[1]))
@@ -572,6 +576,26 @@ class TaskStore:
             "(select count(*) from task_state st where st.task_id = t.task_id) as stage_count, "
             "(select json_extract(st.payload_json, '$.decision') from task_state st "
             " where st.task_id = t.task_id and st.stage = 'evaluation') as decision, "
+            "coalesce("
+            "(select json_extract(st.payload_json, '$.ability.new_version') "
+            " from task_state st where st.task_id = t.task_id and st.stage = 'aggregate'), "
+            "(select json_extract(st.payload_json, '$.candidate') from task_state st "
+            " where st.task_id = t.task_id and st.stage = 'evaluation')"
+            ") as candidate_version, "
+            "coalesce((select json_extract(st.payload_json, '$.summary.patches') "
+            " from task_state st where st.task_id = t.task_id and st.stage = 'synthesis'), 0) "
+            " as patch_count, "
+            "(select json_extract(st.payload_json, '$.adoption.version') from task_state st "
+            " where st.task_id = t.task_id and st.stage = 'evaluation') as adopted_version, "
+            "(select json_extract(st.payload_json, '$.verification.ok') from task_state st "
+            " where st.task_id = t.task_id and st.stage = 'evaluation') as verification_ok, "
+            "(select json_extract(st.payload_json, '$.summary') from task_state st "
+            " where st.task_id = t.task_id and st.stage = 'evaluation') as evaluation_json, "
+            "(select json_array_length(json_extract(st.payload_json, '$.cases')) "
+            " from task_state st where st.task_id = t.task_id and st.stage = 'evaluation') "
+            " as eval_cases, "
+            "(select json_group_object(st.stage, st.status) from task_state st "
+            " where st.task_id = t.task_id) as stage_statuses_json, "
             "coalesce(length(cast(c.context_json as blob)), 0) + "
             "coalesce((select sum(length(cast(st.payload_json as blob))) from task_state st "
             " where st.task_id = t.task_id), 0) as payload_bytes "
@@ -579,6 +603,16 @@ class TaskStore:
             f"{where} order by t.created_at desc, t.task_id desc limit ?",
             values,
         ).fetchall()
+
+        def parse_object(raw: Any) -> dict[str, Any]:
+            if not isinstance(raw, str) or not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+
         return [
             {
                 "task_id": str(row["task_id"]),
@@ -593,6 +627,15 @@ class TaskStore:
                 "subtask_count": int(row["subtask_count"]),
                 "stage_count": int(row["stage_count"]),
                 "decision": row["decision"],
+                "candidate_version": row["candidate_version"],
+                "patch_count": int(row["patch_count"] or 0),
+                "adopted_version": row["adopted_version"],
+                "verification_ok": (
+                    bool(row["verification_ok"]) if row["verification_ok"] is not None else None
+                ),
+                "evaluation_summary": parse_object(row["evaluation_json"]),
+                "eval_cases": int(row["eval_cases"] or 0),
+                "stage_statuses": parse_object(row["stage_statuses_json"]),
                 "payload_bytes": int(row["payload_bytes"]),
             }
             for row in rows

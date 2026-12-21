@@ -130,7 +130,7 @@ const AgentListStub = {
   </div>`,
 };
 
-type DashboardTab = { id: string; target: { checkId?: string } };
+type DashboardTab = { id: string; target: { checkId?: string; taskId?: string } };
 
 function project(id: string, name: string): ProjectInfoPayload {
   return {
@@ -180,15 +180,21 @@ function mountDashboard() {
         ProjectSettingsPanel: { template: "<div>settings panel</div>" },
         AgentsOverviewPanel: { template: "<div>agents panel</div>" },
         WorkshopPanel: {
-          emits: ["openQualityCheck"],
+          emits: ["openQualityCheck", "openEvolutionCheck"],
           template: `<div>
             <button id="open-check-one" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-one' })">check one</button>
             <button id="open-check-two" @click="$emit('openQualityCheck', { projectId: 'p1', checkId: 'check-two' })">check two</button>
+            <button id="open-evolution-one" @click="$emit('openEvolutionCheck', { projectId: 'p1', taskId: 'evo-one' })">evolution one</button>
+            <button id="open-evolution-two" @click="$emit('openEvolutionCheck', { projectId: 'p1', taskId: 'evo-two' })">evolution two</button>
           </div>`,
         },
         QualityPanel: {
           props: ["projectId", "requestedCheckId"],
           template: '<div class="quality-panel-stub">{{ projectId }}/{{ requestedCheckId }}</div>',
+        },
+        Evolution: {
+          props: ["initialTaskId", "embedded"],
+          template: '<div class="evolution-panel-stub">{{ initialTaskId }}</div>',
         },
       },
     },
@@ -328,6 +334,45 @@ describe("Dashboard workspace tabs", () => {
       wrapper.findAll(".workspace-tab").filter((tab) => tab.text().includes("Quality")),
     ).toHaveLength(1);
     expect(wrapper.get(".quality-panel-stub").text()).toBe("p1/check-two");
+  });
+
+  it("reuses a project evolution tab when opening another task report", async () => {
+    const wrapper = mountDashboard();
+
+    await wrapper.find("#open-workshop").trigger("click");
+    await wrapper.find("#open-evolution-one").trigger("click");
+    await nextTick();
+
+    const tabs = (wrapper.vm as unknown as { tabs: DashboardTab[] }).tabs;
+    const evolutionTab = tabs.find((tab) => tab.id === "evolution:p1");
+    expect(evolutionTab).toBeDefined();
+    expect(evolutionTab?.target.taskId).toBe("evo-one");
+    expect(
+      wrapper
+        .findAll(".workspace-tab")
+        .filter((tab) => tab.text().toLowerCase().includes("evolution")),
+    ).toHaveLength(1);
+    expect(wrapper.get(".evolution-panel-stub").text()).toBe("evo-one");
+
+    const workshopTab = wrapper
+      .findAll(".workspace-tab")
+      .find((tab) => tab.text().includes("Studio"));
+    expect(workshopTab).toBeDefined();
+    await workshopTab?.trigger("click");
+    await wrapper.find("#open-evolution-two").trigger("click");
+    await nextTick();
+
+    expect(
+      (wrapper.vm as unknown as { tabs: DashboardTab[] }).tabs.find(
+        (tab) => tab.id === "evolution:p1",
+      )?.target.taskId,
+    ).toBe("evo-two");
+    expect(
+      wrapper
+        .findAll(".workspace-tab")
+        .filter((tab) => tab.text().toLowerCase().includes("evolution")),
+    ).toHaveLength(1);
+    expect(wrapper.get(".evolution-panel-stub").text()).toBe("evo-two");
   });
 
   it("restores a complete chain target after switching projects", async () => {

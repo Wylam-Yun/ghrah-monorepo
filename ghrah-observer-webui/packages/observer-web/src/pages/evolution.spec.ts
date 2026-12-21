@@ -247,6 +247,20 @@ describe("Evolution page", () => {
     );
   });
 
+  function mockTaskListFetch(ids: string[]) {
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/evolution/tasks?limit=100")) {
+        return taskList(ids.map((id) => summaryFor(id)));
+      }
+      if (/\/tasks\/[^/]+\/view$/.test(url)) return viewResponse(input);
+      if (url.includes("/catalog/trajectories")) return response([]);
+      if (url.includes("/catalog/abilities")) return response([]);
+      if (url.endsWith("/api/v1/evolution/models")) return response([]);
+      return response({});
+    });
+  }
+
   it("loads live tasks and opens the task catalog", async () => {
     const wrapper = mount(Evolution);
     await vi.waitFor(() => expect(wrapper.text()).toContain("evo-test-1"));
@@ -587,6 +601,67 @@ describe("Evolution page", () => {
         ],
       });
     });
+  });
+
+  it("opens the initial task id instead of the first list row", async () => {
+    mockTaskListFetch(["evo-first", "evo-linked"]);
+    const wrapper = mount(Evolution, { props: { initialTaskId: "evo-linked" } });
+
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-linked");
+    });
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(([url]) =>
+          String(url).endsWith("/api/v1/evolution/tasks/evo-linked/view"),
+        ),
+    ).toBe(true);
+  });
+
+  it("follows a changed initial task id while the tab stays alive", async () => {
+    mockTaskListFetch(["evo-first", "evo-linked", "evo-next"]);
+    const wrapper = mount(Evolution, { props: { initialTaskId: "evo-linked" } });
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-linked");
+    });
+
+    await wrapper.setProps({ initialTaskId: "evo-next" });
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-next");
+    });
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(([url]) => String(url).endsWith("/api/v1/evolution/tasks/evo-next/view")),
+    ).toBe(true);
+  });
+
+  it("restores the same initial task when the report nonce changes", async () => {
+    mockTaskListFetch(["evo-first", "evo-linked", "evo-next"]);
+    const wrapper = mount(Evolution, { props: { initialTaskId: "evo-linked" } });
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-linked");
+    });
+    const linkedViewCalls = vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) =>
+        String(url).endsWith("/api/v1/evolution/tasks/evo-linked/view"),
+      );
+    await wrapper.setProps({ initialTaskId: "evo-next" });
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-next");
+    });
+    await wrapper.setProps({ initialTaskId: "evo-linked", initialTaskNonce: 1 });
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-linked");
+    });
+    const afterRepeat = vi
+      .mocked(fetch)
+      .mock.calls.filter(([url]) =>
+        String(url).endsWith("/api/v1/evolution/tasks/evo-linked/view"),
+      );
+    expect(afterRepeat.length).toBeGreaterThan(linkedViewCalls.length);
   });
 
   it("shows raw stage data instead of artifact previews", async () => {

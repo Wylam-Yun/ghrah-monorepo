@@ -68,7 +68,7 @@ type ProjectTab = {
     | "artifacts"
     | "quality"
     | "evolution";
-  target: { projectId: string; checkId?: string };
+  target: { projectId: string; checkId?: string; taskId?: string; taskNonce?: number };
   fallbackLabel: string;
 };
 type WorkspaceTab = RoomTab | AgentTab | ProjectTab;
@@ -264,7 +264,12 @@ onMounted(() => {
   if (props.initialEvolution) openEvolutionTab();
 });
 
-function openProjectView(view: { kind: ProjectViewKind; projectId: string; checkId?: string }) {
+function openProjectView(view: {
+  kind: ProjectViewKind;
+  projectId: string;
+  checkId?: string;
+  taskId?: string;
+}) {
   const id = `${view.kind}:${view.projectId}`;
   let tab = tabs.value.find((item) => item.id === id);
   if (!tab) {
@@ -277,7 +282,17 @@ function openProjectView(view: { kind: ProjectViewKind; projectId: string; check
     tabs.value.push(tab);
   }
   if (tab.kind === "quality" && view.checkId) tab.target.checkId = view.checkId;
+  if (tab.kind === "evolution" && view.taskId) {
+    tab.target.taskId = view.taskId;
+    // 每次显式点击都递增 nonce：报告 tab 已打开、甚至用户已在报告里翻到
+    // 别的任务时，重复点击同一任务也必须重新定位（taskId 不变时靠 nonce 触发）。
+    tab.target.taskNonce = (tab.target.taskNonce ?? 0) + 1;
+  }
   void activateTab(tab);
+}
+
+function openEvolutionCheck(target: { projectId: string; taskId: string }) {
+  openProjectView({ kind: "evolution", ...target });
 }
 
 function openQualityCheck(target: { projectId: string; checkId: string }) {
@@ -482,6 +497,7 @@ watch(
             :key="activeTab.id"
             :project-id="activeTab.target.projectId"
             @open-quality-check="openQualityCheck"
+            @open-evolution-check="openEvolutionCheck"
           />
           <AssemblyPanel
             v-else-if="activeTab?.kind === 'assembly'"
@@ -499,7 +515,13 @@ watch(
             :project-id="activeTab.target.projectId"
             :requested-check-id="activeTab.target.checkId"
           />
-          <Evolution v-else-if="activeTab?.kind === 'evolution'" :key="activeTab.id" embedded />
+          <Evolution
+            v-else-if="activeTab?.kind === 'evolution'"
+            :key="activeTab.id"
+            :initial-task-id="activeTab.target.taskId"
+            :initial-task-nonce="activeTab.target.taskNonce"
+            embedded
+          />
         </KeepAlive>
         <div v-if="!activeTab" class="workspace-empty">
           <div class="empty-mark">⌘</div>

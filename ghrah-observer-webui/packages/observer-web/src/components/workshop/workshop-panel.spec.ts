@@ -88,6 +88,10 @@ vi.mock("./workshop-api", () => ({
   publishPackageToHub: vi.fn(),
   readWorkshopDocuments: vi.fn(),
   writeWorkshopDocument: vi.fn(),
+  listWorkshopEvolutionTasks: vi.fn(),
+  getEvolutionTask: vi.fn(),
+  readAgentAbilityTree: vi.fn(),
+  readAbilityPackageDigests: vi.fn(),
   agentBundleExportPath: (id: string) => `/api/v1/ability-creator/export/agent-bundle/${id}`,
   packageExportPath: (ns: string, name: string, version: string) =>
     `/api/v1/ability-creator/export/package/${ns}/${name}/${version}`,
@@ -95,7 +99,18 @@ vi.mock("./workshop-api", () => ({
 
 import WorkshopPanel from "./workshop-panel.vue";
 // 仅类型/ mocks 引用：实现被上方 vi.mock 整体替换。
-import { readWorkshopDocuments, writeWorkshopDocument } from "./workshop-api";
+import {
+  listWorkshopEvolutionTasks,
+  getEvolutionTask,
+  readAgentAbilityTree,
+  readAbilityPackageDigests,
+  readWorkshopDocuments,
+  writeWorkshopDocument,
+  listProjectAgents,
+  listAgentTurns,
+  readAgentTurnDetail,
+  agentTemplatesApi,
+} from "./workshop-api";
 import {
   blankTaskSnapshots,
   createTaskRecord,
@@ -112,6 +127,17 @@ const PROJECT_ID = "p1";
 const BUILDER = { projectId: PROJECT_ID, agentId: "builder-1", agentName: "ability-builder" };
 const CHAIN = { ...BUILDER, sessionId: "s1", branchId: "b1" };
 
+/**
+ * 挂载过的面板实例登记：测试结束必须卸载。不卸载时实例的轮询/ watcher 还活着，
+ * 它们的迟到的异步写入会落进共享存储镜像，污染后续测试（实证：空用例测试里
+ * 出现了前一个测试自动同步进来的用例）。
+ */
+const liveWrappers: Array<{ unmount: () => void }> = [];
+
+afterEach(() => {
+  for (const wrapper of liveWrappers.splice(0)) wrapper.unmount();
+});
+
 beforeEach(() => {
   observerMock.ready.value = true;
   // 服务端存储镜像跨测试重置；默认服务端为空——挂载时水合会把
@@ -120,6 +146,24 @@ beforeEach(() => {
   const api = vi.mocked({ readWorkshopDocuments, writeWorkshopDocument });
   api.readWorkshopDocuments.mockReset().mockResolvedValue({ documents: {} });
   api.writeWorkshopDocument.mockReset().mockResolvedValue("2026-01-02T00:00:00Z");
+  vi.mocked(listWorkshopEvolutionTasks).mockReset().mockResolvedValue([]);
+  vi.mocked(getEvolutionTask)
+    .mockReset()
+    .mockResolvedValue({} as never);
+  // 权威读面默认「什么都没挂、目录为空」：核验必然失败——测试不关心挂载核验时
+  // 不应因缺 mock 读出 undefined 崩掉，而是按最保守结果走。
+  vi.mocked(readAgentAbilityTree)
+    .mockReset()
+    .mockResolvedValue({ abilities: [] } as never);
+  vi.mocked(readAbilityPackageDigests)
+    .mockReset()
+    .mockResolvedValue([] as never);
+  // 这些 API mock 一旦被某个测试改写就必须复位：跨测试泄漏会改变无关测试的
+  // 行为（实证：listProjectAgents 泄漏导致 testAgent 被误判已删除而清空）。
+  vi.mocked(listProjectAgents).mockReset();
+  vi.mocked(listAgentTurns).mockReset();
+  vi.mocked(readAgentTurnDetail).mockReset();
+  vi.mocked(agentTemplatesApi).mockReset();
 });
 
 /** 取当前任务记录；没有就是测试本身错了，直接炸。 */
@@ -290,6 +334,7 @@ async function mountPanel(
   observerMock.roomSend.mockResolvedValue({ success: true });
   observerMock.sendHitlResponse.mockResolvedValue(undefined);
   const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  liveWrappers.push(wrapper);
   await flushPromises();
   return wrapper;
 }
@@ -305,6 +350,7 @@ async function mountAtReview() {
   observerMock.roomSend.mockResolvedValue({ success: true });
   observerMock.sendHitlResponse.mockResolvedValue(undefined);
   const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+  liveWrappers.push(wrapper);
   await flushPromises();
   return wrapper;
 }
@@ -658,6 +704,7 @@ describe("WorkshopPanel 审阅页的安装按钮", () => {
     useActionChainsStore().setChain(CHAIN, installableChain() as never);
 
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
 
     expect(readCatalog).toHaveBeenCalledWith(BUILDER);
@@ -1449,12 +1496,22 @@ describe("WorkshopPanel Spec 页的文档式展示", () => {
     return wrapper;
   }
 
-  it("未知应用型 Spec 给出格式反馈，而不是误报 Skill 缺字段", async () => {
-    const wrapper = await mountAtSpec(specText('{"kind":"app"}'));
+  it("应用型 Spec 原样展示且可以确认", async () => {
+    const raw = '{"kind":"workbench-app-agent","title":"刀具工坊","app":{"entry":"index.html"}}';
+    const wrapper = await mountAtSpec(specText(raw));
     const pane = wrapper.find(".workshop-main-pane");
-    expect(pane.text()).toContain("This format (“app”) is not a supported formal artifact yet.");
-    expect(pane.text()).not.toContain("Missing required fields");
-    expect(footerPrimary(wrapper).attributes("disabled")).toBeDefined();
+    expect(pane.get("pre.workshop-code").text()).toBe(raw);
+    expect(pane.find('[role="alert"]').exists()).toBe(false);
+    expect(footerPrimary(wrapper).attributes("disabled")).toBeUndefined();
+
+    await footerPrimary(wrapper).trigger("click");
+    await flushPromises();
+    expect(observerMock.roomSend).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Number),
+      "确认 Spec",
+      [BUILDER.agentId],
+    );
   });
 
   it("Spec 按文档展示：标题、标识、渲染后的 Markdown 正文，不再出现 JSON", async () => {
@@ -1955,6 +2012,7 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     const current = makeTask("cur-1", {
       currentNode: "testing",
       furthestNode: "testing",
+      testAgent: { agentId: TESTAGENT.agentId, agentName: TESTAGENT.agentName },
       updatedAt: "2026-01-03T00:00:00Z",
     });
     const wrapper = await mountPanel({
@@ -2235,6 +2293,759 @@ describe("WorkshopPanel 环境测试页：准备环境（页面直挂）", () =>
     await flushPromises();
     expect(observerMock.memberUnmount).not.toHaveBeenCalled();
   });
+
+  /** 进化任务摘要行工厂：默认 done/adopt/验证通过/候选 0.1.1。 */
+  function evoSummary(taskId: string, overrides: Record<string, unknown> = {}) {
+    return {
+      task_id: taskId,
+      status: "done",
+      ability: { full_name: "demo.x", version: "0.1.0" },
+      created_at: "2026-01-04T00:00:00Z",
+      finished_at: "2026-01-04T00:10:00Z",
+      decision: "adopt",
+      candidate_version: "0.1.1",
+      adopted_version: "0.1.1",
+      result_version: "0.1.1",
+      verification_ok: true,
+      patch_count: 2,
+      eval_cases: 3,
+      evaluation_summary: { regression_count: 1, fixed_clusters: ["c1"], unfixed_clusters: [] },
+      ...overrides,
+    } as never;
+  }
+
+  const PKG_DIGESTS = [
+    { version: "0.1.0", digests: ["sha256:v010"] },
+    { version: "0.1.1", digests: ["sha256:v011"] },
+    { version: "0.1.2", digests: ["sha256:v012"] },
+  ];
+
+  function treeWithDigest(digest: string | null) {
+    return {
+      abilities: digest
+        ? [
+            {
+              alias: "x",
+              instance_id: "local-x-v-test",
+              version_digest: digest,
+              skills: [{ key: "hello-check" }],
+              operations: [{ key: "helper" }],
+            },
+          ]
+        : [],
+    } as never;
+  }
+
+  /** 测试节点挂载：已登记 testAgent、可选进化任务/选中版本/用例。 */
+  async function mountTestingWithEvolution(options: {
+    evolutionTaskIds?: string[];
+    selectedTestVersion?: string;
+    caseContents?: string[];
+    snapshots?: Record<string, unknown>;
+  }) {
+    const overrides: Partial<WorkshopTaskRecord> = {
+      currentNode: "testing",
+      furthestNode: "testing",
+      evolutionTaskIds: options.evolutionTaskIds ?? [],
+      updatedAt: "2026-01-03T00:00:00Z",
+      testAgent: { agentId: "test-1", agentName: "testagent" },
+    };
+    if (options.selectedTestVersion) overrides.selectedTestVersion = options.selectedTestVersion;
+    const current = makeTask("cur-1", overrides);
+    const snapshots =
+      options.snapshots ??
+      (options.caseContents
+        ? {
+            "cur-1": {
+              ...blankTaskSnapshots("cur-1"),
+              caseBook: {
+                cases: options.caseContents.map((content, index) => ({
+                  id: `case-${index}`,
+                  content,
+                  origin: "manual",
+                })),
+                suppressedContents: [],
+                updatedAt: "2026-01-03T00:00:00Z",
+              },
+            },
+          }
+        : undefined);
+    // testAgent 已登记在任务上：ensureTestAgent 的存在性检查走 listProjectAgents。
+    // 必须在挂载前就位——挂载触发的进化归属扫描只用首轮读到的证据，
+    // 迟到的 mock 会让扫描拿传输错误当结论。
+    vi.mocked(listProjectAgents).mockResolvedValue({
+      agents: [
+        { specification: { agent_id: "test-1", name: "testagent" } },
+        { specification: { agent_id: BUILDER.agentId, name: BUILDER.agentName } },
+      ],
+    } as never);
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: chainWithMemberRecords("0.1.0"),
+      ...(snapshots ? { snapshots } : {}),
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: "test-1", name: "testagent" },
+    ]);
+    qualityMock.connect.mockResolvedValue(undefined);
+    useConnectionStore().setConnected();
+    await flushPromises();
+    await flushPromises();
+    return wrapper;
+  }
+
+  /** 发送后轮次列表出现 opener 逐字命中用例正文的轮次。 */
+  async function mockCaseTurnAttribution(
+    turnId: string,
+    caseText: string,
+    status: "closed" | "open" = "closed",
+  ) {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockImplementation(
+      async (_projectId: string, agentId: string, limit = 50) => {
+        if (agentId === "test-1" && limit === 20) {
+          return {
+            agent_id: agentId,
+            items: [
+              {
+                turn_id: turnId,
+                status,
+                opened_at: "2026-01-04T00:11:00Z",
+                injections: 0,
+              },
+            ],
+          } as never;
+        }
+        return { agent_id: agentId, items: [] } as never;
+      },
+    );
+    vi.mocked(readAgentTurnDetail).mockImplementation(
+      async (_projectId: string, agentId: string, id: string) =>
+        ({
+          turn: {
+            turn_id: id,
+            status,
+            agent_id: agentId,
+            session_id: "sess-test",
+            branch_id: "br-test",
+          },
+          nodes: [
+            {
+              id: "turn-node-1",
+              parent_id: null,
+              agent_name: "testagent",
+              timestamp: "2026-01-04T00:11:01Z",
+              iteration: 1,
+              ability_names: [],
+              agent_state: {},
+              messages_delta: [
+                {
+                  role: "user",
+                  content_blocks: [{ type: "text", text: caseText }],
+                  metadata: {},
+                },
+              ],
+              messages_snapshot: null,
+              is_snapshot: false,
+              action_results: [],
+              metadata: {},
+              session_id: "sess-test",
+              created_on_branch_id: "br-test",
+              turn_id: id,
+            },
+          ],
+          stats: null,
+        }) as never,
+    );
+  }
+
+  it("任务行显示相位/候选/补丁/完成时间/评测摘要；失败与复核可见；报告精确跳转", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([
+      evoSummary("evo-running", {
+        status: "analyzing",
+        decision: null,
+        candidate_version: null,
+        adopted_version: null,
+        result_version: null,
+        verification_ok: null,
+        patch_count: null,
+        eval_cases: null,
+        evaluation_summary: null,
+        finished_at: null,
+      }),
+      evoSummary("evo-manual", {
+        decision: "manual_review",
+        created_at: "2026-01-03T00:00:00Z",
+      }),
+      evoSummary("evo-failed", {
+        status: "failed",
+        decision: "reject",
+        created_at: "2026-01-02T00:00:00Z",
+      }),
+      // 未关联的同能力任务：不进主列表，出现在未关联区。
+      evoSummary("evo-unlinked", {
+        created_at: "2026-01-01T00:00:00Z",
+        result_version: "9.9.9",
+        candidate_version: "9.9.9",
+        adopted_version: "9.9.9",
+      }),
+    ]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-running", "evo-manual", "evo-failed"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+
+    const rows = wrapper.findAll("[data-evolution-task-id]");
+    expect(rows.map((row) => row.attributes("data-evolution-task-id"))).toEqual([
+      "evo-running",
+      "evo-manual",
+      "evo-failed",
+    ]);
+    // 进行中状态映射到五相位文案（成员分析）。
+    expect(rows[0]!.text()).toContain("Analyzing members");
+    expect(rows[1]!.text()).toContain("Done");
+    expect(rows[1]!.text()).toContain("Manual review");
+    // 细节行：候选版本 / 补丁数 / 完成时间 / 评测摘要。
+    expect(rows[1]!.text()).toContain("Candidate");
+    expect(rows[1]!.text()).toContain("patches 2");
+    expect(rows[1]!.text()).toContain("eval 3 cases");
+    expect(rows[1]!.text()).toContain("regressions 1");
+    // 失败任务在主列表可见，但其版本不进可选版本行（版本行只收 done+adopt+验证通过）。
+    expect(rows[2]!.text()).toContain("Failed");
+    const versions = wrapper.findAll("[data-version]");
+    expect(versions.map((row) => row.attributes("data-version"))).toEqual(["0.1.0"]);
+    // 未关联任务不在主列表，出现在未关联区。
+    expect(wrapper.findAll("[data-evolution-unlinked-id]")).toHaveLength(1);
+    expect(
+      wrapper.findAll("[data-evolution-unlinked-id]")[0]!.attributes("data-evolution-unlinked-id"),
+    ).toBe("evo-unlinked");
+
+    await rows[1]!.find(".workshop-evolution-report").trigger("click");
+    expect(wrapper.emitted("openEvolutionCheck")).toEqual([
+      [{ projectId: PROJECT_ID, taskId: "evo-manual" }],
+    ]);
+  });
+
+  it("未关联任务可显式关联进本任务，关联后可再取消", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-old")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    expect(wrapper.findAll("[data-evolution-task-id]")).toHaveLength(0);
+    const unlinked = wrapper.find("[data-evolution-unlinked-id='evo-old']");
+    expect(unlinked.exists()).toBe(true);
+
+    await unlinked.find(".workshop-evolution-link").trigger("click");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual([
+      "evo-old",
+    ]);
+    expect(wrapper.findAll("[data-evolution-task-id]")).toHaveLength(1);
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-old']").exists()).toBe(false);
+    // 版本行出现（done+adopt+验证通过 → 可选）。
+    expect(wrapper.findAll("[data-version]").map((row) => row.attributes("data-version"))).toEqual([
+      "0.1.0",
+      "0.1.1",
+    ]);
+
+    await wrapper
+      .find("[data-evolution-task-id='evo-old'] .workshop-evolution-unlink")
+      .trigger("click");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual(
+      [],
+    );
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-old']").exists()).toBe(true);
+  });
+
+  it("多次进化的多个版本单选切换并持久化；选中本身不触发任何挂载/卸载", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([
+      evoSummary("evo-v2", {
+        candidate_version: "0.1.2",
+        adopted_version: "0.1.2",
+        result_version: "0.1.2",
+        created_at: "2026-01-05T00:00:00Z",
+      }),
+      evoSummary("evo-v1", { created_at: "2026-01-04T00:00:00Z" }),
+    ]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-v1", "evo-v2"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    const versions = wrapper.findAll("[data-version]");
+    // 原始版本在最前，进化版本按任务时间新→旧。
+    expect(versions.map((row) => row.attributes("data-version"))).toEqual([
+      "0.1.0",
+      "0.1.2",
+      "0.1.1",
+    ]);
+    observerMock.memberMount.mockClear();
+    observerMock.memberUnmount.mockClear();
+
+    const v11 = versions.find((row) => row.attributes("data-version") === "0.1.1")!;
+    await v11.find("input[type='radio']").trigger("change");
+    await flushPromises();
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.selectedTestVersion).toBe(
+      "0.1.1",
+    );
+    // 选择只是意图：绝不隐式换挂（用户确认的行为契约）。
+    expect(observerMock.memberMount).not.toHaveBeenCalled();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
+    // 未验证与已复测互斥：未跑过就是未验证。
+    expect(v11.text()).toContain("Installed · not verified");
+    expect(v11.text()).not.toContain("Installed · retested");
+  });
+
+  it("挂载并重跑：卸同包旧版→挂所选→权威核验只剩所选→按序重跑→记复测翻转徽标", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      let treeDigest: string | null = "sha256:v010";
+      vi.mocked(readAgentAbilityTree).mockImplementation(
+        async () => treeWithDigest(treeDigest) as never,
+      );
+      observerMock.memberMount.mockImplementation(async (_member: string, version: string) => {
+        // 热插拔生效后权威树即时反映（真实实例语义）；只有全部按 0.1.1 挂完才算切完。
+        if (version === "0.1.1") treeDigest = "sha256:v011";
+        return { status: "mounted" };
+      });
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      // 点击前：权威树还指着 0.1.0——原始版本行有「当前挂载」高亮，与选中目标区分。
+      const originalRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.0")!;
+      expect(originalRow.find("[data-mounted-chip]").exists()).toBe(true);
+      observerMock.memberMount.mockClear();
+      observerMock.memberUnmount.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      // 卸载的是权威树上同包旧版本的全部获授成员；挂载的是所选版本的全部产物成员。
+      expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.0");
+      expect(observerMock.memberUnmount).toHaveBeenCalledWith("demo.x.helper", "0.1.0");
+      expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.hello-check", "0.1.1");
+      expect(observerMock.memberMount).toHaveBeenCalledWith("demo.x.helper", "0.1.1");
+
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snaps = loadWorkshopSnapshots(localStorage, PROJECT_ID);
+      const snap = snaps["cur-1"]!;
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-rerun");
+      expect(snap.evolutionTestRuns).toHaveLength(1);
+      expect(snap.evolutionTestRuns[0]).toMatchObject({
+        evolutionTaskId: "evo-adopted",
+        version: "0.1.1",
+        testRoundId: snap.testRounds.at(-1)?.id,
+      });
+      // 任务级复测轮次索引同步落盘（刷新持久化）。
+      expect(
+        loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.postEvolutionTestRunIds,
+      ).toContain(snap.testRounds.at(-1)?.id);
+      // 徽标互斥翻转：已复测出现、未验证消失；挂载高亮移到 0.1.1。
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1")!;
+      expect(candidateRow.text()).toContain("Installed · retested");
+      expect(candidateRow.text()).not.toContain("Installed · not verified");
+      expect(candidateRow.find("[data-open-retest-round]").exists()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["send-failed", "turn-open"])("本轮未完成时保留未验证状态（%s）", async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      const caseText = "检查手表佩戴提醒";
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v011") as never);
+      await mockCaseTurnAttribution("new-turn", caseText, "open");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: {
+          "cur-1": {
+            ...blankTaskSnapshots("cur-1"),
+            testRounds: [
+              {
+                id: "old-round",
+                createdAt: "2026-01-03T00:00:00Z",
+                cases: [{ id: "case-1", content: caseText, turnId: "old-turn" }],
+              },
+            ],
+          },
+        },
+      });
+      if (outcome === "send-failed") {
+        observerMock.roomSend.mockResolvedValueOnce({ success: false, error: "send failed" });
+      }
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(123_000);
+      await flushPromises();
+
+      const snapshot = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snapshot.testRounds.at(-1)?.cases[0]?.turnId).toBe(
+        outcome === "turn-open" ? "new-turn" : "old-turn",
+      );
+      expect(snapshot.evolutionTestRuns).toEqual([]);
+      expect(wrapper.find('[data-version="0.1.1"]').text()).toContain("Installed · not verified");
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("挂载成员失败：报错、不开跑、不记复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      observerMock.memberMount.mockRejectedValue(new Error("agent_busy: target agent is busy"));
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      observerMock.roomSend.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+
+      expect(wrapper.text()).toContain("Some members failed to mount");
+      // 没核验通过绝不开跑：没有用例消息发出。
+      expect(observerMock.roomSend).not.toHaveBeenCalled();
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds).toHaveLength(0);
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("挂载后权威核验仍有冲突版本：报错、不开跑、不记复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 权威树始终停在旧版本（卸载没生效/并发换挂）：核验必须挡下开跑。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      await mockCaseTurnAttribution("turn-rerun", "检查手表佩戴提醒");
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        caseContents: ["检查手表佩戴提醒"],
+      });
+      observerMock.roomSend.mockClear();
+
+      await wrapper.find("[data-mount-rerun]").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+
+      expect(wrapper.text()).toContain("Post-mount verification failed");
+      expect(observerMock.roomSend).not.toHaveBeenCalled();
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds).toHaveLength(0);
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("空用例：不挂不跑并提示补充用例", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-adopted"],
+      selectedTestVersion: "0.1.1",
+      // 不用例：caseBook 为空。
+    });
+
+    observerMock.memberMount.mockClear();
+    observerMock.memberUnmount.mockClear();
+
+    await wrapper.find("[data-mount-rerun]").trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("No runnable test cases yet");
+    expect(observerMock.memberMount).not.toHaveBeenCalled();
+    expect(observerMock.memberUnmount).not.toHaveBeenCalled();
+    expect(
+      loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!.evolutionTestRuns,
+    ).toHaveLength(0);
+  });
+
+  it("通用入口复测归属：跑后权威核验通过才记录，版本行显示已复测", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 环境早已挂好 0.1.1：跑后核验看到的就是它。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v011") as never);
+      await mockCaseTurnAttribution("turn-evolution-case", "检查手表佩戴提醒");
+      const stored = {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [{ id: "case-0", content: "检查手表佩戴提醒", origin: "manual" }],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:00Z",
+          },
+          envMounts: [
+            {
+              member: "demo.x.hello-check",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+            {
+              member: "demo.x.helper",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+          ],
+          testRounds: [
+            {
+              id: "seed-round",
+              createdAt: "2026-01-04T00:10:40Z",
+              cases: [{ id: "case-0", content: "检查手表佩戴提醒" }],
+            },
+          ],
+        },
+      };
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: stored,
+      });
+      expect(wrapper.find(".workshop-env-ready").exists()).toBe(true);
+
+      await anyButton(wrapper, "Start testing").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-evolution-case");
+      expect(snap.evolutionTestRuns).toHaveLength(1);
+      expect(snap.evolutionTestRuns[0]).toMatchObject({
+        evolutionTaskId: "evo-adopted",
+        version: "0.1.1",
+        testRoundId: snap.testRounds.at(-1)?.id,
+      });
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1");
+      expect(candidateRow?.text()).toContain("Installed · retested");
+      // 旧轮次（seed-round）没有被误当成复测：只有一条记录且指向最新轮。
+      expect(snap.evolutionTestRuns[0]?.testRoundId).not.toBe("seed-round");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("通用入口复测归属：跑后核验不上（旧版仍占/读不到）则不记录", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+      vi.mocked(readAbilityPackageDigests).mockResolvedValue(PKG_DIGESTS as never);
+      // 权威树还是旧版本：可能是用户中途手工换挂/挂载从未生效。
+      vi.mocked(readAgentAbilityTree).mockResolvedValue(treeWithDigest("sha256:v010") as never);
+      await mockCaseTurnAttribution("turn-evolution-case", "检查手表佩戴提醒");
+      const stored = {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [{ id: "case-0", content: "检查手表佩戴提醒", origin: "manual" }],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:00Z",
+          },
+          envMounts: [
+            {
+              member: "demo.x.hello-check",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+            {
+              member: "demo.x.helper",
+              version: "0.1.1",
+              status: "mounted",
+              error: "",
+              at: "2026-01-04T00:10:30Z",
+              agentId: "test-1",
+            },
+          ],
+        },
+      };
+      const wrapper = await mountTestingWithEvolution({
+        evolutionTaskIds: ["evo-adopted"],
+        selectedTestVersion: "0.1.1",
+        snapshots: stored,
+      });
+
+      await anyButton(wrapper, "Start testing").trigger("click");
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(2100);
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+
+      const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+      // 用例照跑（通用入口行为不变），但复测归属被核验挡下：宁可不记也不错记。
+      expect(snap.testRounds.at(-1)?.cases[0]?.turnId).toBe("turn-evolution-case");
+      expect(snap.evolutionTestRuns).toHaveLength(0);
+      const candidateRow = wrapper
+        .findAll("[data-version]")
+        .find((row) => row.attributes("data-version") === "0.1.1");
+      expect(candidateRow?.text()).toContain("Installed · not verified");
+      expect(candidateRow?.text()).not.toContain("Installed · retested");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("终态提醒：可直达报告、可关闭；关闭后不再出现", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-adopted")]);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: ["evo-adopted"],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    const notice = wrapper.find("[data-evolution-notice]");
+    expect(notice.exists()).toBe(true);
+    expect(notice.text()).toContain("terminal");
+    // 报告直达。
+    await wrapper.find("[data-evolution-notice-report]").trigger("click");
+    expect(wrapper.emitted("openEvolutionCheck")).toEqual([
+      [{ projectId: PROJECT_ID, taskId: "evo-adopted" }],
+    ]);
+    // 可触发挂载并重跑的入口也在（selectable 且未复测）。
+    expect(wrapper.find("[data-evolution-notice-rerun]").exists()).toBe(true);
+
+    await wrapper.find(".workshop-evolution-notice-dismiss").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[data-evolution-notice]").exists()).toBe(false);
+  });
+
+  it("旧手表场景：项目+基线版本+用例正文三重证据齐备时自动关联旧任务", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-old-watch")]);
+    vi.mocked(getEvolutionTask).mockResolvedValue({
+      task_id: "evo-old-watch",
+      ability: { full_name: "demo.x", version: "0.1.0" },
+      pool: { refs: [{ project_id: PROJECT_ID, session_id: "sess-old", traj_id: "t-1" }] },
+    } as never);
+    // 源会话里旧测试 Agent 的轮次 opener 与本任务用例正文逐字一致。
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    vi.mocked(listAgentTurns).mockImplementation(
+      async (_projectId: string, agentId: string, limit = 50) => {
+        if (limit === 100) {
+          return {
+            agent_id: agentId,
+            items: [
+              {
+                turn_id: "turn-old-1",
+                status: "closed",
+                opened_at: "2026-01-02T00:00:00Z",
+                injections: 0,
+                session_id: "sess-old",
+              },
+            ],
+          } as never;
+        }
+        return { agent_id: agentId, items: [] } as never;
+      },
+    );
+    vi.mocked(readAgentTurnDetail).mockImplementation(
+      async (_projectId: string, agentId: string, id: string) =>
+        ({
+          turn: { turn_id: id, status: "closed", agent_id: agentId },
+          nodes: [
+            {
+              id: "n-1",
+              parent_id: null,
+              agent_name: "old-test-agent",
+              timestamp: "2026-01-02T00:00:01Z",
+              iteration: 1,
+              ability_names: [],
+              agent_state: {},
+              messages_delta: [
+                {
+                  role: "user",
+                  content_blocks: [{ type: "text", text: "检查手表佩戴提醒" }],
+                  metadata: {},
+                },
+              ],
+              messages_snapshot: null,
+              is_snapshot: false,
+              action_results: [],
+              metadata: {},
+              session_id: "sess-old",
+              created_on_branch_id: "br-old",
+              turn_id: id,
+            },
+          ],
+          stats: null,
+        }) as never,
+    );
+    await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds).toEqual([
+      "evo-old-watch",
+    ]);
+  });
+
+  it("旧手表场景：基线版本不符不自动关联（留手动入口）", async () => {
+    vi.mocked(listWorkshopEvolutionTasks).mockResolvedValue([evoSummary("evo-other")]);
+    // 基线版本是 0.9.0，不是本任务产出的 0.1.0：证据不齐，绝不错认。
+    vi.mocked(getEvolutionTask).mockResolvedValue({
+      task_id: "evo-other",
+      ability: { full_name: "demo.x", version: "0.9.0" },
+      pool: { refs: [{ project_id: PROJECT_ID, session_id: "sess-old", traj_id: "t-1" }] },
+    } as never);
+    const wrapper = await mountTestingWithEvolution({
+      evolutionTaskIds: [],
+      caseContents: ["检查手表佩戴提醒"],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(
+      loadWorkshopTasks(localStorage, PROJECT_ID).tasks["cur-1"]?.evolutionTaskIds ?? [],
+    ).toEqual([]);
+    // 仍躺在未关联区，等用户显式关联。
+    expect(wrapper.find("[data-evolution-unlinked-id='evo-other']").exists()).toBe(true);
+  });
 });
 
 describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => {
@@ -2255,6 +3066,37 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
       },
       nodes: [],
       stats: null,
+    };
+  }
+
+  function userTurnDetail(turnId: string, input: string) {
+    return {
+      ...turnDetail(turnId),
+      nodes: [
+        {
+          id: `node-${turnId}`,
+          parent_id: null,
+          agent_name: TESTAGENT.agentName,
+          timestamp: "2026-01-03T00:00:00Z",
+          iteration: 1,
+          ability_names: [],
+          agent_state: {},
+          messages_delta: [
+            {
+              role: "user",
+              content_blocks: [{ type: "text", text: input }],
+              metadata: {},
+            },
+          ],
+          messages_snapshot: null,
+          is_snapshot: false,
+          action_results: [],
+          metadata: {},
+          session_id: "sess-1",
+          created_on_branch_id: "br-1",
+          turn_id: turnId,
+        },
+      ],
     };
   }
 
@@ -2322,6 +3164,68 @@ describe("WorkshopPanel 环境测试页：右栏实时 testagent 窗口", () => 
     await flushPromises();
     expect(wrapper.find(".turn-card-stub").exists()).toBe(false);
     expect(wrapper.text()).toContain("no turns yet");
+  });
+
+  it("刷新后按最近轮次 opener 补齐缺失轨迹，不重发用例", async () => {
+    const { listAgentTurns, readAgentTurnDetail } = await import("./workshop-api");
+    const list = vi.mocked(listAgentTurns);
+    const detail = vi.mocked(readAgentTurnDetail);
+    const turns = [
+      { turn_id: "turn-3", status: "completed", injections: 0 },
+      { turn_id: "turn-2", status: "completed", injections: 0 },
+      { turn_id: "turn-1", status: "completed", injections: 0 },
+    ];
+    list.mockResolvedValue({ agent_id: TESTAGENT.agentId, items: turns } as never);
+    detail.mockImplementation(async (_p: string, _a: string, turnId: string) => {
+      const opener =
+        turnId === "turn-1"
+          ? "用例一"
+          : turnId === "turn-2"
+            ? "用例二"
+            : turnId === "turn-3"
+              ? "用例三"
+              : "";
+      return userTurnDetail(turnId, opener) as never;
+    });
+
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+      snapshots: {
+        "cur-1": {
+          ...blankTaskSnapshots("cur-1"),
+          caseBook: {
+            cases: [
+              { id: "c1", content: "用例一", turnId: "turn-1" },
+              { id: "c2", content: "用例二" },
+              { id: "c3", content: "用例三" },
+            ],
+            suppressedContents: [],
+            updatedAt: "2026-01-03T00:00:01Z",
+          },
+        },
+      },
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+
+    expect(observerMock.roomSend).not.toHaveBeenCalled();
+    expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
+    const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
+      "turn-1",
+      "turn-2",
+      "turn-3",
+    ]);
   });
 
   it("轮询间隔重复触发：非终态轮次会刷新详情", async () => {
@@ -2858,6 +3762,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     observerMock.roomSend.mockResolvedValue({ success: true });
     observerMock.sendHitlResponse.mockResolvedValue(undefined);
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     return wrapper;
   }
@@ -2890,6 +3795,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     ] as never);
     observerMock.roomSend.mockResolvedValue({ success: true });
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     // 模板标题是「中餐烹饪助手」，但记录里存了用户确认过的「我的私厨」——以水合为准。
     expect((nameInput(wrapper).element as HTMLInputElement).value).toBe("我的私厨");
@@ -2950,6 +3856,7 @@ describe("WorkshopPanel 模板链路：名字预填与保存即确认", () => {
     } as never);
     observerMock.roomSend.mockResolvedValue({ success: true });
     const wrapper = mount(WorkshopPanel, { props: { projectId: PROJECT_ID } });
+    liveWrappers.push(wrapper);
     await flushPromises();
     const stub = wrapper.find(".turn-card-stub");
     expect(stub.exists()).toBe(true);
@@ -3247,6 +4154,60 @@ describe("WorkshopPanel 环境测试页：用例切换器", () => {
     await flushPromises();
     return wrapper;
   }
+
+  it("最近轮次回填用例簿中缺失的 turnId，显示三条可查看轨迹", async () => {
+    const current = makeTask("cur-1", {
+      currentNode: "testing",
+      furthestNode: "testing",
+      updatedAt: "2026-01-03T00:00:00Z",
+    });
+    const stored = {
+      "cur-1": {
+        ...blankTaskSnapshots("cur-1"),
+        caseBook: {
+          cases: [
+            { id: "c1", content: "用例一", turnId: "turn-1" },
+            { id: "c2", content: "用例二" },
+            { id: "c3", content: "用例三" },
+          ],
+          suppressedContents: [],
+          updatedAt: "2026-01-03T00:00:01Z",
+        },
+        testRounds: [
+          {
+            id: "r1",
+            createdAt: "2026-01-03T00:00:02Z",
+            cases: [
+              { id: "c1", content: "用例一", turnId: "turn-1" },
+              { id: "c2", content: "用例二", turnId: "turn-2" },
+              { id: "c3", content: "用例三", turnId: "turn-3" },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = await mountPanel({
+      tasks: [current],
+      currentTaskId: "cur-1",
+      chain: installableChain(),
+      snapshots: stored,
+    });
+    useAgentsStore().replaceProjectAgents(PROJECT_ID, [
+      { project_id: PROJECT_ID, agent_id: BUILDER.agentId, name: BUILDER.agentName },
+      { project_id: PROJECT_ID, agent_id: TESTAGENT.agentId, name: TESTAGENT.agentName },
+    ]);
+    await flushPromises();
+
+    const boxes = wrapper.findAll(".workshop-case");
+    expect(boxes).toHaveLength(3);
+    expect(wrapper.findAll(".workshop-case-view-run")).toHaveLength(3);
+    const snap = loadWorkshopSnapshots(localStorage, PROJECT_ID)["cur-1"]!;
+    expect(snap.caseBook?.cases.map((item) => item.turnId)).toEqual([
+      "turn-1",
+      "turn-2",
+      "turn-3",
+    ]);
+  });
 
   function navButtons(wrapper: ReturnType<typeof mount>) {
     const nav = wrapper.find(".workshop-trace-nav");

@@ -126,6 +126,95 @@ def test_task_view_bundle_and_summary(tmp_path: Path) -> None:
     assert listed["next_cursor"] is None
 
 
+def test_task_summaries_filter_by_ability_and_include_evolution_fields(tmp_path: Path) -> None:
+    from ghrah.subject.evolution.service import EvolutionConfig, EvolutionService
+
+    with TaskStore(tmp_path / "evolution.db") as store:
+        store.create_task(
+            TaskRecord(
+                task_id="task-1",
+                status="done",
+                created_at="2026-11-26T00:00:03+00:00",
+                started_at="2026-11-26T00:00:03+00:00",
+                finished_at="2026-11-26T00:00:04+00:00",
+                result_version="0.1.1",
+            ),
+            _context("task-1"),
+        )
+        store.record_stage(
+            "task-1",
+            "synthesis",
+            {"summary": {"members": 1, "patches": 2}},
+        )
+        store.record_stage(
+            "task-1",
+            "aggregate",
+            {"ability": {"base_version": "0.1.0", "new_version": "0.1.1"}},
+        )
+        store.record_stage(
+            "task-1",
+            "evaluation",
+            {
+                "decision": "adopt",
+                "adoption": {"version": "0.1.1"},
+                "verification": {"ok": True},
+                "summary": {"regression_count": 0, "fixed_clusters": ["c1"]},
+                "cases": [{"case_id": "c1"}],
+            },
+        )
+        store.create_task(
+            TaskRecord(
+                task_id="task-2",
+                status="done",
+                created_at="2026-11-26T00:00:02+00:00",
+            ),
+            {
+                **_context("task-2"),
+                "ability": {"full_name": "other.ability", "version": "0.1.0"},
+            },
+        )
+        store.create_task(
+            TaskRecord(
+                task_id="task-3",
+                status="done",
+                created_at="2026-11-26T00:00:01+00:00",
+            ),
+            _context("task-3"),
+        )
+        filtered = store.list_task_summaries(limit=10, ability_full_name="ghrah.core")
+        assert [item["task_id"] for item in filtered] == ["task-1", "task-3"]
+        summary = filtered[0]
+        assert summary["candidate_version"] == "0.1.1"
+        assert summary["patch_count"] == 2
+        assert summary["adopted_version"] == "0.1.1"
+        assert summary["verification_ok"] is True
+        assert summary["evaluation_summary"] == {
+            "regression_count": 0,
+            "fixed_clusters": ["c1"],
+        }
+        assert summary["eval_cases"] == 1
+        assert summary["stage_statuses"] == {
+            "synthesis": "succeeded",
+            "aggregate": "succeeded",
+            "evaluation": "succeeded",
+        }
+
+    service = EvolutionService(EvolutionConfig(root=tmp_path))
+    first = service.list_task_summaries(limit=1, ability_full_name="ghrah.core")
+    assert [item["task_id"] for item in first["items"]] == ["task-1"]
+    assert first["items"][0]["candidate_version"] == "0.1.1"
+    assert first["next_cursor"] is not None
+    second = service.list_task_summaries(
+        limit=1,
+        cursor=first["next_cursor"],
+        ability_full_name="ghrah.core",
+    )
+    assert [item["task_id"] for item in second["items"]] == ["task-3"]
+    assert second["next_cursor"] is None
+    full = service.list_tasks(ability_full_name="ghrah.core")
+    assert [item["task_id"] for item in full] == ["task-1", "task-3"]
+
+
 def test_task_store_subtasks(tmp_path: Path) -> None:
     with TaskStore(tmp_path / "evolution.db") as store:
         store.create_task(_task(), _context())

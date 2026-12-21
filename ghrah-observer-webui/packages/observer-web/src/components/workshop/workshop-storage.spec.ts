@@ -210,6 +210,45 @@ describe("workshop task storage", () => {
     });
   });
 
+  it("进化关联使用 canonical 字段，旧 evolutionTestVersion 读取兼容且不双写", () => {
+    resetWorkshopStoreState(PROJECT);
+    storage.setItem(
+      workshopTaskIndexStorageKey(PROJECT),
+      JSON.stringify({
+        version: 2,
+        currentTaskId: "t-legacy",
+        currentTaskAt: "2026-01-01T00:00:00Z",
+        tasks: {
+          "t-legacy": {
+            ...newTask("t-legacy"),
+            evolutionTaskIds: ["evo-1"],
+            evolutionTestVersion: "0.1.1",
+          },
+        },
+      }),
+    );
+    const loaded = loadWorkshopTasks(storage, PROJECT).tasks["t-legacy"]!;
+    expect(loaded.selectedTestVersion).toBe("0.1.1");
+    expect(loaded).not.toHaveProperty("evolutionTestVersion");
+
+    saveWorkshopTasks(storage, PROJECT, {
+      version: 2,
+      currentTaskId: "t-legacy",
+      currentTaskAt: "2026-01-01T00:00:00Z",
+      tasks: {
+        "t-legacy": {
+          ...loaded,
+          selectedTestVersion: "0.1.2",
+          postEvolutionTestRunIds: ["round-1"],
+        },
+      },
+    });
+    const raw = storage.getItem(workshopTaskIndexStorageKey(PROJECT)) ?? "";
+    expect(raw).toContain('"selectedTestVersion":"0.1.2"');
+    expect(raw).toContain('"postEvolutionTestRunIds":["round-1"]');
+    expect(raw).not.toContain("evolutionTestVersion");
+  });
+
   it("renameTask：起草 Spec 后记下标题；空标题不抹掉已有的名字", () => {
     const named = renameTask(newTask("t1"), "  安装点击验证  ");
     expect(named.title).toBe("安装点击验证");
@@ -235,6 +274,7 @@ describe("workshop snapshot storage", () => {
         testRounds: [],
         caseBook: null,
         envMounts: [],
+        evolutionTestRuns: [],
         delivery: null,
       },
       t2: {
@@ -247,6 +287,7 @@ describe("workshop snapshot storage", () => {
         testRounds: [],
         caseBook: null,
         envMounts: [],
+        evolutionTestRuns: [],
         delivery: null,
       },
     };
@@ -255,6 +296,37 @@ describe("workshop snapshot storage", () => {
     expect(loaded.t1?.specVersions).toHaveLength(1);
     expect(loaded.t2?.installReceipts).toEqual([{ full_name: "demo.x", version: "0.1.0" }]);
     expect(storage.getItem(workshopSnapshotsStorageKey(PROJECT))).not.toBeNull();
+  });
+
+  it("旧 evolutionTestRuns 快照读取兼容，坏记录被跳过", () => {
+    const storage = memoryStorage();
+    resetWorkshopStoreState(PROJECT);
+    storage.setItem(
+      workshopSnapshotsStorageKey(PROJECT),
+      JSON.stringify({
+        "t-1": {
+          ...blankTaskSnapshots("t-1"),
+          evolutionTestRuns: [
+            {
+              evolutionTaskId: "evo-1",
+              version: "0.1.1",
+              testRoundId: "round-1",
+              at: "2026-01-01T00:00:00Z",
+            },
+            { evolutionTaskId: 123 },
+          ],
+        },
+      }),
+    );
+    const snaps = loadWorkshopSnapshots(storage, PROJECT);
+    expect(snaps["t-1"]?.evolutionTestRuns).toEqual([
+      {
+        evolutionTaskId: "evo-1",
+        version: "0.1.1",
+        testRoundId: "round-1",
+        at: "2026-01-01T00:00:00Z",
+      },
+    ]);
   });
 });
 /* ══════════════════════════════════════════════════════════════════
@@ -630,6 +702,14 @@ describe("workshop store server sync", () => {
             cases: [],
           },
         ],
+        evolutionTestRuns: [
+          {
+            evolutionTaskId: "evo-server",
+            version: "0.1.1",
+            testRoundId: "server-round",
+            at: "2026-01-01T00:00:02Z",
+          },
+        ],
         caseBook: {
           cases: [],
           suppressedContents: [],
@@ -663,6 +743,14 @@ describe("workshop store server sync", () => {
             id: "local-round",
             createdAt: "2026-01-02T00:00:01Z",
             cases: [],
+          },
+        ],
+        evolutionTestRuns: [
+          {
+            evolutionTaskId: "evo-local",
+            version: "0.1.2",
+            testRoundId: "local-round",
+            at: "2026-01-02T00:00:02Z",
           },
         ],
         caseBook: {
@@ -709,6 +797,10 @@ describe("workshop store server sync", () => {
       const merged = (documents.snapshots.payload as Record<string, typeof serverSnap>).t1;
       expect(merged.specVersions.map((item) => item.id)).toEqual(["server-spec", "local-spec"]);
       expect(merged.testRounds.map((item) => item.id)).toEqual(["server-round", "local-round"]);
+      expect(merged.evolutionTestRuns.map((item) => item.evolutionTaskId).sort()).toEqual([
+        "evo-local",
+        "evo-server",
+      ]);
       expect(merged.caseBook?.updatedAt).toBe("2026-01-02T00:00:03Z");
       expect(merged.envMounts).toHaveLength(1);
       expect(merged.envMounts[0]?.version).toBe("0.1.2");

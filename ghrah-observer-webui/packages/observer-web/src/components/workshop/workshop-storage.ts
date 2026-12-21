@@ -27,6 +27,12 @@ export interface WorkshopTaskRecord {
   deliveryFinished: boolean;
   packageDownloaded: boolean;
   qualityCheckId?: string;
+  /** 本任务发起或显式关联的 Evolution 任务；报告本体仍以 Evolution DB 为准。 */
+  evolutionTaskIds?: string[];
+  /** 用户选择挂到测试 Agent 的目标版本；未选择时用产物原始版本。 */
+  selectedTestVersion?: string | null;
+  /** 该任务在进化版本上完成复测的测试轮次 id；版本/任务映射仍以快照 evolutionTestRuns 为准。 */
+  postEvolutionTestRunIds?: string[];
   invalidateAfterNodeId: string | null;
   /** 记录列表里显示的名字：Spec 的标题；还没起草 Spec 时为空。 */
   title: string;
@@ -99,6 +105,13 @@ export interface WorkshopEnvMount {
   agentId?: string;
 }
 
+export interface WorkshopEvolutionTestRun {
+  evolutionTaskId: string;
+  version: string;
+  testRoundId: string;
+  at: string;
+}
+
 export interface WorkshopTaskSnapshots {
   taskId: string;
   specVersions: WorkshopSpecSnapshot[];
@@ -110,6 +123,8 @@ export interface WorkshopTaskSnapshots {
   caseBook: WorkshopTestCaseBook | null;
   /** 环境准备的挂载回执（按 member 去重，最新一条覆盖同成员旧记录）。 */
   envMounts: WorkshopEnvMount[];
+  /** 用户选定的 Evolution 版本被挂载并复测后的验证记录。 */
+  evolutionTestRuns: WorkshopEvolutionTestRun[];
   delivery: Record<string, unknown> | null;
 }
 
@@ -172,6 +187,26 @@ function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null
     deliveryFinished: row.deliveryFinished === true,
     packageDownloaded: row.packageDownloaded === true,
     ...(typeof row.qualityCheckId === "string" ? { qualityCheckId: row.qualityCheckId } : {}),
+    ...(Array.isArray(row.evolutionTaskIds)
+      ? {
+          evolutionTaskIds: row.evolutionTaskIds.filter(
+            (id): id is string => typeof id === "string",
+          ),
+        }
+      : {}),
+    // 读兼容：旧记录把选中的测试版本写在 evolutionTestVersion；新写入只落 canonical 字段。
+    ...(typeof row.selectedTestVersion === "string"
+      ? { selectedTestVersion: row.selectedTestVersion }
+      : typeof row.evolutionTestVersion === "string"
+        ? { selectedTestVersion: row.evolutionTestVersion }
+        : {}),
+    ...(Array.isArray(row.postEvolutionTestRunIds)
+      ? {
+          postEvolutionTestRunIds: row.postEvolutionTestRunIds.filter(
+            (id): id is string => typeof id === "string",
+          ),
+        }
+      : {}),
     invalidateAfterNodeId:
       typeof row.invalidateAfterNodeId === "string" ? row.invalidateAfterNodeId : null,
     // v2 之前没有这个字段；旧记录没有名字是正常的，不编造。
@@ -228,8 +263,33 @@ export function blankTaskSnapshots(taskId: string): WorkshopTaskSnapshots {
     testRounds: [],
     caseBook: null,
     envMounts: [],
+    evolutionTestRuns: [],
     delivery: null,
   };
+}
+
+/** 读兼容：历史记录里的 evolutionTestRuns 沿用同一形状，逐项校验后再使用。 */
+function parseEvolutionTestRuns(value: unknown): WorkshopEvolutionTestRun[] {
+  if (!Array.isArray(value)) return [];
+  const out: WorkshopEvolutionTestRun[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    if (
+      typeof row.evolutionTaskId === "string" &&
+      typeof row.version === "string" &&
+      typeof row.testRoundId === "string" &&
+      typeof row.at === "string"
+    ) {
+      out.push({
+        evolutionTaskId: row.evolutionTaskId,
+        version: row.version,
+        testRoundId: row.testRoundId,
+        at: row.at,
+      });
+    }
+  }
+  return out;
 }
 
 function parseSnapshots(value: unknown): WorkshopSnapshotMap {
@@ -263,6 +323,7 @@ function parseSnapshots(value: unknown): WorkshopSnapshotMap {
           ? (row.caseBook as WorkshopTestCaseBook)
           : null,
       envMounts: Array.isArray(row.envMounts) ? (row.envMounts as WorkshopEnvMount[]) : [],
+      evolutionTestRuns: parseEvolutionTestRuns(row.evolutionTestRuns),
       delivery:
         row.delivery && typeof row.delivery === "object" && !Array.isArray(row.delivery)
           ? (row.delivery as Record<string, unknown>)
@@ -681,6 +742,12 @@ function mergeSnapshots(
       ),
       caseBook: mergeCaseBooks(serverSnap.caseBook, localSnap.caseBook, preferLocal),
       envMounts: mergeEnvMounts(serverSnap.envMounts, localSnap.envMounts, preferLocal),
+      evolutionTestRuns: mergeUniqueByKey(
+        serverSnap.evolutionTestRuns,
+        localSnap.evolutionTestRuns,
+        (item) => `${item.evolutionTaskId}:${item.testRoundId}`,
+        (item) => item.at,
+      ),
       delivery: preferLocal
         ? (localSnap.delivery ?? serverSnap.delivery)
         : (serverSnap.delivery ?? localSnap.delivery),

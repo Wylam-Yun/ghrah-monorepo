@@ -20,13 +20,16 @@ class _FakeService:
     def __init__(self, root: Path) -> None:
         self.config = EvolutionConfig(root=root)
         self.created: dict[str, Any] | None = None
+        self.listed: dict[str, Any] | None = None
+        self.summarized: dict[str, Any] | None = None
 
     def create(self, **kwargs: Any) -> dict[str, Any]:
         self.created = dict(kwargs)
         self.created.update(task_id="t1", status="created")
         return self.created
 
-    def list_tasks(self) -> list[dict[str, Any]]:
+    def list_tasks(self, *, ability_full_name: str | None = None) -> list[dict[str, Any]]:
+        self.listed = {"ability_full_name": ability_full_name}
         return [{"task_id": "t1", "status": "created"}]
 
     def get(self, task_id: str) -> dict[str, Any]:
@@ -50,7 +53,14 @@ class _FakeService:
         limit: int = 50,
         cursor: str | None = None,
         status: str | None = None,
+        ability_full_name: str | None = None,
     ) -> dict[str, Any]:
+        self.summarized = {
+            "limit": limit,
+            "cursor": cursor,
+            "status": status,
+            "ability_full_name": ability_full_name,
+        }
         return {
             "items": [{"task_id": "t1", "status": "created"}],
             "next_cursor": None,
@@ -145,9 +155,31 @@ def test_router_contract(tmp_path: Path) -> None:
     assert summary.status_code == 200
     assert summary.json()["items"][0]["task_id"] == "t1"
     assert summary.json()["next_cursor"] is None
+    filtered = client.get(
+        "/api/v1/evolution/tasks",
+        params={
+            "limit": 10,
+            "cursor": "c1",
+            "status": "done",
+            "ability_full_name": "local.watch_research",
+        },
+    )
+    assert filtered.status_code == 200
+    assert service.summarized == {
+        "limit": 10,
+        "cursor": "c1",
+        "status": "done",
+        "ability_full_name": "local.watch_research",
+    }
     full = client.get("/api/v1/evolution/tasks", params={"view": "full"})
     assert full.status_code == 200
     assert full.json() == [{"task_id": "t1", "status": "created"}]
+    full_filtered = client.get(
+        "/api/v1/evolution/tasks",
+        params={"view": "full", "ability_full_name": "local.watch_research"},
+    )
+    assert full_filtered.status_code == 200
+    assert service.listed == {"ability_full_name": "local.watch_research"}
     view = client.get("/api/v1/evolution/tasks/t1/view")
     assert view.status_code == 200
     assert view.headers["etag"] == '"sha256:demo"'
