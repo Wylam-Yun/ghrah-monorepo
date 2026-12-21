@@ -90,7 +90,7 @@ members:
         path: skills/workbench-app-agent/assets/template/agent_template.json
         media_type: application/json
         size: 1651
-        digest: sha256:b9fb3750d70b417e4056b022743cb0eea58a169d98a70ce98eac4af5ce34f699
+        digest: sha256:102fd0186ac6ad39e3d21510c4836aca88396ced58b19ef79afa5d293e2d4a5a
       template-index:
         path: skills/workbench-app-agent/assets/template/index.html
         media_type: application/octet-stream
