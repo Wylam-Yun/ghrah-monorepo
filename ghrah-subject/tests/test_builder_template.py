@@ -58,6 +58,8 @@ async def test_seed_creates_builder_template(service: AgentTemplateService) -> N
         "ghrah.fs.search_files",
         "ghrah.fs.write_file",
     } <= members
+    assert "`search_tools` 只列「可见但尚未绑定」的成员" in config.prompt.system_prompt
+    assert "返回空表示没有待绑定成员" in config.prompt.system_prompt
 
 
 async def test_seed_is_idempotent(service: AgentTemplateService) -> None:
