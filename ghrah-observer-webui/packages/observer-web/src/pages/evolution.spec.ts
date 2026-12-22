@@ -4,11 +4,14 @@
 
 // @vitest-environment happy-dom
 
-import { mount } from "@vue/test-utils";
+import { enableAutoUnmount, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
 
 import Evolution from "./evolution.vue";
+
+enableAutoUnmount(afterEach);
 
 const TASK_SUMMARY = {
   task_id: "evo-test-1",
@@ -151,6 +154,15 @@ const VIEW = {
   etag: '"sha256:demo"',
 };
 
+function setDocumentHidden(hidden: boolean): void {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+async function flushMicrotasks(rounds = 16): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) await Promise.resolve();
+}
+
 function response(body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
@@ -245,6 +257,13 @@ describe("Evolution page", () => {
         return response({});
       }),
     );
+    setDocumentHidden(false);
+  });
+
+  afterEach(() => {
+    setDocumentHidden(false);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   function mockTaskListFetch(ids: string[]) {
@@ -662,6 +681,182 @@ describe("Evolution page", () => {
         String(url).endsWith("/api/v1/evolution/tasks/evo-linked/view"),
       );
     expect(afterRepeat.length).toBeGreaterThan(linkedViewCalls.length);
+  });
+
+  it("切换任务后，先发出详情请求的迟到结果不覆盖新任务", async () => {
+    function deferredResponse() {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((resolvePromise) => {
+        resolve = resolvePromise;
+      });
+      return { promise, resolve };
+    }
+    const viewDeferreds = new Map<string, ReturnType<typeof deferredResponse>>();
+    vi.stubGlobal("EventSource", undefined);
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/evolution/tasks?limit=100")) {
+        return taskList([summaryFor("evo-first", "running"), summaryFor("evo-second", "running")]);
+      }
+      const match = url.match(/\/tasks\/([^/]+)\/view$/);
+      if (match) {
+        const taskId = decodeURIComponent(match[1]!);
+        const item = deferredResponse();
+        viewDeferreds.set(taskId, item);
+        return item.promise;
+      }
+      return response({});
+    });
+
+    const wrapper = mount(Evolution);
+    await vi.waitFor(() => {
+      expect(viewDeferreds.has("evo-first")).toBe(true);
+    });
+    await wrapper
+      .findAll(".task-item")
+      .find((item) => item.text().includes("evo-second"))!
+      .trigger("click");
+    await vi.waitFor(() => {
+      expect(viewDeferreds.has("evo-second")).toBe(true);
+    });
+
+    viewDeferreds.get("evo-first")?.resolve(response(viewFor("evo-first", "failed")));
+    await flushMicrotasks();
+    expect(wrapper.get(".task-item.selected").text()).toContain("evo-second");
+    expect(wrapper.get(".task-item.selected").text()).toContain("Running");
+
+    viewDeferreds.get("evo-second")?.resolve(response(viewFor("evo-second", "done")));
+    await flushMicrotasks();
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("Done");
+    });
+  });
+
+  it("浏览器隐藏时暂停 fallback 轮询；恢复时只补 list/view 各一轮再按原节拍恢复", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", undefined);
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/evolution/tasks?limit=100")) {
+        return taskList([summaryFor("evo-running", "running")]);
+      }
+      if (/\/tasks\/[^/]+\/view$/.test(url)) {
+        return response(viewFor("evo-running", "running"));
+      }
+      return response({});
+    });
+
+    mount(Evolution);
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    const baselineCalls = vi.mocked(fetch).mock.calls.length;
+    expect(baselineCalls).toBeGreaterThan(0);
+
+    setDocumentHidden(true);
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(baselineCalls);
+
+    setDocumentHidden(false);
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    expect(vi.mocked(fetch).mock.calls.length - baselineCalls).toBe(2);
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(([url]) =>
+          String(url).endsWith("/api/v1/evolution/tasks/evo-running/view"),
+        ),
+    ).toBe(true);
+
+    const afterResume = vi.mocked(fetch).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    await flushMicrotasks();
+    // 恢复后是正常的一拍一次 view，而不是补打隐藏期间的三拍。
+    expect(vi.mocked(fetch).mock.calls.length - afterResume).toBe(1);
+  });
+
+  it("浏览器隐藏时关闭进化 SSE；恢复时补读后重连，隐藏中的迟到事件不再发详情请求", async () => {
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+      readonly url: string;
+      closed = false;
+      onmessage: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        FakeEventSource.instances.push(this);
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/evolution/tasks?limit=100")) {
+        return taskList([summaryFor("evo-running", "running")]);
+      }
+      if (/\/tasks\/[^/]+\/view$/.test(url)) {
+        return response(viewFor("evo-running", "running"));
+      }
+      return response({});
+    });
+
+    mount(Evolution);
+    await flushMicrotasks();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const first = FakeEventSource.instances[0]!;
+    expect(first.url).toContain("/api/v1/evolution/tasks/evo-running/events");
+    const baselineCalls = vi.mocked(fetch).mock.calls.length;
+
+    setDocumentHidden(true);
+    await nextTick();
+    expect(first.closed).toBe(true);
+    first.onmessage?.();
+    await flushMicrotasks();
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(baselineCalls);
+
+    setDocumentHidden(false);
+    await nextTick();
+    await flushMicrotasks();
+    expect(vi.mocked(fetch).mock.calls.length - baselineCalls).toBe(2);
+    expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it("恢复可见时若原选中任务已消失，改选现存任务并写入补读详情", async () => {
+    let items = [summaryFor("evo-old", "done")];
+    vi.stubGlobal("EventSource", undefined);
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/evolution/tasks?limit=100")) return taskList(items);
+      const match = url.match(/\/tasks\/([^/]+)\/view$/);
+      if (match) {
+        const taskId = decodeURIComponent(match[1]!);
+        return response(viewFor(taskId, taskId === "evo-new" ? "failed" : "done"));
+      }
+      return response({});
+    });
+
+    const wrapper = mount(Evolution);
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-old");
+    });
+    const baselineCalls = vi.mocked(fetch).mock.calls.length;
+
+    setDocumentHidden(true);
+    await nextTick();
+    items = [summaryFor("evo-new", "done")];
+    setDocumentHidden(false);
+    await nextTick();
+    await flushMicrotasks();
+
+    await vi.waitFor(() => {
+      expect(wrapper.get(".task-item.selected").text()).toContain("evo-new");
+      expect(wrapper.get(".task-item.selected").text()).toContain("Failed");
+    });
+    expect(vi.mocked(fetch).mock.calls.length - baselineCalls).toBe(2);
   });
 
   it("shows raw stage data instead of artifact previews", async () => {

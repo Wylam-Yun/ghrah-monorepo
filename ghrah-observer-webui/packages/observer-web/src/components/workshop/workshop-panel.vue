@@ -18,7 +18,7 @@ import {
   type AgentTarget,
 } from "@ghrah/observer-core";
 import type { ActionNode, RoomInfoPayload, TurnDetailView } from "@ghrah/protocol";
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ChatPanel from "@/components/chat/chat-panel.vue";
 import TemplatePreview from "./template-preview.vue";
@@ -61,6 +61,7 @@ import {
 } from "./workshop-artifacts";
 import { useObserver } from "@/composables/useObserver";
 import { useMarkdown } from "@/composables/useMarkdown";
+import { useComponentActive, useDocumentHidden } from "@/composables/useUiActive";
 import {
   agentBundleExportPath,
   agentTemplatesApi,
@@ -101,6 +102,7 @@ import {
   verifyMountedMembers,
   type AbilityTreeEntryLike,
 } from "./workshop-evolution";
+import { turnDetailCacheKey, writeLruCache } from "./workshop-turn-cache";
 import {
   WORKSHOP_NODE_KEYS,
   type WorkshopArtifactKind,
@@ -164,9 +166,12 @@ const rooms = useRoomsStore();
 const sessions = useSessionsStore();
 const branches = useBranchesStore();
 const actionChains = useActionChainsStore();
-const workshopActive = ref(true);
-onActivated(() => (workshopActive.value = true));
-onDeactivated(() => (workshopActive.value = false));
+const storeReady = ref(false);
+const componentActive = useComponentActive();
+const documentHidden = useDocumentHidden();
+const workshopActive = computed(
+  () => componentActive.value && !documentHidden.value && storeReady.value,
+);
 const transcript = useTranscriptStore();
 const hitl = useHitlStore();
 // Spec 正文按 Markdown 渲染，和聊天消息用同一个渲染器（已禁原始 HTML、限制链接协议）。
@@ -255,8 +260,21 @@ const suppressedCaseContents = ref<Set<string>>(new Set());
 const testingBusy = ref(false);
 const testingError = ref("");
 const skipWarning = ref(false);
-const turnDetails = ref<Record<string, TurnDetailView>>({});
+const TURN_DETAIL_CACHE_LIMIT = 20;
+const turnDetails = ref<ReadonlyMap<string, TurnDetailView>>(new Map());
 const selectedCaseId = ref("");
+const selectedTurnOverride = ref<{ caseId: string; turnId: string } | null>(null);
+
+function cacheTurnDetail(target: AgentTarget, turnId: string, detail: TurnDetailView): void {
+  const key = turnDetailCacheKey(target.projectId, target.agentId, turnId);
+  turnDetails.value = writeLruCache(turnDetails.value, key, detail, TURN_DETAIL_CACHE_LIMIT);
+}
+
+function cachedTurnDetail(target: AgentTarget, turnId: string): TurnDetailView | null {
+  return (
+    turnDetails.value.get(turnDetailCacheKey(target.projectId, target.agentId, turnId)) ?? null
+  );
+}
 
 /** 当前任务最近一轮存过的用例快照；没有就是 null。 */
 const lastTestRoundId = computed(() => {
@@ -383,13 +401,6 @@ function storage(): Storage {
 
 /** 服务端写穿失败的事实：非空时面板顶部出 banner（不阻断操作，下次写成功自动消失）。 */
 const storeSyncError = computed(() => workshopStoreSyncErrors[props.projectId] ?? "");
-
-/**
- * 水合落定（不论成功还是降级）才放行交互 UI：水合途中用户若已开始新任务，
- * 写入会落在 localStorage，而水合合并窗口已经读过它——合并后即删键，
- * 那一笔就丢了。窗口虽然只有几十毫秒，但门必须是真的门。
- */
-const storeReady = ref(false);
 
 /** 当前项目下所有工坊任务（做过的每个能力一条），`task` 指向其中「当前在做」的那个。 */
 const taskIndex = ref<WorkshopTaskIndex>({
@@ -1114,6 +1125,7 @@ function resetTaskEditingState() {
   selectedArtifactId.value = "";
   artifactUserPicked.value = false;
   selectedCaseId.value = "";
+  selectedTurnOverride.value = null;
   resetChatTargetsToBuilder();
 }
 
@@ -1980,6 +1992,7 @@ watch(
 
 function onSelectTestCase(id: string) {
   selectedCaseId.value = id;
+  selectedTurnOverride.value = null;
   // 点击已运行用例同时把中间切到执行轨迹；未运行用例不抢轨迹窗口。
   const item = cases.value.find((entry) => entry.id === id);
   if (item?.turnId) {
@@ -2227,6 +2240,7 @@ function addCase() {
   };
   cases.value.push(added);
   selectedCaseId.value = added.id;
+  selectedTurnOverride.value = null;
 }
 
 function removeCase(id: string) {
@@ -2234,7 +2248,10 @@ function removeCase(id: string) {
   const key = removed ? testCaseContentKey(removed.sourceContent ?? removed.content) : "";
   if (key) suppressedCaseContents.value = new Set([...suppressedCaseContents.value, key]);
   cases.value = cases.value.filter((item) => item.id !== id);
-  if (selectedCaseId.value === id) selectedCaseId.value = "";
+  if (selectedCaseId.value === id) {
+    selectedCaseId.value = "";
+    selectedTurnOverride.value = null;
+  }
 }
 
 async function uploadCases(event: Event) {
@@ -2283,6 +2300,8 @@ async function uploadCases(event: Event) {
 const CASE_SYNC_INTERVAL_MS = 3000;
 let caseSyncTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 let caseSyncInFlight = false;
+let caseSyncQueued = false;
+let caseSyncGeneration = 0;
 /** 终态 turn 的用例内容不可再变，缓存起来避免每次轮询都重读 detail。 */
 const caseTurnCache = new Map<string, WorkshopTestCase[]>();
 let caseSyncTargetKey = "";
@@ -2290,16 +2309,20 @@ let caseSyncTargetKey = "";
 function stopCaseSync() {
   if (caseSyncTimer) globalThis.clearInterval(caseSyncTimer);
   caseSyncTimer = null;
+  caseSyncQueued = false;
+  caseSyncGeneration += 1;
 }
 
-async function syncCasesFromBuilderTurns() {
-  if (caseSyncInFlight || task.value?.currentNode !== "testing") return;
+async function syncCasesFromBuilderTurnsOnce() {
+  if (!workshopActive.value || task.value?.currentNode !== "testing") {
+    return;
+  }
   const target = builder.value;
   const taskId = task.value?.taskId ?? null;
   if (!target || !taskId) return;
   // 新任务 session 还没就位时不能按全量构造链扫：那会把上一任务的用例抢进当前任务。
   if (taskSessionPending(task.value)) return;
-  caseSyncInFlight = true;
+  const generation = caseSyncGeneration;
   try {
     const sessionId = task.value?.sessionId ?? null;
     const list = sessionId
@@ -2308,8 +2331,13 @@ async function syncCasesFromBuilderTurns() {
     const turns = [...(list?.items ?? [])].sort(
       (a, b) => Date.parse(a.opened_at) - Date.parse(b.opened_at),
     );
+    const turnIdsInWindow = new Set(turns.map((turn) => turn.turn_id));
+    for (const turnId of caseTurnCache.keys()) {
+      if (!turnIdsInWindow.has(turnId)) caseTurnCache.delete(turnId);
+    }
     const texts: string[] = [];
     for (const turn of turns) {
+      if (generation !== caseSyncGeneration || !workshopActive.value) return;
       let casesForTurn = caseTurnCache.get(turn.turn_id);
       if (!casesForTurn) {
         const detail = await readAgentTurnDetail(props.projectId, target.agentId, turn.turn_id);
@@ -2319,7 +2347,14 @@ async function syncCasesFromBuilderTurns() {
       texts.push(...casesForTurn.map((item) => item.content));
     }
     // 写入前重新确认任务/对象没有切换；异步返回晚到时绝不能串任务。
-    if (task.value?.taskId !== taskId || builder.value?.agentId !== target.agentId) return;
+    if (
+      generation !== caseSyncGeneration ||
+      !workshopActive.value ||
+      task.value?.taskId !== taskId ||
+      builder.value?.agentId !== target.agentId
+    ) {
+      return;
+    }
     const merged = mergeSyncedTestCases({
       current: cases.value,
       synced: texts.map((content) => ({ id: "", content })),
@@ -2328,27 +2363,43 @@ async function syncCasesFromBuilderTurns() {
     if (merged.added.length > 0) cases.value = merged.cases;
   } catch {
     // 自动同步失败不打断环境测试页；下一轮轮询会重试。
+  }
+}
+
+/** 用例同步串行化；运行期间到来的 tick/恢复合并成一次尾随补读。 */
+async function syncCasesFromBuilderTurns() {
+  if (!workshopActive.value || task.value?.currentNode !== "testing") return;
+  if (caseSyncInFlight) {
+    caseSyncQueued = true;
+    return;
+  }
+  caseSyncInFlight = true;
+  try {
+    do {
+      caseSyncQueued = false;
+      await syncCasesFromBuilderTurnsOnce();
+    } while (caseSyncQueued && workshopActive.value);
   } finally {
     caseSyncInFlight = false;
   }
 }
 
 watch(
-  () =>
-    [
-      task.value?.currentNode ?? "",
-      builder.value?.agentId ?? "",
-      task.value?.taskId ?? "",
-      task.value?.sessionId ?? "",
-    ] as const,
-  ([node, agentId, taskId, sessionId]) => {
+  [
+    workshopActive,
+    () => task.value?.currentNode ?? "",
+    () => builder.value?.agentId ?? "",
+    () => task.value?.taskId ?? "",
+    () => task.value?.sessionId ?? "",
+  ] as const,
+  ([active, node, agentId, taskId, sessionId]) => {
     const key = `${taskId}:${agentId}:${sessionId}`;
     if (key !== caseSyncTargetKey) {
       caseSyncTargetKey = key;
       caseTurnCache.clear();
     }
     stopCaseSync();
-    if (node !== "testing" || !agentId || !taskId) return;
+    if (!active || node !== "testing" || !agentId || !taskId) return;
     void syncCasesFromBuilderTurns();
     caseSyncTimer = globalThis.setInterval(
       () => void syncCasesFromBuilderTurns(),
@@ -2513,8 +2564,9 @@ async function runOneCase(
   item.turnId = attributedTurnId;
   try {
     if (task.value?.taskId === ownerTaskId) {
-      turnDetails.value = { ...turnDetails.value, [item.id]: detail };
+      cacheTurnDetail(target, attributedTurnId, detail);
       selectedCaseId.value = item.id;
+      selectedTurnOverride.value = null;
       // 归属成功后把中间切到执行轨迹：用户跑完测试不该还停在其它对象上看不到结果。
       selectedArtifactId.value = "testing:trace";
       artifactUserPicked.value = true;
@@ -2948,9 +3000,18 @@ async function repairMissingCaseTurns() {
  * 右栏要显示的那一轮。跑的时候存进 `turnDetails`；刷新页面后用例恢复了、详情却没了，
  * 所以缓存里没有而这条用例又跑过时，按 `turnId` 重新拉一次。
  */
-const selectedTurnDetail = computed(() =>
-  selectedCaseId.value ? (turnDetails.value[selectedCaseId.value] ?? null) : null,
-);
+const selectedTurnId = computed(() => {
+  const item = selectedCase.value;
+  if (!item?.turnId) return null;
+  const override = selectedTurnOverride.value;
+  return override?.caseId === item.id ? override.turnId : item.turnId;
+});
+
+const selectedTurnDetail = computed(() => {
+  const target = testTarget.value;
+  const turnId = selectedTurnId.value;
+  return target && turnId ? cachedTurnDetail(target, turnId) : null;
+});
 
 /**
  * 右栏实时窗口：没有被显式选中的用例时，显示被测 Agent 的最新一轮执行，
@@ -2959,19 +3020,21 @@ const selectedTurnDetail = computed(() =>
  */
 const latestTurnDetail = ref<TurnDetailView | null>(null);
 let tracePollTimer: ReturnType<typeof setInterval> | null = null;
-let tracePollKey = "";
+const tracePollsInFlight = new Set<string>();
+const tracePollsQueued = new Set<string>();
+let tracePollGeneration = 0;
 
-async function pollLatestTurn() {
+async function pollLatestTurnOnce() {
   const target = testTarget.value;
   const ownerTaskId = task.value?.taskId ?? null;
-  if (!target || !ownerTaskId) return;
-  const pollKey = `${ownerTaskId}:${target.projectId}:${target.agentId}`;
-  if (tracePollKey === pollKey) return;
+  if (!target || !ownerTaskId || !workshopActive.value) return;
+  const generation = tracePollGeneration;
   const stillCurrent = () =>
+    generation === tracePollGeneration &&
+    workshopActive.value &&
     task.value?.taskId === ownerTaskId &&
     testTarget.value?.projectId === target.projectId &&
     testTarget.value?.agentId === target.agentId;
-  tracePollKey = pollKey;
   try {
     const page = await listAgentTurns(target.projectId, target.agentId, 1);
     if (!stillCurrent()) return;
@@ -2992,8 +3055,32 @@ async function pollLatestTurn() {
     if (stillCurrent()) latestTurnDetail.value = detail;
   } catch {
     // 单次轮询失败静默：被测 Agent 可能还没跑过任何轮次，下一轮再试。
+  }
+}
+
+async function pollLatestTurn() {
+  const target = testTarget.value;
+  const ownerTaskId = task.value?.taskId ?? null;
+  if (!target || !ownerTaskId) return;
+  const pollKey = `${ownerTaskId}:${target.projectId}:${target.agentId}`;
+  if (tracePollsInFlight.has(pollKey)) {
+    tracePollsQueued.add(pollKey);
+    return;
+  }
+  tracePollsInFlight.add(pollKey);
+  try {
+    do {
+      tracePollsQueued.delete(pollKey);
+      await pollLatestTurnOnce();
+    } while (
+      tracePollsQueued.has(pollKey) &&
+      workshopActive.value &&
+      task.value?.taskId === ownerTaskId &&
+      testTarget.value?.projectId === target.projectId &&
+      testTarget.value?.agentId === target.agentId
+    );
   } finally {
-    if (tracePollKey === pollKey) tracePollKey = "";
+    tracePollsInFlight.delete(pollKey);
   }
 }
 
@@ -3004,20 +3091,23 @@ function startTracePolling() {
 }
 
 function stopTracePolling() {
-  if (tracePollTimer === null) return;
-  clearInterval(tracePollTimer);
+  if (tracePollTimer !== null) clearInterval(tracePollTimer);
   tracePollTimer = null;
+  tracePollsQueued.clear();
+  tracePollGeneration += 1;
 }
 
 watch(
-  () => [task.value?.taskId ?? null, viewNode.value, testTarget.value?.agentId ?? null] as const,
-  ([taskId, node, agentId], previous) => {
-    if (previous && previous[0] !== taskId) {
-      latestTurnDetail.value = null;
-      stopTracePolling();
-    }
-    if (node === "testing" && agentId) startTracePolling();
-    else stopTracePolling();
+  [
+    workshopActive,
+    () => task.value?.taskId ?? null,
+    () => viewNode.value,
+    () => testTarget.value?.agentId ?? null,
+  ] as const,
+  ([active, taskId, node, agentId], previous) => {
+    if (previous && previous[1] !== taskId) latestTurnDetail.value = null;
+    stopTracePolling();
+    if (active && node === "testing" && agentId) startTracePolling();
   },
   { immediate: true },
 );
@@ -3055,20 +3145,39 @@ function stepPinnedCase(direction: -1 | 1) {
   const next = index + direction;
   if (index < 0 || next < 0 || next >= list.length) return;
   selectedCaseId.value = list[next].id;
+  selectedTurnOverride.value = null;
 }
+
 watch(
-  () => [task.value?.taskId ?? null, selectedCaseId.value, selectedCase.value?.turnId],
-  async () => {
-    const taskId = task.value?.taskId ?? null;
+  () => task.value?.taskId ?? null,
+  (taskId, previousTaskId) => {
+    if (taskId === previousTaskId) return;
+    turnDetails.value = new Map();
+    selectedTurnOverride.value = null;
+  },
+);
+
+watch(
+  [
+    workshopActive,
+    () => task.value?.taskId ?? null,
+    () => selectedCaseId.value,
+    () => selectedTurnId.value,
+  ] as const,
+  async ([active, taskId, , turnId]) => {
     const item = selectedCase.value;
     const target = testTarget.value;
-    const turnId = item?.turnId;
-    if (!item || !turnId || !target || turnDetails.value[item.id]) return;
+    if (!active || !item || !turnId || !target || cachedTurnDetail(target, turnId)) return;
     try {
       const detail = await readAgentTurnDetail(target.projectId, target.agentId, turnId);
       // 异步读完可能已经换了选中项；只在仍是这条时写回。
-      if (task.value?.taskId === taskId && selectedCaseId.value === item.id) {
-        turnDetails.value[item.id] = detail;
+      if (
+        workshopActive.value &&
+        task.value?.taskId === taskId &&
+        selectedCaseId.value === item.id &&
+        selectedTurnId.value === turnId
+      ) {
+        cacheTurnDetail(target, turnId, detail);
       }
     } catch {
       // 读不到就让右栏显示「没有执行过程」，不弹错。
@@ -3360,6 +3469,8 @@ const evolutionTasks = ref<WorkshopEvolutionTask[]>([]);
 const evolutionError = ref("");
 let evolutionPollTimer: ReturnType<typeof setInterval> | null = null;
 let evolutionPollInFlight = false;
+let evolutionPollQueued = false;
+let evolutionPollGeneration = 0;
 
 const abilityFullName = computed(() => {
   const info = packageInfo.value;
@@ -3419,16 +3530,45 @@ const evolutionRetests = computed(() => {
 /** 已有有效复测的版本清单（给用例面板渲染徽标用）。 */
 const evolutionRetestedVersions = computed(() => Object.keys(evolutionRetests.value));
 
-async function loadEvolutionTasks(): Promise<void> {
-  if (evolutionPollInFlight || !task.value || !abilityFullName.value) return;
-  evolutionPollInFlight = true;
+async function loadEvolutionTasksOnce(): Promise<void> {
+  if (!workshopActive.value || !task.value || !abilityFullName.value) return;
+  const generation = evolutionPollGeneration;
+  const ownerTaskId = task.value.taskId;
+  const ability = abilityFullName.value;
   try {
     // 过滤在服务端做（进化库是唯一事实源）；前端不再拉全量后本地筛。
-    evolutionTasks.value = await listWorkshopEvolutionTasks(abilityFullName.value);
+    const items = await listWorkshopEvolutionTasks(ability);
+    if (
+      generation !== evolutionPollGeneration ||
+      !workshopActive.value ||
+      task.value?.taskId !== ownerTaskId ||
+      abilityFullName.value !== ability
+    ) {
+      return;
+    }
+    evolutionTasks.value = items;
     evolutionError.value = "";
     void maybeDiscoverEvolutionAssociations();
   } catch (cause) {
-    evolutionError.value = cause instanceof Error ? cause.message : String(cause);
+    if (generation === evolutionPollGeneration && workshopActive.value) {
+      evolutionError.value = cause instanceof Error ? cause.message : String(cause);
+    }
+  }
+}
+
+/** 进化列表轮询串行化；运行期间到来的 tick/恢复合并成一次尾随补读。 */
+async function loadEvolutionTasks(): Promise<void> {
+  if (!workshopActive.value || !task.value || !abilityFullName.value) return;
+  if (evolutionPollInFlight) {
+    evolutionPollQueued = true;
+    return;
+  }
+  evolutionPollInFlight = true;
+  try {
+    do {
+      evolutionPollQueued = false;
+      await loadEvolutionTasksOnce();
+    } while (evolutionPollQueued && workshopActive.value);
   } finally {
     evolutionPollInFlight = false;
   }
@@ -3501,6 +3641,7 @@ async function evolutionSourceHasCaseContent(
     return false;
   }
   for (const agent of agents) {
+    if (!workshopActive.value) return false;
     // 线形以 specification.agent_id 为权威（与 testAgentExists 同一事实源）；
     // 顶层 agent_id 只是防御性兼容。
     const agentId =
@@ -3518,6 +3659,7 @@ async function evolutionSourceHasCaseContent(
     );
     // 细节读取有界：一个会话的取证最多读 8 条候选轮次，超了也不 deepen。
     for (const turn of candidates.slice(0, 8)) {
+      if (!workshopActive.value) return false;
       const turnId = (turn as { turn_id?: string }).turn_id ?? "";
       if (!turnId) continue;
       try {
@@ -3542,7 +3684,7 @@ async function evolutionSourceHasCaseContent(
 async function maybeDiscoverEvolutionAssociations(): Promise<void> {
   const current = task.value;
   const ability = abilityFullName.value;
-  if (!current || !ability) return;
+  if (!current || !ability || !workshopActive.value) return;
   const unlinked = unlinkedEvolutionTasks.value.filter((item) =>
     isTerminalEvolutionStatus(item.status),
   );
@@ -3560,6 +3702,7 @@ async function maybeDiscoverEvolutionAssociations(): Promise<void> {
   // 暂时性读失败必须允许下一轮重试，否则一次网络抖动就永远漏认。
   let scanIncomplete = false;
   for (const candidate of unlinked) {
+    if (!workshopActive.value) return;
     try {
       const detail = await getEvolutionTask(candidate.task_id);
       const sessions = evolutionSourceSessions(detail);
@@ -3584,9 +3727,12 @@ async function maybeDiscoverEvolutionAssociations(): Promise<void> {
       scanIncomplete = true;
     }
   }
+  // 扫描结束已经切走/隐藏/切任务时不写关联，也不消耗一次性签名；
+  // 恢复活跃后下一轮会重新取证并补做这次唯一命中。
+  if (!workshopActive.value || task.value?.taskId !== current.taskId) return;
   if (!scanIncomplete) associationAttemptSignature = signature;
   // 任务可能已切换；只有仍停留在发起任务且唯一命中时才写关联。
-  if (matches.length === 1 && task.value?.taskId === current.taskId) {
+  if (matches.length === 1) {
     const latest = taskIndex.value.tasks[current.taskId];
     if (latest) {
       const ids = new Set(latest.evolutionTaskIds ?? []);
@@ -3621,9 +3767,10 @@ function startEvolutionPolling() {
 }
 
 function stopEvolutionPolling() {
-  if (evolutionPollTimer === null) return;
-  clearInterval(evolutionPollTimer);
+  if (evolutionPollTimer !== null) clearInterval(evolutionPollTimer);
   evolutionPollTimer = null;
+  evolutionPollQueued = false;
+  evolutionPollGeneration += 1;
 }
 
 watch(
@@ -3640,7 +3787,12 @@ watch(
   { immediate: true },
 );
 
-onBeforeUnmount(stopEvolutionPolling);
+onBeforeUnmount(() => {
+  stopCaseSync();
+  stopTracePolling();
+  stopEvolutionPolling();
+  stopMountedPolling();
+});
 
 /* ── 实际挂载版本（权威能力树）与选中目标的区分高亮 ── */
 
@@ -3664,6 +3816,32 @@ async function verifyMountedVersionAuthority(
 }
 
 /** 周期性/事件驱动地刷新「实际挂载的是哪个版本」；读失败按未知处理，不乱指。 */
+const mountedPollsInFlight = new Set<string>();
+const mountedPollsQueued = new Set<string>();
+let mountedPollGeneration = 0;
+
+async function refreshMountedVersionOnce(target: AgentTarget, ownerTaskId: string): Promise<void> {
+  if (!workshopActive.value) return;
+  const generation = mountedPollGeneration;
+  const stillCurrent = () =>
+    generation === mountedPollGeneration &&
+    workshopActive.value &&
+    task.value?.taskId === ownerTaskId &&
+    testTarget.value?.projectId === target.projectId &&
+    testTarget.value?.agentId === target.agentId;
+  try {
+    // 目标版本对高亮无关（只看谁占着别名），传当前选中即可。
+    const result = await verifyMountedVersionAuthority(target, selectedEvolutionVersion.value);
+    if (!stillCurrent()) return;
+    mountedVersionAuthority.value = result.mountedVersion;
+    mountedVersionKnown.value = true;
+  } catch {
+    if (!stillCurrent()) return;
+    mountedVersionAuthority.value = null;
+    mountedVersionKnown.value = false;
+  }
+}
+
 async function refreshMountedVersion(): Promise<void> {
   const target = testTarget.value;
   const ownerTaskId = task.value?.taskId ?? null;
@@ -3672,16 +3850,26 @@ async function refreshMountedVersion(): Promise<void> {
     mountedVersionKnown.value = false;
     return;
   }
+  if (!ownerTaskId || !workshopActive.value) return;
+  const pollKey = `${ownerTaskId}:${target.projectId}:${target.agentId}`;
+  if (mountedPollsInFlight.has(pollKey)) {
+    mountedPollsQueued.add(pollKey);
+    return;
+  }
+  mountedPollsInFlight.add(pollKey);
   try {
-    // 目标版本对高亮无关（只看谁占着别名），传当前选中即可。
-    const result = await verifyMountedVersionAuthority(target, selectedEvolutionVersion.value);
-    if (task.value?.taskId !== ownerTaskId) return;
-    mountedVersionAuthority.value = result.mountedVersion;
-    mountedVersionKnown.value = true;
-  } catch {
-    if (task.value?.taskId !== ownerTaskId) return;
-    mountedVersionAuthority.value = null;
-    mountedVersionKnown.value = false;
+    do {
+      mountedPollsQueued.delete(pollKey);
+      await refreshMountedVersionOnce(target, ownerTaskId);
+    } while (
+      mountedPollsQueued.has(pollKey) &&
+      workshopActive.value &&
+      task.value?.taskId === ownerTaskId &&
+      testTarget.value?.projectId === target.projectId &&
+      testTarget.value?.agentId === target.agentId
+    );
+  } finally {
+    mountedPollsInFlight.delete(pollKey);
   }
 }
 
@@ -3695,24 +3883,23 @@ function startMountedPolling() {
 }
 
 function stopMountedPolling() {
-  if (mountedPollTimer === null) return;
-  clearInterval(mountedPollTimer);
+  if (mountedPollTimer !== null) clearInterval(mountedPollTimer);
   mountedPollTimer = null;
+  mountedPollsQueued.clear();
+  mountedPollGeneration += 1;
 }
 
 watch(
-  () =>
-    [
-      task.value?.taskId ?? null,
-      viewNode.value,
-      testTarget.value?.agentId ?? null,
-      artifactPackageFullName(),
-    ] as const,
-  ([taskId, node, agentId]) => {
-    if (!taskId || node !== "testing" || !agentId) {
-      stopMountedPolling();
-      return;
-    }
+  [
+    workshopActive,
+    () => task.value?.taskId ?? null,
+    () => viewNode.value,
+    () => testTarget.value?.agentId ?? null,
+    () => artifactPackageFullName(),
+  ] as const,
+  ([active, taskId, node, agentId]) => {
+    stopMountedPolling();
+    if (!active || !taskId || node !== "testing" || !agentId) return;
     startMountedPolling();
   },
   { immediate: true },
@@ -3737,12 +3924,14 @@ function openEvolutionRetestRound(version: string) {
   if (!run || !snap) return;
   const round = snap.testRounds.find((item) => item.id === run.testRoundId);
   const roundCase = round?.cases.find((item) => typeof item.turnId === "string" && item.turnId);
-  if (!roundCase) return;
+  const roundTurnId = roundCase?.turnId;
+  if (!roundCase || typeof roundTurnId !== "string" || !roundTurnId) return;
   const current =
     cases.value.find((item) => item.id === roundCase.id) ??
     cases.value.find((item) => item.turnId === roundCase.turnId);
   if (current) {
     selectedCaseId.value = current.id;
+    selectedTurnOverride.value = { caseId: current.id, turnId: roundTurnId };
     selectedArtifactId.value = "testing:trace";
     artifactUserPicked.value = true;
   }

@@ -397,7 +397,7 @@ export function saveWorkshopTasks(
   index: WorkshopTaskIndex,
 ): void {
   const state = storeStates.get(projectId);
-  if (state?.hydrated) {
+  if (state?.hydrated && !state.releaseRequested) {
     // 已水合：内存镜像是唯一写目标（服务端经写穿收敛，localStorage 已退出
     // 写路径）。镜像与面板响应式对象同身份时这里是同对象赋值，无害。
     state.mirrorTasks = index;
@@ -442,7 +442,7 @@ export function saveWorkshopSnapshots(
   snapshots: WorkshopSnapshotMap,
 ): void {
   const state = storeStates.get(projectId);
-  if (state?.hydrated) {
+  if (state?.hydrated && !state.releaseRequested) {
     state.mirrorSnapshots = snapshots;
     schedulePush(projectId, "snapshots");
     return;
@@ -556,6 +556,12 @@ interface ProjectStoreState {
   docVersions: Partial<Record<WorkshopDocKey, string>>;
   pushTimers: Partial<Record<WorkshopDocKey, ReturnType<typeof setTimeout>>>;
   pushChains: Partial<Record<WorkshopDocKey, Promise<void>>>;
+  dirtyDocs: Partial<Record<WorkshopDocKey, boolean>>;
+  writeErrors: Partial<Record<WorkshopDocKey, string>>;
+  releaseRequested: boolean;
+  releasePromise: Promise<boolean> | null;
+  hydrationChain: Promise<void>;
+  closeGeneration: number;
 }
 
 const storeStates = new Map<string, ProjectStoreState>();
@@ -574,6 +580,12 @@ function stateFor(projectId: string): ProjectStoreState {
       docVersions: {},
       pushTimers: {},
       pushChains: {},
+      dirtyDocs: {},
+      writeErrors: {},
+      releaseRequested: false,
+      releasePromise: null,
+      hydrationChain: Promise.resolve(),
+      closeGeneration: 0,
     };
     storeStates.set(projectId, state);
   }
@@ -851,6 +863,7 @@ async function writeWithMerge(
 
 /**
  * 水合：服务端 → 内存镜像的唯一入口。幂等，重复调用重新拉取合并。
+ * 同一项目的水合串行执行，避免 close/reopen 竞速时旧水合覆盖新镜像。
  * 成功返回 true；服务端不可达返回 false（调用方走降级路径）。
  */
 export async function hydrateWorkshopStore(
@@ -859,6 +872,29 @@ export async function hydrateWorkshopStore(
   io: WorkshopStoreIO,
 ): Promise<boolean> {
   const state = stateFor(projectId);
+  const closeGeneration = state.closeGeneration;
+  const run = state.hydrationChain.then(async () => {
+    if (closeGeneration !== state.closeGeneration) return false;
+    if (state.releasePromise) await state.releasePromise;
+    if (closeGeneration !== state.closeGeneration) return false;
+    state.releasePromise = null;
+    state.releaseRequested = false;
+    return hydrateWorkshopStoreExclusive(storage, projectId, io, state, closeGeneration);
+  });
+  state.hydrationChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function hydrateWorkshopStoreExclusive(
+  storage: Storage,
+  projectId: string,
+  io: WorkshopStoreIO,
+  state: ProjectStoreState,
+  closeGeneration: number,
+): Promise<boolean> {
   state.io = io;
   let serverDocuments: Record<string, { payload: unknown; updated_at: string }>;
   try {
@@ -879,20 +915,32 @@ export async function hydrateWorkshopStore(
   const localHadData =
     Object.keys(localTasks.tasks).length > 0 || Object.keys(localSnapshots).length > 0;
 
-  const mergedTasks = mergeTaskIndexes(serverTasks, localTasks);
-  const mergedSnapshots = mergeSnapshots(serverSnapshots, localSnapshots);
+  let mergedTasks = mergeTaskIndexes(serverTasks, localTasks);
+  let mergedSnapshots = mergeSnapshots(serverSnapshots, localSnapshots);
+  const pendingTasks = state.dirtyDocs.tasks ? state.mirrorTasks : null;
+  const pendingSnapshots = state.dirtyDocs.snapshots ? state.mirrorSnapshots : null;
+  if (pendingTasks) mergedTasks = mergeTaskIndexes(mergedTasks, pendingTasks);
+  if (pendingSnapshots) {
+    mergedSnapshots = mergeSnapshots(mergedSnapshots, pendingSnapshots, { preferLocal: true });
+  }
 
   // 本地有任何服务端不知道的内容都要上传收敛。判据从简：本地非空即推
   // （合并结果幂等，多推一次全量无副作用）；服务端是唯一权威，本地键
   // 上传后删除——此后写路径只有内存镜像 + 写穿。
   let tasksRemerged = false;
   let snapshotsRemerged = false;
-  if (localHadData) {
+  const hasPendingData = localHadData || pendingTasks !== null || pendingSnapshots !== null;
+  if (hasPendingData) {
     try {
       state.docVersions.tasks = serverDocuments.tasks?.updated_at;
       state.docVersions.snapshots = serverDocuments.snapshots?.updated_at;
       tasksRemerged = await writeWithMerge(projectId, "tasks", mergedTasks, state);
+      state.dirtyDocs.tasks = false;
+      delete state.writeErrors.tasks;
       snapshotsRemerged = await writeWithMerge(projectId, "snapshots", mergedSnapshots, state);
+      state.dirtyDocs.snapshots = false;
+      delete state.writeErrors.snapshots;
+      syncWriteErrorState(projectId, state);
       try {
         storage.removeItem(workshopTaskIndexStorageKey(projectId));
         storage.removeItem(workshopSnapshotsStorageKey(projectId));
@@ -901,8 +949,27 @@ export async function hydrateWorkshopStore(
         // 本地键删不掉无害：下次水合再合并一次，结果幂等。
       }
     } catch (error) {
+      state.dirtyDocs.tasks = true;
+      state.dirtyDocs.snapshots = true;
+      state.writeErrors.tasks = error instanceof Error ? error.message : String(error);
+      state.writeErrors.snapshots = state.writeErrors.tasks;
+      syncWriteErrorState(projectId, state);
       console.warn("[workshop-store] migration upload failed, hydrating from server state", error);
     }
+  }
+
+  // close 可能发生在首次水合途中：flush 已经把内存镜像释放，水合收尾
+  // 不得再把大对象装回去。迁移写要么已落服务端，要么仍保留在 localStorage，
+  // 下次重开会重新合并，因此这里不需要保留 dirty mirror。
+  if (state.releaseRequested || closeGeneration !== state.closeGeneration) {
+    state.io = null;
+    state.mirrorTasks = null;
+    state.mirrorSnapshots = null;
+    state.docVersions = {};
+    state.dirtyDocs = {};
+    state.writeErrors = {};
+    syncWriteErrorState(projectId, state);
+    return false;
   }
 
   // 冲突重合并发生时，writeWithMerge 已把「服务端新事实 + 本地待写事实」
@@ -917,6 +984,44 @@ export async function hydrateWorkshopStore(
 }
 
 /** 水合后按文档键写穿：防抖 + 串行链，失败只记 banner。 */
+function syncWriteErrorState(projectId: string, state: ProjectStoreState): void {
+  const firstError = state.writeErrors.tasks ?? state.writeErrors.snapshots;
+  if (firstError) workshopStoreSyncErrors[projectId] = firstError;
+  else delete workshopStoreSyncErrors[projectId];
+}
+
+function enqueuePush(projectId: string, docKey: WorkshopDocKey): Promise<void> {
+  const state = storeStates.get(projectId);
+  if (!state?.hydrated || !state.io) return Promise.resolve();
+  const payload = docKey === "tasks" ? state.mirrorTasks : state.mirrorSnapshots;
+  if (payload === null) return Promise.resolve();
+  const chain = state.pushChains[docKey] ?? Promise.resolve();
+  const next = chain.then(async () => {
+    try {
+      // 序列化此刻的镜像快照：写间继续发生的变更由下一次写穿携带，
+      // 本次推送的语义是「推送开始时刻的全量状态」。
+      const snapshot = JSON.parse(JSON.stringify(payload)) as unknown;
+      const merged = await writeWithMerge(projectId, docKey, snapshot, state);
+      if (merged) {
+        schedulePush(projectId, docKey);
+      }
+      state.dirtyDocs[docKey] = false;
+      delete state.writeErrors[docKey];
+    } catch (error) {
+      console.warn(`[workshop-store] ${docKey} write-through failed`, error);
+      state.dirtyDocs[docKey] = true;
+      state.writeErrors[docKey] = error instanceof Error ? error.message : String(error);
+    } finally {
+      syncWriteErrorState(projectId, state);
+    }
+  });
+  state.pushChains[docKey] = next;
+  void next.then(() => {
+    if (state.pushChains[docKey] === next) delete state.pushChains[docKey];
+  });
+  return next;
+}
+
 function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
   const state = storeStates.get(projectId);
   // 水合门：未水合（或水合失败降级）时不写穿；内容在 localStorage/内存里，
@@ -927,23 +1032,61 @@ function schedulePush(projectId: string, docKey: WorkshopDocKey): void {
   if (existing) clearTimeout(existing);
   timers[docKey] = setTimeout(() => {
     delete timers[docKey];
-    const payload = docKey === "tasks" ? state.mirrorTasks : state.mirrorSnapshots;
-    if (payload === null) return;
-    const chain = state.pushChains[docKey] ?? Promise.resolve();
-    state.pushChains[docKey] = chain.then(async () => {
-      try {
-        // 序列化此刻的镜像快照：写间继续发生的变更由下一次写穿携带，
-        // 本次推送的语义是「推送开始时刻的全量状态」。
-        const snapshot = JSON.parse(JSON.stringify(payload)) as unknown;
-        const merged = await writeWithMerge(projectId, docKey, snapshot, state);
-        if (merged) {
-          schedulePush(projectId, docKey);
-        }
-        delete workshopStoreSyncErrors[projectId];
-      } catch (error) {
-        console.warn(`[workshop-store] ${docKey} write-through failed`, error);
-        workshopStoreSyncErrors[projectId] = error instanceof Error ? error.message : String(error);
-      }
-    });
+    void enqueuePush(projectId, docKey);
   }, 300);
+}
+
+async function drainPushQueue(projectId: string, state: ProjectStoreState): Promise<void> {
+  for (let round = 0; round < 12; round += 1) {
+    for (const docKey of ["tasks", "snapshots"] as const) {
+      const timer = state.pushTimers[docKey];
+      if (!timer) continue;
+      clearTimeout(timer);
+      delete state.pushTimers[docKey];
+      void enqueuePush(projectId, docKey);
+    }
+    const pending = Object.values(state.pushChains);
+    if (pending.length === 0) return;
+    await Promise.all(pending);
+  }
+  throw new Error("workshop write-through queue did not settle");
+}
+
+/**
+ * 关闭项目工坊时的写穿收尾：先把防抖/串行队列全部落地，再释放内存镜像。
+ * 写不落地宁可保留 dirty mirror，也不能用释放制造数据丢失。
+ */
+export async function flushAndReleaseWorkshopStore(projectId: string): Promise<boolean> {
+  const state = storeStates.get(projectId);
+  if (!state) return true;
+  state.closeGeneration += 1;
+  if (state.releasePromise) return state.releasePromise;
+  state.releaseRequested = true;
+  state.releasePromise = (async () => {
+    let released = false;
+    try {
+      await drainPushQueue(projectId, state);
+      if (state.dirtyDocs.tasks || state.dirtyDocs.snapshots) {
+        for (const docKey of ["tasks", "snapshots"] as const) {
+          if (state.dirtyDocs[docKey]) void enqueuePush(projectId, docKey);
+        }
+        await drainPushQueue(projectId, state);
+      }
+      if (state.dirtyDocs.tasks || state.dirtyDocs.snapshots) return false;
+      state.hydrated = false;
+      state.io = null;
+      state.mirrorTasks = null;
+      state.mirrorSnapshots = null;
+      state.docVersions = {};
+      delete workshopStoreSyncErrors[projectId];
+      released = true;
+      return true;
+    } catch (error) {
+      console.warn("[workshop-store] flush before release failed", error);
+      return false;
+    } finally {
+      if (!released) state.releaseRequested = false;
+    }
+  })();
+  return state.releasePromise;
 }

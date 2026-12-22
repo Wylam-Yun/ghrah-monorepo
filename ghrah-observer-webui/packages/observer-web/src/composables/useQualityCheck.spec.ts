@@ -4,7 +4,8 @@
 
 // @vitest-environment happy-dom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { effectScope, nextTick, type EffectScope } from "vue";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useQualityCheck } from "./useQualityCheck";
 
 const BASE = "http://quality.test";
@@ -30,6 +31,33 @@ const SUMMARY = {
   attempts: 0,
 };
 
+function setDocumentHidden(hidden: boolean): void {
+  Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+async function flushMicrotasks(rounds = 12): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) await Promise.resolve();
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+const qualityScopes: EffectScope[] = [];
+
+function createQualityCheck(): ReturnType<typeof useQualityCheck> {
+  const scope = effectScope();
+  qualityScopes.push(scope);
+  const quality = scope.run(() => useQualityCheck());
+  if (!quality) throw new Error("failed to create quality check scope");
+  return quality;
+}
+
 const STATUS = {
   check_id: "abc12345",
   state: "running",
@@ -43,10 +71,47 @@ const STATUS = {
   error: null,
 };
 
+function reportFor(checkId: string) {
+  return {
+    check_id: checkId,
+    ability: "research.research",
+    ability_version: "0.1.0",
+    target_skill: "research",
+    sha256: `sha256:${checkId}`,
+    skill_sha256: `sha256:${checkId}-skill`,
+    coverage: { skill: "implemented", operation: "reserved" },
+    engine: {
+      kind: "fake",
+      model: "fake",
+      prompt_version: "",
+      turns: 0,
+      tool_calls: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+    },
+    reproducible: true,
+    static: {
+      skill: { counts: { pass: 0, warn: 0, fail: 0 }, items: [], reserved: [] },
+      operation: { status: "reserved", items: [] },
+    },
+    unresolved: [],
+    verdict: "pass",
+    admissible_for_evolution: true,
+    rules_version: "test",
+  };
+}
+
 describe("useQualityCheck", () => {
   beforeEach(() => {
     window.history.replaceState({}, "", `/?api=${BASE}`);
     vi.restoreAllMocks();
+    setDocumentHidden(false);
+  });
+
+  afterEach(() => {
+    for (const scope of qualityScopes.splice(0)) scope.stop();
+    setDocumentHidden(false);
   });
 
   it("loads tasks scoped to the project", async () => {
@@ -58,7 +123,7 @@ describe("useQualityCheck", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    const quality = useQualityCheck();
+    const quality = createQualityCheck();
     await quality.connect("p1");
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(`${BASE}/api/v1/quality/config`);
@@ -78,7 +143,7 @@ describe("useQualityCheck", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    const quality = useQualityCheck();
+    const quality = createQualityCheck();
     await quality.connect("p1");
     const created = await quality.create({
       ability: "research.research",
@@ -152,7 +217,7 @@ describe("useQualityCheck", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const quality = useQualityCheck();
+    const quality = createQualityCheck();
     const endpoints = await quality.loadEndpoints();
     const skills = await quality.loadSkills();
 
@@ -190,12 +255,220 @@ describe("useQualityCheck", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
 
-    const quality = useQualityCheck();
+    const quality = createQualityCheck();
     const ok = await quality.start("abc12345");
 
     expect(ok).toBe(true);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(`${BASE}/api/v1/quality/tasks/abc12345/start`);
     expect(quality.statuses.value.abc12345?.progress.items_done).toBe(2);
+  });
+
+  it("浏览器隐藏时暂停轮询；恢复可见时只补一轮而不补打错过的节拍", async () => {
+    vi.useFakeTimers();
+    try {
+      const runningSummary = { ...SUMMARY, state: "running" };
+      const fetchMock = vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/quality/config"))
+          return Promise.resolve(jsonResponse({ root: "/root" }));
+        if (url.includes("/api/v1/quality/tasks?")) {
+          return Promise.resolve(
+            jsonResponse({ items: [runningSummary], next_cursor: null, has_more: false }),
+          );
+        }
+        if (url.endsWith("/api/v1/quality/tasks/abc12345")) {
+          return Promise.resolve(jsonResponse(STATUS));
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const quality = createQualityCheck();
+      await quality.connect("p1");
+      const baselineCalls = fetchMock.mock.calls.length;
+
+      setDocumentHidden(true);
+      await nextTick();
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(fetchMock.mock.calls).toHaveLength(baselineCalls);
+
+      setDocumentHidden(false);
+      await nextTick();
+      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
+      const catchUpCalls = fetchMock.mock.calls.length - baselineCalls;
+      expect(catchUpCalls).toBe(2);
+
+      const afterCatchUp = fetchMock.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushMicrotasks();
+      // 恢复正常后是一拍一轮（status + list），不是把隐藏期间的三拍一次性补打出来。
+      expect(fetchMock.mock.calls.length - afterCatchUp).toBeLessThanOrEqual(2);
+    } finally {
+      setDocumentHidden(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it("隐藏后才返回的 connect 不写 root，也不续发任务列表请求", async () => {
+    let listCalls = 0;
+    const configDeferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/quality/config")) {
+        const item = deferred<Response>();
+        configDeferreds.push(item);
+        return item.promise;
+      }
+      if (url.includes("/api/v1/quality/tasks?")) {
+        listCalls += 1;
+        return Promise.resolve(jsonResponse({ items: [], next_cursor: null, has_more: false }));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const quality = createQualityCheck();
+    const pending = quality.connect("p1");
+    setDocumentHidden(true);
+    await nextTick();
+    configDeferreds[0]?.resolve(jsonResponse({ root: "/root" }));
+    await pending;
+    await flushMicrotasks();
+
+    expect(quality.root.value).toBe("");
+    expect(listCalls).toBe(0);
+  });
+
+  it("隐藏后才返回的被动 status 不落库，也不再续发本轮后续 list 请求", async () => {
+    vi.useFakeTimers();
+    try {
+      const runningSummary = { ...SUMMARY, state: "running" };
+      let listCalls = 0;
+      const statusDeferreds: Array<ReturnType<typeof deferred<Response>>> = [];
+      const fetchMock = vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/quality/config"))
+          return Promise.resolve(jsonResponse({ root: "/root" }));
+        if (url.includes("/api/v1/quality/tasks?")) {
+          listCalls += 1;
+          return Promise.resolve(
+            jsonResponse({ items: [runningSummary], next_cursor: null, has_more: false }),
+          );
+        }
+        if (url.endsWith("/api/v1/quality/tasks/abc12345")) {
+          const item = deferred<Response>();
+          statusDeferreds.push(item);
+          return item.promise;
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const quality = createQualityCheck();
+      await quality.connect("p1");
+      expect(listCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(statusDeferreds).toHaveLength(1);
+      setDocumentHidden(true);
+      await nextTick();
+      statusDeferreds[0]?.resolve(jsonResponse(STATUS));
+      await flushMicrotasks();
+
+      expect(quality.statuses.value.abc12345).toBeUndefined();
+      expect(listCalls).toBe(1);
+    } finally {
+      setDocumentHidden(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it("同一项目重复 connect 只补任务列表，不重复拉静态配置", async () => {
+    let configCalls = 0;
+    let listCalls = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/quality/config")) {
+        configCalls += 1;
+        return Promise.resolve(jsonResponse({ root: "/root" }));
+      }
+      if (url.includes("/api/v1/quality/tasks?")) {
+        listCalls += 1;
+        return Promise.resolve(jsonResponse({ items: [], next_cursor: null, has_more: false }));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const quality = createQualityCheck();
+    await quality.connect("p1");
+    await quality.connect("p1");
+
+    expect(configCalls).toBe(1);
+    expect(listCalls).toBe(2);
+  });
+
+  it("隐藏时首次 connect 不发请求；恢复可见后补配置和任务列表", async () => {
+    let configCalls = 0;
+    let listCalls = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/quality/config")) {
+        configCalls += 1;
+        return Promise.resolve(jsonResponse({ root: "/root" }));
+      }
+      if (url.includes("/api/v1/quality/tasks?")) {
+        listCalls += 1;
+        return Promise.resolve(jsonResponse({ items: [], next_cursor: null, has_more: false }));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    setDocumentHidden(true);
+    const quality = createQualityCheck();
+    await quality.connect("p1");
+    expect(fetchMock.mock.calls).toHaveLength(0);
+
+    setDocumentHidden(false);
+    await nextTick();
+    await flushMicrotasks();
+
+    expect(configCalls).toBe(1);
+    expect(listCalls).toBe(1);
+    expect(quality.root.value).toBe("/root");
+  });
+
+  it("status/report 缓存有界，逐出最久未写项", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      const reportMatch = url.match(/\/api\/v1\/quality\/tasks\/([^/]+)\/report$/);
+      if (reportMatch) return Promise.resolve(jsonResponse(reportFor(reportMatch[1]!)));
+      const statusMatch = url.match(/\/api\/v1\/quality\/tasks\/([^/?]+)$/);
+      if (statusMatch) {
+        return Promise.resolve(
+          jsonResponse({ ...STATUS, check_id: statusMatch[1], state: "done" }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const quality = createQualityCheck();
+    for (let index = 0; index < 101; index += 1) {
+      await quality.fetchStatus(`status-${index}`);
+    }
+    for (let index = 0; index < 101; index += 1) {
+      await quality.fetchReport(`report-${index}`);
+    }
+
+    expect(Object.keys(quality.statuses.value)).toHaveLength(100);
+    expect(quality.statuses.value["status-0"]).toBeUndefined();
+    expect(quality.statuses.value["status-100"]).toBeDefined();
+    expect(Object.keys(quality.reports.value)).toHaveLength(100);
+    expect(quality.reports.value["report-0"]).toBeUndefined();
+    expect(quality.reports.value["report-100"]).toBeDefined();
   });
 
   it("maps domain errors to code and detail", async () => {
@@ -207,7 +480,7 @@ describe("useQualityCheck", () => {
       .mockResolvedValueOnce(jsonResponse({ items: [], next_cursor: null, has_more: false }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const quality = useQualityCheck();
+    const quality = createQualityCheck();
     const ok = await quality.start("abc12345");
 
     expect(ok).toBe(false);

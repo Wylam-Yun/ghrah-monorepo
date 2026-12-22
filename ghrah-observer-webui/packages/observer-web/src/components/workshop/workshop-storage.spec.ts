@@ -9,6 +9,7 @@ import {
   advanceTaskNode,
   blankTaskSnapshots,
   createTaskRecord,
+  flushAndReleaseWorkshopStore,
   hydrateWorkshopStore,
   loadWorkshopSnapshots,
   loadWorkshopTasks,
@@ -361,6 +362,29 @@ function mockIo(serverDocuments: Record<string, unknown> = {}) {
     ),
   };
   return { io, writes };
+}
+
+function statefulIo(options: { failWrites?: () => boolean } = {}) {
+  let documents: Record<string, { payload: unknown; updated_at: string }> = {};
+  let version = 0;
+  const io: WorkshopStoreIO = {
+    readDocuments: vi.fn(async () => ({ documents })),
+    writeDocument: vi.fn(async (_project, docKey, payload, expectedUpdatedAt) => {
+      if (options.failWrites?.()) throw new Error("write unavailable");
+      const currentUpdatedAt = documents[docKey]?.updated_at ?? null;
+      if (currentUpdatedAt !== expectedUpdatedAt) {
+        throw Object.assign(new Error("workshop document conflict"), { status: 409 });
+      }
+      version += 1;
+      const updatedAt = `2026-01-05T00:00:${String(version).padStart(2, "0")}Z`;
+      documents = { ...documents, [docKey]: { payload, updated_at: updatedAt } };
+      return updatedAt;
+    }),
+  };
+  return {
+    io,
+    documents: () => documents,
+  };
 }
 
 describe("workshop store server sync", () => {
@@ -811,5 +835,175 @@ describe("workshop store server sync", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("关闭时立即 flush 防抖写穿并释放镜像；之后的迟到写落 localStorage 迁移路径", async () => {
+    const { io, documents } = statefulIo();
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t-close"));
+
+    // 不等 300ms 防抖：close 入口必须主动触发 pending write。
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(true);
+    const pushed = documents().tasks?.payload as { tasks: Record<string, unknown> };
+    expect(pushed.tasks["t-close"]).toBeDefined();
+
+    // release 后镜像不再接收迟到写；写走既有 localStorage 降级/迁移路径。
+    upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t-late"));
+    expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).toContain("t-late");
+    expect(Object.keys(loadWorkshopTasks(storage, PROJECT).tasks)).not.toContain("t-close");
+
+    // 重开时 close 前已写穿的事实与 release 后落到 localStorage 的迟到写合并恢复。
+    await expect(hydrateWorkshopStore(storage, PROJECT, io)).resolves.toBe(true);
+    const reopened = loadWorkshopTasks(storage, PROJECT);
+    expect(reopened.tasks["t-close"]).toBeDefined();
+    expect(reopened.tasks["t-late"]).toBeDefined();
+    expect(storage.getItem(workshopTaskIndexStorageKey(PROJECT))).toBeNull();
+  });
+
+  it("关闭发生在首次水合途中时，水合完成不得复活已释放镜像", async () => {
+    let resolveRead!: (value: {
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }) => void;
+    const readResult = new Promise<{
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }>((resolve) => {
+      resolveRead = resolve;
+    });
+    const io: WorkshopStoreIO = {
+      readDocuments: vi.fn(() => readResult),
+      writeDocument: vi.fn(async () => "2026-01-06T00:00:00Z"),
+    };
+    const hydration = hydrateWorkshopStore(storage, PROJECT, io);
+    await vi.waitFor(() => expect(io.readDocuments).toHaveBeenCalled());
+
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(true);
+    resolveRead({
+      documents: {
+        tasks: {
+          payload: {
+            version: 2,
+            currentTaskId: "t-server",
+            currentTaskAt: null,
+            tasks: { "t-server": newTask("t-server") },
+          },
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      },
+    });
+
+    await expect(hydration).resolves.toBe(false);
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-server"]).toBeUndefined();
+  });
+
+  it("关闭后立刻重开时，旧水合不得覆盖新水合装好的镜像", async () => {
+    let resolveFirstRead!: (value: {
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }) => void;
+    const firstRead = new Promise<{
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }>((resolve) => {
+      resolveFirstRead = resolve;
+    });
+    const firstIo: WorkshopStoreIO = {
+      readDocuments: vi.fn(() => firstRead),
+      writeDocument: vi.fn(async () => "2026-01-06T00:00:00Z"),
+    };
+    const documentWithTask = (taskId: string, updatedAt: string) => ({
+      documents: {
+        tasks: {
+          payload: {
+            version: 2,
+            currentTaskId: taskId,
+            currentTaskAt: null,
+            tasks: { [taskId]: newTask(taskId) },
+          },
+          updated_at: updatedAt,
+        },
+      },
+    });
+    const secondIo: WorkshopStoreIO = {
+      readDocuments: vi.fn(async () => documentWithTask("t-new", "2026-01-02T00:00:00Z")),
+      writeDocument: vi.fn(async () => "2026-01-07T00:00:00Z"),
+    };
+
+    const firstHydration = hydrateWorkshopStore(storage, PROJECT, firstIo);
+    await vi.waitFor(() => expect(firstIo.readDocuments).toHaveBeenCalled());
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(true);
+    const secondHydration = hydrateWorkshopStore(storage, PROJECT, secondIo);
+
+    resolveFirstRead(documentWithTask("t-old", "2026-01-01T00:00:00Z"));
+    await firstHydration;
+    await expect(secondHydration).resolves.toBe(true);
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-new"]).toBeDefined();
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-old"]).toBeUndefined();
+  });
+
+  it("重开后的水合还没开始就再次关闭时，这次水合请求被作废", async () => {
+    let resolveFirstRead!: (value: {
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }) => void;
+    const firstRead = new Promise<{
+      documents: Record<string, { payload: unknown; updated_at: string }>;
+    }>((resolve) => {
+      resolveFirstRead = resolve;
+    });
+    const firstIo: WorkshopStoreIO = {
+      readDocuments: vi.fn(() => firstRead),
+      writeDocument: vi.fn(async () => "2026-01-06T00:00:00Z"),
+    };
+    const secondIo: WorkshopStoreIO = {
+      readDocuments: vi.fn(async () => ({ documents: {} })),
+      writeDocument: vi.fn(async () => "2026-01-07T00:00:00Z"),
+    };
+    const documentWithTask = (taskId: string) => ({
+      documents: {
+        tasks: {
+          payload: {
+            version: 2,
+            currentTaskId: taskId,
+            currentTaskAt: null,
+            tasks: { [taskId]: newTask(taskId) },
+          },
+          updated_at: "2026-01-03T00:00:00Z",
+        },
+      },
+    });
+    const thirdIo: WorkshopStoreIO = {
+      readDocuments: vi.fn(async () => documentWithTask("t-third")),
+      writeDocument: vi.fn(async () => "2026-01-08T00:00:00Z"),
+    };
+
+    const firstHydration = hydrateWorkshopStore(storage, PROJECT, firstIo);
+    await vi.waitFor(() => expect(firstIo.readDocuments).toHaveBeenCalled());
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(true);
+    const secondHydration = hydrateWorkshopStore(storage, PROJECT, secondIo);
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(true);
+
+    resolveFirstRead({ documents: {} });
+    await expect(firstHydration).resolves.toBe(false);
+    await expect(secondHydration).resolves.toBe(false);
+    expect(secondIo.readDocuments).not.toHaveBeenCalled();
+
+    await expect(hydrateWorkshopStore(storage, PROJECT, thirdIo)).resolves.toBe(true);
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-third"]).toBeDefined();
+  });
+
+  it("写穿失败时 close 不释放；重水合把 dirty mirror 当待上传事实合并，不丢数据", async () => {
+    let failWrites = true;
+    const { io, documents } = statefulIo({ failWrites: () => failWrites });
+    await hydrateWorkshopStore(storage, PROJECT, io);
+    upsertWorkshopTask(storage, PROJECT, loadWorkshopTasks(storage, PROJECT), newTask("t-dirty"));
+
+    await expect(flushAndReleaseWorkshopStore(PROJECT)).resolves.toBe(false);
+    expect(documents().tasks).toBeUndefined();
+    // 正确性优先：失败时镜像仍是可读事实来源。
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-dirty"]).toBeDefined();
+
+    failWrites = false;
+    await expect(hydrateWorkshopStore(storage, PROJECT, io)).resolves.toBe(true);
+    const pushed = documents().tasks?.payload as { tasks: Record<string, unknown> };
+    expect(pushed.tasks["t-dirty"]).toBeDefined();
+    expect(loadWorkshopTasks(storage, PROJECT).tasks["t-dirty"]).toBeDefined();
+    expect(workshopStoreSyncErrors[PROJECT]).toBeUndefined();
   });
 });

@@ -19,7 +19,7 @@ import {
   useRoomsStore,
   useSessionsStore,
 } from "@ghrah/observer-core";
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, defineComponent, h, nextTick, onMounted, ref, watch, type Component } from "vue";
 import { useI18n } from "vue-i18n";
 import AssemblyPanel from "@/components/ability/assembly-panel.vue";
 import ArtifactsPanel from "@/components/artifacts/artifacts-panel.vue";
@@ -42,22 +42,26 @@ import SidebarToggle from "@/components/ui/sidebar-toggle.vue";
 import { useObserver } from "@/composables/useObserver";
 import { useSidebarLayout } from "@/composables/useSidebarLayout";
 import { useWorkspaceColumns } from "@/composables/useWorkspaceColumns";
+import { flushAndReleaseWorkshopStore } from "@/components/workshop/workshop-storage";
 
 const props = defineProps<{ initialEvolution?: boolean }>();
 
-type RoomTab = {
+type WorkspaceTabIdentity = {
+  instanceId: number;
+};
+type RoomTab = WorkspaceTabIdentity & {
   id: string;
   kind: "room";
   target: { projectId: string; roomId: string };
   fallbackLabel: string;
 };
-type AgentTab = {
+type AgentTab = WorkspaceTabIdentity & {
   id: string;
   kind: "agent";
   target: { agent: AgentTarget; chain: ChainTarget | null };
   fallbackLabel: string;
 };
-type ProjectTab = {
+type ProjectTab = WorkspaceTabIdentity & {
   id: string;
   kind:
     | "changes"
@@ -90,6 +94,78 @@ const { switchRoom, switchProject, selectAgent } = useObserver();
 const { roomSidebarCollapsed, contextSidebarCollapsed, toggleRoomSidebar, toggleContextSidebar } =
   useSidebarLayout();
 const columnMode = useWorkspaceColumns();
+
+let nextWorkspaceTabInstanceId = 1;
+const workspacePanelComponents: Record<WorkspaceTab["kind"], Component> = {
+  room: ChatPanel,
+  agent: ActionChainPanel,
+  changes: ProjectChangesPanel,
+  project: ProjectSettingsPanel,
+  agents: AgentsOverviewPanel,
+  workshop: WorkshopPanel,
+  assembly: AssemblyPanel,
+  artifacts: ArtifactsPanel,
+  quality: QualityPanel,
+  evolution: Evolution,
+};
+const workspaceWrapperCache = new Map<number, Component>();
+
+function workspaceTabComponent(tab: WorkspaceTab): Component {
+  const cached = workspaceWrapperCache.get(tab.instanceId);
+  if (cached) return cached;
+  const component = defineComponent({
+    name: `WorkspaceTab${tab.instanceId}`,
+    inheritAttrs: false,
+    setup(_props, { attrs }) {
+      return () => h(workspacePanelComponents[tab.kind], attrs);
+    },
+  });
+  workspaceWrapperCache.set(tab.instanceId, component);
+  return component;
+}
+
+const openWorkspaceComponentNames = computed(() =>
+  tabs.value.map((tab) => `WorkspaceTab${tab.instanceId}`),
+);
+
+function workspaceTabProps(tab: WorkspaceTab): Record<string, unknown> {
+  if (tab.kind === "room") {
+    return { projectId: tab.target.projectId, roomId: tab.target.roomId };
+  }
+  if (tab.kind === "agent") return { agent: tab.target.agent };
+  if (tab.kind === "quality") {
+    return { projectId: tab.target.projectId, requestedCheckId: tab.target.checkId };
+  }
+  if (tab.kind === "evolution") {
+    return {
+      initialTaskId: tab.target.taskId,
+      initialTaskNonce: tab.target.taskNonce,
+      embedded: true,
+    };
+  }
+  return { projectId: tab.target.projectId };
+}
+
+function workspaceTabListeners(tab: WorkspaceTab): Record<string, unknown> {
+  if (tab.kind === "room") {
+    return { roomInvalidated: invalidateRoom, openAgent };
+  }
+  if (tab.kind === "agents") return { openAgent, openAssembly };
+  if (tab.kind === "workshop") {
+    return { openQualityCheck, openEvolutionCheck };
+  }
+  return {};
+}
+
+function releaseClosedWorkspaceTabs(closedTabs: WorkspaceTab[]): void {
+  const projectIds = new Set<string>();
+  for (const tab of closedTabs) {
+    workspaceWrapperCache.delete(tab.instanceId);
+    if (tab.kind === "workshop") projectIds.add(tab.target.projectId);
+  }
+  for (const projectId of projectIds) void flushAndReleaseWorkshopStore(projectId);
+}
+
 const contextDrawerOpen = ref(false);
 const tabs = ref<WorkspaceTab[]>([]);
 const activeTabId = ref<string | null>(null);
@@ -212,6 +288,7 @@ function openRoom(room: { room_id: string; project_id: string; name: string }) {
   let tab = tabs.value.find((item) => item.id === id);
   if (!tab) {
     tab = {
+      instanceId: nextWorkspaceTabInstanceId++,
       id,
       kind: "room",
       target: { projectId: room.project_id, roomId: room.room_id },
@@ -250,7 +327,13 @@ function openAgent(target: AgentTarget | ChainTarget) {
     }
   }
   if (!tab) {
-    tab = { id, kind: "agent", target: { agent, chain }, fallbackLabel: agent.agentName };
+    tab = {
+      instanceId: nextWorkspaceTabInstanceId++,
+      id,
+      kind: "agent",
+      target: { agent, chain },
+      fallbackLabel: agent.agentName,
+    };
     tabs.value.push(tab);
   }
   void activateTab(tab);
@@ -274,6 +357,7 @@ function openProjectView(view: {
   let tab = tabs.value.find((item) => item.id === id);
   if (!tab) {
     tab = {
+      instanceId: nextWorkspaceTabInstanceId++,
       id,
       kind: view.kind,
       target: { projectId: view.projectId, checkId: view.checkId },
@@ -332,6 +416,7 @@ async function closeTab(tab: WorkspaceTab) {
   if (index < 0) return;
   const wasActive = activeTabId.value === tab.id;
   tabs.value.splice(index, 1);
+  releaseClosedWorkspaceTabs([tab]);
   if (!wasActive) return;
   if (tab.kind === "room" && rooms.activeRoomId === tab.target.roomId) await switchRoom(null);
   if (tab.kind === "agent" && sameAgent(agents.selectedAgentTarget, tab.target.agent)) {
@@ -348,6 +433,7 @@ async function removeTabs(isInvalid: (tab: WorkspaceTab) => boolean) {
   const activeInvalid = activeIndex >= 0 && isInvalid(previous[activeIndex]);
   const remaining = previous.filter((tab) => !isInvalid(tab));
   if (remaining.length === previous.length) return;
+  releaseClosedWorkspaceTabs(previous.filter((tab) => isInvalid(tab)));
   tabs.value = remaining;
   if (!activeInvalid) return;
   const next =
@@ -461,66 +547,13 @@ watch(
         <span class="tab-count">{{ t("dashboard.openCount", { count: tabs.length }) }}</span>
       </div>
       <div class="workspace-content">
-        <KeepAlive>
-          <ChatPanel
-            v-if="activeTab?.kind === 'room'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-            :room-id="activeTab.target.roomId"
-            @room-invalidated="invalidateRoom"
-            @open-agent="openAgent"
-          />
-          <ActionChainPanel
-            v-else-if="activeTab?.kind === 'agent'"
-            :key="activeTab.id"
-            :agent="activeTab.target.agent"
-          />
-          <ProjectChangesPanel
-            v-else-if="activeTab?.kind === 'changes'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-          />
-          <ProjectSettingsPanel
-            v-else-if="activeTab?.kind === 'project'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-          />
-          <AgentsOverviewPanel
-            v-else-if="activeTab?.kind === 'agents'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-            @open-agent="openAgent"
-            @open-assembly="openAssembly"
-          />
-          <WorkshopPanel
-            v-else-if="activeTab?.kind === 'workshop'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-            @open-quality-check="openQualityCheck"
-            @open-evolution-check="openEvolutionCheck"
-          />
-          <AssemblyPanel
-            v-else-if="activeTab?.kind === 'assembly'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-          />
-          <ArtifactsPanel
-            v-else-if="activeTab?.kind === 'artifacts'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-          />
-          <QualityPanel
-            v-else-if="activeTab?.kind === 'quality'"
-            :key="activeTab.id"
-            :project-id="activeTab.target.projectId"
-            :requested-check-id="activeTab.target.checkId"
-          />
-          <Evolution
-            v-else-if="activeTab?.kind === 'evolution'"
-            :key="activeTab.id"
-            :initial-task-id="activeTab.target.taskId"
-            :initial-task-nonce="activeTab.target.taskNonce"
-            embedded
+        <KeepAlive :include="openWorkspaceComponentNames">
+          <component
+            :is="workspaceTabComponent(activeTab)"
+            v-if="activeTab"
+            :key="activeTab.instanceId"
+            v-bind="workspaceTabProps(activeTab)"
+            v-on="workspaceTabListeners(activeTab)"
           />
         </KeepAlive>
         <div v-if="!activeTab" class="workspace-empty">

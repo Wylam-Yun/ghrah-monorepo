@@ -6,9 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 
 <script setup lang="ts">
 import { useConnectionStore } from "@ghrah/observer-core";
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
+import { useUiActive } from "@/composables/useUiActive";
 import EvolutionTaskView from "../components/evolution/EvolutionTaskView.vue";
 import type { EvolutionTaskView as EvolutionTaskViewData } from "../components/evolution/types.ts";
 
@@ -252,6 +253,7 @@ interface Toast {
 
 const connection = useConnectionStore();
 const { t, locale } = useI18n();
+const uiActive = useUiActive();
 
 const tasks = ref<EvolutionTask[]>([]);
 const selectedView = ref<EvolutionTaskViewData | null>(null);
@@ -290,6 +292,11 @@ let toastSeq = 0;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
 let eventSource: EventSource | undefined;
 let styleLink: HTMLLinkElement | undefined;
+let fallbackPollInFlight = false;
+let fallbackPollQueued = false;
+let selectedRefreshInFlight = false;
+let selectedRefreshQueued = false;
+let automaticGeneration = 0;
 
 const debugApiBase = new URLSearchParams(window.location.search).get("api")?.trim() ?? "";
 const apiBase = computed(() => (debugApiBase || connection.httpBaseUrl || "").replace(/\/$/, ""));
@@ -470,10 +477,17 @@ function normaliseSummary(item: EvolutionTaskSummary): EvolutionTask {
   };
 }
 
-async function loadTasks(notify = false): Promise<void> {
+function automaticResultCurrent(generation: number): boolean {
+  return generation === automaticGeneration && uiActive.value;
+}
+
+async function loadTasks(notify = false, options: { automatic?: boolean } = {}): Promise<void> {
+  const generation = automaticGeneration;
+  const automatic = options.automatic === true;
   loadingTasks.value = true;
   try {
     const payload = await api<EvolutionTaskList>("/api/v1/evolution/tasks?limit=100");
+    if (automatic && !automaticResultCurrent(generation)) return;
     tasks.value = payload.items.map(normaliseSummary);
     live.value = true;
     apiError.value = "";
@@ -483,10 +497,11 @@ async function loadTasks(notify = false): Promise<void> {
           ? props.initialTaskId
           : (tasks.value[0]?.task_id ?? null);
       selectedId.value = preferred;
-      await loadSelectedView();
+      if (!automatic) await loadSelectedView();
     }
     if (notify) toast(t("evolution.toast.refreshed"), "ok");
   } catch (error) {
+    if (automatic && !automaticResultCurrent(generation)) return;
     live.value = false;
     apiError.value = error instanceof Error ? error.message : String(error);
     if (notify) toast(t("evolution.toast.apiFailed", { message: apiError.value }), "err");
@@ -495,16 +510,22 @@ async function loadTasks(notify = false): Promise<void> {
   }
 }
 
-async function loadSelectedView(): Promise<void> {
+async function loadSelectedView(options: { automatic?: boolean } = {}): Promise<void> {
   if (!selectedId.value) {
     selectedView.value = null;
     return;
   }
+  const generation = automaticGeneration;
+  const automatic = options.automatic === true;
+  const taskIdAtStart = selectedId.value;
   viewLoading.value = true;
   try {
     const detail = await api<EvolutionTaskViewData>(
-      `/api/v1/evolution/tasks/${encodeURIComponent(selectedId.value)}/view`,
+      `/api/v1/evolution/tasks/${encodeURIComponent(taskIdAtStart)}/view`,
     );
+    if (selectedId.value !== taskIdAtStart || (automatic && !automaticResultCurrent(generation))) {
+      return;
+    }
     selectedView.value = detail;
     const task = tasks.value.find((item) => item.task_id === detail.task.task_id);
     if (task) {
@@ -521,6 +542,9 @@ async function loadSelectedView(): Promise<void> {
       task.live = true;
     }
   } catch (error) {
+    if (selectedId.value !== taskIdAtStart || (automatic && !automaticResultCurrent(generation))) {
+      return;
+    }
     selectedView.value = null;
     toast(t("evolution.toast.refreshFailed", { message: String(error) }), "err");
   } finally {
@@ -647,9 +671,21 @@ async function retryTask(): Promise<void> {
   }
 }
 
-async function refreshSelected(silent = false): Promise<void> {
+async function refreshSelected(silent = false, automatic = false): Promise<void> {
   if (!selectedTask.value) return;
-  await loadSelectedView();
+  if (selectedRefreshInFlight) {
+    selectedRefreshQueued = true;
+    return;
+  }
+  selectedRefreshInFlight = true;
+  try {
+    do {
+      selectedRefreshQueued = false;
+      await loadSelectedView({ automatic });
+    } while (selectedRefreshQueued && (!automatic || uiActive.value));
+  } finally {
+    selectedRefreshInFlight = false;
+  }
   if (!silent) toast(t("evolution.toast.refreshed"), "ok");
 }
 
@@ -734,22 +770,41 @@ function closeEvents(): void {
   }
 }
 
+async function runFallbackRefresh(taskIdValue: string): Promise<void> {
+  if (fallbackPollInFlight) {
+    fallbackPollQueued = true;
+    return;
+  }
+  fallbackPollInFlight = true;
+  try {
+    do {
+      fallbackPollQueued = false;
+      if (!uiActive.value || !pollTimer) break;
+      const task = tasks.value.find((item) => item.task_id === taskIdValue);
+      if (!task) break;
+      try {
+        await refreshSelected(true, true);
+        if (["rejected", "failed", "done"].includes(task.status)) closeEvents();
+      } catch {
+        closeEvents();
+      }
+    } while (fallbackPollQueued && uiActive.value && pollTimer);
+  } finally {
+    fallbackPollInFlight = false;
+  }
+}
+
 function startPolling(taskIdValue: string): void {
   if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
-    const task = tasks.value.find((item) => item.task_id === taskIdValue);
-    if (!task) return;
-    try {
-      await refreshSelected(true);
-      if (["rejected", "failed", "done"].includes(task.status)) closeEvents();
-    } catch {
-      closeEvents();
-    }
+  fallbackPollQueued = false;
+  pollTimer = setInterval(() => {
+    void runFallbackRefresh(taskIdValue);
   }, 2000);
 }
 
 function startEvents(taskIdValue: string): void {
   closeEvents();
+  if (!uiActive.value) return;
   if (typeof EventSource === "undefined") {
     startPolling(taskIdValue);
     return;
@@ -759,11 +814,11 @@ function startEvents(taskIdValue: string): void {
   );
   eventSource = source;
   source.onmessage = () => {
-    void refreshSelected(true);
+    if (uiActive.value) void refreshSelected(true, true);
   };
   source.onerror = () => {
     closeEvents();
-    startPolling(taskIdValue);
+    if (uiActive.value) startPolling(taskIdValue);
   };
 }
 
@@ -791,6 +846,8 @@ function ensureStylesheet(): void {
 }
 
 watch(selectedId, (id) => {
+  automaticGeneration += 1;
+  fallbackPollQueued = false;
   if (!id) {
     closeEvents();
     selectedView.value = null;
@@ -802,8 +859,30 @@ watch(selectedId, (id) => {
     selectedView.value = null;
     return;
   }
-  if (activeStatuses.has(task.status)) startEvents(id);
+  if (activeStatuses.has(task.status) && uiActive.value) startEvents(id);
   else closeEvents();
+});
+
+async function resumeAfterUiActive(): Promise<void> {
+  await loadTasks(false, { automatic: true });
+  await nextTick();
+  const generation = automaticGeneration;
+  if (!automaticResultCurrent(generation)) return;
+  if (selectedId.value) await refreshSelected(true, true);
+  if (!automaticResultCurrent(generation)) return;
+  const id = selectedId.value;
+  const task = id ? tasks.value.find((item) => item.task_id === id) : null;
+  if (id && task && activeStatuses.has(task.status)) startEvents(id);
+}
+
+watch(uiActive, (active) => {
+  if (!active) {
+    automaticGeneration += 1;
+    fallbackPollQueued = false;
+    closeEvents();
+    return;
+  }
+  void resumeAfterUiActive();
 });
 
 watch(
@@ -827,6 +906,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  automaticGeneration += 1;
+  fallbackPollQueued = false;
   closeEvents();
   if (styleLink) {
     styleLink.remove();
