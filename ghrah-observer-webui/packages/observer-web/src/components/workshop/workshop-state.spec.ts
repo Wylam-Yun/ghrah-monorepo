@@ -435,6 +435,47 @@ describe("specDocument / applySpecEdits", () => {
 });
 
 describe("deriveWorkshopState", () => {
+  it("collects generated app files while filtering dependency noise", () => {
+    const state = deriveWorkshopState({
+      nodes: [
+        node("1", null, [
+          {
+            tool: "write_file",
+            outcome: "success",
+            data: { file_path: "coffee-coach-app/agent.yaml" },
+          },
+          {
+            tool: "write_file",
+            outcome: "success",
+            data: { file_path: "coffee-coach-app/app-src/src/App.vue" },
+          },
+          {
+            tool: "write_file",
+            outcome: "success",
+            data: { file_path: "coffee-coach-app/app-src/node_modules/vue/index.js" },
+          },
+          {
+            tool: "write_file",
+            outcome: "success",
+            data: { file_path: "coffee-coach-app/app-src/pnpm-lock.yaml" },
+          },
+          {
+            tool: "edit_file",
+            outcome: "success",
+            data: { file_path: "coffee-coach-app/app-src/src/App.vue" },
+          },
+        ]),
+      ],
+      boundary: null,
+      progress,
+      kind: "agent_template",
+    });
+    expect(state.artifacts.files).toEqual([
+      "coffee-coach-app/agent.yaml",
+      "coffee-coach-app/app-src/src/App.vue",
+    ]);
+  });
+
   it("detects the latest ghrah-spec block and completes requirements", () => {
     const state = deriveWorkshopState({
       nodes: [node("1", null, [], `first\n${spec}`)],

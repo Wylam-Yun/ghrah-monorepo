@@ -467,6 +467,7 @@ export default {
     },
     errors: {
       noRoom: "Workshop room is not ready.",
+      noWorkspace: "This workshop task has no workspace, so generated files cannot be previewed.",
       sessionActivateFailed:
         "Could not activate this task’s builder session, so the message was not sent.",
       sessionPending:

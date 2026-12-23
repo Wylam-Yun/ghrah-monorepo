@@ -58,6 +58,9 @@ const TEXT_EXTENSIONS = new Set([
   "csv",
   "ts",
   "js",
+  "mjs",
+  "cjs",
+  "vue",
   "sh",
   "html",
   "css",
@@ -304,7 +307,7 @@ export function defaultArtifactForNode(
     case "spec":
       return "spec:current";
     case "generation":
-      return "validation:current";
+      return files.length > 0 ? `file:${files[0]}` : "validation:current";
     case "review":
       if (kind === "agent_template") return "artifact:agent-template";
       return files.length > 0 ? `file:${files[0]}` : "artifact:empty";

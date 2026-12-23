@@ -173,9 +173,11 @@ export function useObserver() {
 
       // 初始同步完成后恢复持久化的 active project/room。
       const saved = readNavState();
-      if (saved?.projectId && projects.projects.has(saved.projectId)) {
-        projects.setActiveProject(saved.projectId);
-      }
+      const savedProjectId = saved?.projectId ?? null;
+      const savedProjectExists = savedProjectId !== null && projects.projects.has(savedProjectId);
+      projects.setActiveProject(
+        savedProjectExists ? savedProjectId : (projects.projectList[0]?.project_id ?? null),
+      );
       if (saved?.roomId && rooms.rooms.has(saved.roomId)) {
         await switchRoom(saved.roomId);
       }

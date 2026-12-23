@@ -600,12 +600,34 @@ function deriveArtifacts(events: readonly WorkshopToolEvent[]): WorkshopArtifact
       tool: event.tool,
     }))
     .filter((item) => item.path);
+  const generatedFiles = events
+    .filter(
+      (event) =>
+        event.outcome === "success" &&
+        (event.tool === "write_file" || event.tool === "edit_file") &&
+        typeof (event.data.file_path ?? event.data.path) === "string",
+    )
+    .map((event) => ({
+      path: String(event.data.file_path ?? event.data.path),
+      member: "",
+      tool: event.tool,
+    }))
+    .filter(({ path }) => Boolean(path));
   const build = successData(latestEvent(events, "build_package"));
   const buildFiles = Array.isArray(build?.files)
     ? build.files.filter((item): item is string => typeof item === "string")
     : [];
   const files = [
-    ...new Set([...buildFiles, ...authoredFiles.map((item) => item.path)].filter(Boolean)),
+    ...new Set(
+      [
+        ...buildFiles,
+        ...generatedFiles.map((item) => item.path),
+        ...authoredFiles.map((item) => item.path),
+      ]
+        .filter(Boolean)
+        .filter((path) => !/(^|\/)node_modules(\/|$)/u.test(path))
+        .filter((path) => !/(^|\/)(?:pnpm-lock\.yaml|\.DS_Store)$/u.test(path)),
+    ),
   ];
   const draftId =
     (typeof draft?.draft_id === "string" && draft.draft_id) ||

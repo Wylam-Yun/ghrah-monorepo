@@ -62,6 +62,7 @@ import {
 import { useObserver } from "@/composables/useObserver";
 import { useMarkdown } from "@/composables/useMarkdown";
 import { useComponentActive, useDocumentHidden } from "@/composables/useUiActive";
+import { readWorkspaceFile } from "@ghrah/observer-core";
 import {
   agentBundleExportPath,
   agentTemplatesApi,
@@ -360,6 +361,7 @@ const builder = computed(() =>
   agents.agentsForProject(props.projectId).find((agent) => agent.agentName === BUILDER_AGENT_NAME),
 );
 const project = computed(() => projects.projects.get(props.projectId));
+const workspaceId = computed(() => project.value?.workspaces?.[0]?.workspace_id ?? "");
 const roomTarget = computed(() =>
   roomId.value ? { projectId: props.projectId, roomId: roomId.value } : null,
 );
@@ -1398,7 +1400,7 @@ watch(
   async ([taskId, path, draftId]) => {
     const generation = ++fileReadGeneration;
     fileError.value = "";
-    if (!path || !draftId || task.value?.kind === "agent_template") {
+    if (!path) {
       fileContent.value = "";
       fileLoading.value = false;
       return;
@@ -1410,7 +1412,14 @@ watch(
     }
     fileLoading.value = true;
     try {
-      const result = await readDraftFile(draftId, path);
+      const content =
+        draftId && task.value?.kind !== "agent_template"
+          ? (await readDraftFile(draftId, path)).content
+          : await (async () => {
+              if (!workspaceId.value) throw new Error(t("workshop.errors.noWorkspace"));
+              const result = await readWorkspaceFile(props.projectId, workspaceId.value, path);
+              return new TextDecoder().decode(result.bytes);
+            })();
       if (
         generation === fileReadGeneration &&
         task.value?.taskId === taskId &&
@@ -1418,7 +1427,7 @@ watch(
         derived.value.artifacts.draftId === draftId &&
         !editingFile.value
       ) {
-        fileContent.value = result.content;
+        fileContent.value = content;
       }
     } catch (error) {
       if (generation === fileReadGeneration && task.value?.taskId === taskId) {

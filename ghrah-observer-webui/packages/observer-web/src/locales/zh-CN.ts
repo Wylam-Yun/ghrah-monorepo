@@ -444,6 +444,7 @@ export default {
     },
     errors: {
       noRoom: "工坊 Room 尚未就绪。",
+      noWorkspace: "本工坊任务没有工作区，无法预览生成文件。",
       sessionActivateFailed: "没能切到本任务专属的构造会话，消息未发送。",
       sessionPending: "正在准备本任务专属的构造会话，请稍后再试。",
       sendFailed: "消息发送失败。",
