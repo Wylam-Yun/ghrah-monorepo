@@ -186,3 +186,13 @@ def test_core_control_members_are_not_admitted() -> None:
     assert admission_for(definition, "search_tools") is not None
     assert admission_for(definition, "conversation") is None
     assert admission_for(definition, "end_task") is None
+
+
+@pytest.mark.parametrize("member", ["bind_member", "unbind_member"])
+def test_core_binding_members_require_a_nonblank_name(tmp_path: Path, member: str) -> None:
+    root = str(tmp_path)
+    _admit("core", member, {"name": "guide/example"}, (), root)
+    for arguments in ({}, {"name": " "}, {"name": 123}):
+        with pytest.raises(AccessError) as error:
+            _admit("core", member, arguments, (), root)
+        assert error.value.code == "invalid_change"

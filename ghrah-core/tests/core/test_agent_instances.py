@@ -160,6 +160,21 @@ def test_user_turn_time_survives_instance_snapshot() -> None:
     assert config_from_snapshot(snapshot).current_time_at is None
 
 
+def test_instance_snapshot_always_restores_unlimited_iterations() -> None:
+    """历史快照中的正数上限只作兼容读取，恢复运行统一为无上限。"""
+    spec = AgentAssemblySpec.model_validate(
+        {
+            "name": "legacy",
+            "config": _config(limits={"max_iterations": 30, "communication_timeout": 120}),
+            "members": [],
+        }
+    )
+    snapshot = config_to_snapshot(resolve_assembly(spec, _source()).config)
+    assert snapshot["max_iterations"] == -1
+    snapshot["max_iterations"] = 30
+    assert config_from_snapshot(snapshot).max_iterations == -1
+
+
 def test_member_without_request_keeps_package_declaration() -> None:
     resolved = resolve_assembly(_spec(), _source())
 

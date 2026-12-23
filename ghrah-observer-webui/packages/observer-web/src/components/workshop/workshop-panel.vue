@@ -64,6 +64,7 @@ import { useMarkdown } from "@/composables/useMarkdown";
 import { useComponentActive, useDocumentHidden } from "@/composables/useUiActive";
 import { readWorkspaceFile } from "@ghrah/observer-core";
 import {
+  agentAppBundleExportPath,
   agentBundleExportPath,
   agentTemplatesApi,
   BUILDER_AGENT_NAME,
@@ -361,7 +362,15 @@ const builder = computed(() =>
   agents.agentsForProject(props.projectId).find((agent) => agent.agentName === BUILDER_AGENT_NAME),
 );
 const project = computed(() => projects.projects.get(props.projectId));
-const workspaceId = computed(() => project.value?.workspaces?.[0]?.workspace_id ?? "");
+const workspaceId = computed(() => {
+  const mounts = project.value?.workspaces;
+  return (mounts?.find((item) => item.default_for_agents) ?? mounts?.[0])?.workspace_id ?? "";
+});
+const appPackageRoot = computed(() => {
+  const build = derived.value.artifacts.appPackage;
+  const value = build?.package_root ?? build?.path;
+  return typeof value === "string" && value.trim() ? value.trim() : "";
+});
 const roomTarget = computed(() =>
   roomId.value ? { projectId: props.projectId, roomId: roomId.value } : null,
 );
@@ -568,7 +577,13 @@ const derived = computed(() =>
 
 /** 最近一次写文件/打包完成节点的稳定键：新成功结果出现时变化，驱动文件预览重新读草稿。 */
 const latestFileWriteKey = computed(() => {
-  const writeTools = new Set(["author_skill", "author_operation", "build_package"]);
+  const writeTools = new Set([
+    "author_skill",
+    "author_operation",
+    "build_package",
+    "write_file",
+    "edit_file",
+  ]);
   for (let index = derived.value.taskNodes.length - 1; index >= 0; index -= 1) {
     const node = derived.value.taskNodes[index];
     const hit = node.action_results.find((item) => {
@@ -1205,6 +1220,7 @@ const specDoc = computed(() =>
 const specSkillDoc = computed(() => (specDoc.value?.view === "document" ? specDoc.value : null));
 const specFieldDoc = computed(() => (specDoc.value?.view === "fields" ? specDoc.value : null));
 const specTemplateDoc = computed(() => (specDoc.value?.view === "template" ? specDoc.value : null));
+const specAppDoc = computed(() => (specDoc.value?.view === "app" ? specDoc.value : null));
 
 const specTitle = computed(() => {
   const doc = specDoc.value;
@@ -1244,6 +1260,12 @@ const emptySpecForm = (): SpecEdits => ({
   body: "",
 });
 
+function recordOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 function specPackageOf(spec: Record<string, unknown>): {
   namespace: string;
   name: string;
@@ -1268,16 +1290,14 @@ function beginEditSpec() {
   specEditError.value = "";
   const value = spec.value;
   const pkg = specPackageOf(value);
-  if (spec.kind === "agent_template") {
+  if (spec.kind === "agent_template" || spec.kind === "app") {
     // 模板的可编辑字段住在嵌套对象里：标题/描述在 metadata，正文对应 prompt.system_prompt。
     const metadata =
       value.metadata && typeof value.metadata === "object" && !Array.isArray(value.metadata)
         ? (value.metadata as Record<string, unknown>)
         : {};
-    const prompt =
-      value.prompt && typeof value.prompt === "object" && !Array.isArray(value.prompt)
-        ? (value.prompt as Record<string, unknown>)
-        : {};
+    const rawPrompt = value.kind === "app" ? recordOf(value.agent_template).prompt : value.prompt;
+    const prompt = recordOf(rawPrompt);
     specForm.value = {
       ...emptySpecForm(),
       title: typeof metadata.title === "string" ? metadata.title : "",
@@ -1377,7 +1397,7 @@ watch(
   () => {
     if (artifactUserPicked.value) return;
     // review 默认对象在文件列表首次出现时才可解析（模板任务另有 agent-template 默认）。
-    if (task.value && task.value.kind !== "agent_template" && viewNode.value === "review") {
+    if (task.value && task.value.kind === "app" && viewNode.value === "review") {
       selectedArtifactId.value = defaultArtifactForNode(
         "review",
         task.value.kind,
@@ -1413,7 +1433,7 @@ watch(
     fileLoading.value = true;
     try {
       const content =
-        draftId && task.value?.kind !== "agent_template"
+        draftId && task.value?.kind !== "agent_template" && task.value?.kind !== "app"
           ? (await readDraftFile(draftId, path)).content
           : await (async () => {
               if (!workspaceId.value) throw new Error(t("workshop.errors.noWorkspace"));
@@ -1457,16 +1477,11 @@ watch(
     const currentTask = task.value;
     const draftId = derived.value.artifacts.draftId;
     const files = derived.value.artifacts.files;
-    if (
-      !currentTask ||
-      !draftId ||
-      viewNode.value !== "review" ||
-      currentTask.kind === "agent_template"
-    )
-      return;
+    if (!currentTask || viewNode.value !== "review" || currentTask.kind !== "app") return;
+    if (!workspaceId.value) return;
     for (const path of files) {
       try {
-        const result = await readDraftFile(draftId, path);
+        const result = await readWorkspaceFile(props.projectId, workspaceId.value, path);
         // 异步读完可能已经换了任务或草稿，不再写回。
         if (
           task.value?.taskId !== currentTask.taskId ||
@@ -1476,13 +1491,14 @@ watch(
         }
         const snap = snapshotsForTask(currentTask.taskId);
         const latest = snap.fileVersions.filter((item) => item.path === path).at(-1);
-        if (latest?.content !== result.content) {
+        const content = new TextDecoder().decode(result.bytes);
+        if (latest?.content !== content) {
           snap.fileVersions.push({
             id: globalThis.crypto?.randomUUID?.() ?? `file-${Date.now()}`,
             path,
             createdAt: new Date().toISOString(),
             source: "agent",
-            content: result.content,
+            content,
           });
           persistSnapshots();
         }
@@ -1580,7 +1596,7 @@ async function confirmReviewAction() {
   actionError.value = "";
   agentNameError.value = "";
   try {
-    if (current.kind === "agent_template") {
+    if (current.kind === "agent_template" || current.kind === "app") {
       if (!agentName.value.trim()) {
         // 报错就近：名字输入框旁显示并聚焦，不再只挤在页面顶部（真机上根本找不到输入框）。
         agentNameError.value = t("workshop.errors.agentNameRequired");
@@ -1599,7 +1615,8 @@ async function confirmReviewAction() {
     }
     // 模板链路把最终采用的名字写进任务记录：刷新后「确认创建」自动补发仍用同一个名字。
     // 用户中途切任务时也只补发起任务自己的记录，不抢当前指针。
-    const confirmedName = current.kind === "agent_template" ? agentName.value.trim() : null;
+    const confirmedName =
+      current.kind === "agent_template" || current.kind === "app" ? agentName.value.trim() : null;
     patchTaskRecord(current.taskId, {
       reviewActionRequested: true,
       ...(confirmedName ? { agentName: confirmedName } : {}),
@@ -1639,7 +1656,7 @@ watch(
       return;
     }
     // Agent Template 链路：save_template / instantiate_agent 各代批一次（one-shot）。
-    if (task.value?.kind === "agent_template") {
+    if (task.value?.kind === "agent_template" || task.value?.kind === "app") {
       const steps = autoApproveTemplateSteps.value;
       for (const request of hitl.requests) {
         for (const step of ["save", "instantiate"] as const) {
@@ -1736,7 +1753,7 @@ watch(
   async (saved) => {
     if (
       saved &&
-      task.value?.kind === "agent_template" &&
+      (task.value?.kind === "agent_template" || task.value?.kind === "app") &&
       task.value.reviewActionRequested &&
       !derived.value.artifacts.createdAgent &&
       !createConfirmationSent.value
@@ -1783,7 +1800,7 @@ watch(
 );
 
 const testTarget = computed<AgentTarget | null>(() => {
-  if (task.value?.kind === "agent_template") {
+  if (task.value?.kind === "agent_template" || task.value?.kind === "app") {
     const id = derived.value.artifacts.createdAgent?.agent_id;
     const name = derived.value.artifacts.createdAgent?.agent_name;
     if (typeof id === "string" && typeof name === "string") {
@@ -2013,7 +2030,7 @@ function onSelectTestCase(id: string) {
 /** 非模板产物（Skill/Operation）测的是"加载了该成员的测试 Agent"，
  * 不是产物本身——进入测试节点必须提示用户先让构造 Agent 准备环境。 */
 const showEnvPrepareHint = computed(
-  () => task.value !== null && task.value.kind !== "agent_template",
+  () => task.value !== null && task.value.kind !== "agent_template" && task.value.kind !== "app",
 );
 
 /** 本次产物要挂载的成员与版本：安装回执的 member_records 是权威（含版本），
@@ -3224,7 +3241,7 @@ watch(
 watch(
   () => [task.value?.taskId ?? null, reviewTemplateModel.value] as const,
   () => {
-    if (task.value?.kind !== "agent_template") return;
+    if (task.value?.kind !== "agent_template" && task.value?.kind !== "app") return;
     if (agentNameDirty.value || agentName.value.trim()) return;
     const model = reviewTemplateModel.value;
     if (!model) return;
@@ -3245,7 +3262,7 @@ watch(
   },
   { immediate: true },
 );
-const artifactKinds: WorkshopArtifactKind[] = ["skill", "operation", "agent_template"];
+const artifactKinds: WorkshopArtifactKind[] = ["skill", "operation", "agent_template", "app"];
 
 /** 所有非空用例都跑过一轮（各自对应到一轮执行）才算测完。 */
 const testingComplete = computed(() => {
@@ -3292,6 +3309,22 @@ const packageInfo = computed(() => {
   } | null;
 });
 const exportTarget = computed(() => {
+  if (task.value?.kind === "app") {
+    const saved = derived.value.artifacts.savedTemplate;
+    const id = saved?.template_id;
+    if (typeof id !== "string" || !id || !appPackageRoot.value) return null;
+    const metadata = recordOf(templatePreview.value?.metadata);
+    const namespace = typeof metadata.namespace === "string" ? metadata.namespace : "";
+    const name = typeof metadata.name === "string" ? metadata.name : "";
+    const revision = typeof saved?.revision === "number" ? saved.revision : 1;
+    const version = `0.1.${Math.max(revision - 1, 0)}`;
+    const filename =
+      namespace && name ? `${namespace}.${name}-${version}.zip` : `agent-app-${id}.zip`;
+    return {
+      path: agentAppBundleExportPath(props.projectId, id, appPackageRoot.value),
+      filename,
+    };
+  }
   if (task.value?.kind === "agent_template") {
     const saved = derived.value.artifacts.savedTemplate;
     const id = saved?.template_id;
@@ -3370,7 +3403,7 @@ watch(
 
 /** 上传入口只对能力包任务开放：agent_template 交付的是模板包，不是 Hub 能力包格式。 */
 const hubUploadAvailable = computed(
-  () => task.value !== null && task.value.kind !== "agent_template" && packageInfo.value != null,
+  () => task.value !== null && task.value.kind === "skill" && packageInfo.value != null,
 );
 
 async function uploadToHub() {
@@ -3424,7 +3457,7 @@ const nextLabel = computed(() => {
   if (key === "generation") return t("workshop.actions.toReview");
   // 审阅页的主按钮就是这一步的「下一步」：Skill/Operation 是安装，模板是保存并创建。
   if (key === "review")
-    return task.value.kind === "agent_template"
+    return task.value.kind === "agent_template" || task.value.kind === "app"
       ? t("workshop.review.saveAndCreate")
       : t("workshop.review.install");
   if (key === "testing") return t("workshop.actions.finishTesting");
@@ -3976,7 +4009,7 @@ const qualityTarget = computed(() => {
 
 /** 进化入口目标：能力全名（不含版本，按包目录最新解析）。 */
 const evolutionTarget = computed(() => {
-  if (!task.value || task.value.kind === "agent_template") return null;
+  if (!task.value || (task.value.kind !== "skill" && task.value.kind !== "operation")) return null;
   const info = packageInfo.value;
   const namespace = typeof info?.namespace === "string" ? info.namespace : "";
   const name = typeof info?.name === "string" ? info.name : "";
@@ -4606,6 +4639,54 @@ onMounted(async () => {
                       </template>
                     </div>
                   </template>
+                  <template v-else-if="specAppDoc">
+                    <article class="workshop-spec-doc">
+                      <header class="workshop-spec-doc-head">
+                        <h4>{{ specAppDoc.title }}</h4>
+                        <p v-if="specAppDoc.design.entry" class="workshop-spec-identity">
+                          {{ specAppDoc.design.entry }}
+                        </p>
+                      </header>
+                      <p v-if="specAppDoc.design.description" class="workshop-spec-lead">
+                        {{ specAppDoc.design.description }}
+                      </p>
+                      <dl class="workshop-spec-fields">
+                        <dt>{{ t("workshop.spec.app.purpose") }}</dt>
+                        <dd>{{ specAppDoc.design.purpose || "—" }}</dd>
+                        <template v-if="specAppDoc.design.pages.length">
+                          <dt>{{ t("workshop.spec.app.pages") }}</dt>
+                          <dd>{{ specAppDoc.design.pages.join(" · ") }}</dd>
+                        </template>
+                        <template v-if="specAppDoc.design.interactions.length">
+                          <dt>{{ t("workshop.spec.app.interactions") }}</dt>
+                          <dd>{{ specAppDoc.design.interactions.join(" · ") }}</dd>
+                        </template>
+                        <template v-if="specAppDoc.design.deliverables.length">
+                          <dt>{{ t("workshop.spec.app.deliverables") }}</dt>
+                          <dd>{{ specAppDoc.design.deliverables.join(" · ") }}</dd>
+                        </template>
+                      </dl>
+                      <TemplatePreview :model="specAppDoc.model" />
+                    </article>
+                    <p v-if="specEditError" class="workshop-error">{{ specEditError }}</p>
+                    <div v-if="!readonlyView" class="workshop-inline-actions">
+                      <UiButton
+                        v-if="!editingSpec"
+                        variant="secondary"
+                        size="sm"
+                        @click="beginEditSpec"
+                        >{{ t("workshop.spec.edit") }}</UiButton
+                      >
+                      <template v-else>
+                        <UiButton variant="primary" size="sm" @click="saveSpecEdit">{{
+                          t("workshop.spec.save")
+                        }}</UiButton>
+                        <UiButton variant="ghost" size="sm" @click="cancelEditSpec">{{
+                          t("common.cancel")
+                        }}</UiButton>
+                      </template>
+                    </div>
+                  </template>
                   <template v-else-if="specTemplateDoc">
                     <!-- Agent 模板与 Skill/Operation 同一形态：结构化预览 + 分字段编辑
                        （标题/描述/系统提示词可改，成员列表只读——改成员让构造 Agent 重挑）。 -->
@@ -4678,7 +4759,7 @@ onMounted(async () => {
                   <TemplatePreview v-if="reviewTemplateModel" :model="reviewTemplateModel" />
                   <p v-else class="workshop-muted">{{ t("workshop.review.noTemplate") }}</p>
                   <div
-                    v-if="!readonlyView && task.kind === 'agent_template'"
+                    v-if="!readonlyView && (task.kind === 'agent_template' || task.kind === 'app')"
                     class="workshop-review-action"
                   >
                     <label class="workshop-review-name">

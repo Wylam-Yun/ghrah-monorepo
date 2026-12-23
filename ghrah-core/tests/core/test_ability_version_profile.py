@@ -136,6 +136,7 @@ def test_builtin_source_version_profile(monkeypatch: pytest.MonkeyPatch) -> None
     _assert_no_install_paths(profile.model_dump(mode="json"))
 
 
+@pytest.mark.usefixtures("skill_builtin_tree")
 def test_builtin_skill_member_profile() -> None:
     """内置含 Skill 的包：正文 path 是 ``skills/<name>/SKILL.md``。"""
     profile = build_version_profile(None, "ghrah", "ability-builder", "0.1.1")
@@ -156,6 +157,11 @@ def test_builtin_skill_member_profile() -> None:
     assert skill.scripts == []
 
     _assert_no_install_paths(profile.model_dump(mode="json"))
+
+
+def test_retired_builder_guide_not_shipped() -> None:
+    """能力工坊的旧开发指南只留在测试数据中。"""
+    assert not (builtin_root().path / "ability-builder").exists()
 
 
 def test_builtin_source_package_does_not_fake_mcp() -> None:

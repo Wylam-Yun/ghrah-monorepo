@@ -287,6 +287,48 @@ describe("specDocument / applySpecEdits", () => {
     });
   });
 
+  it("应用型 Spec 拆成应用设计与独立模板预览", () => {
+    const appSpec = {
+      kind: "app",
+      metadata: {
+        namespace: "homechef",
+        name: "coffee_coach",
+        title: "咖啡记录助手",
+        description: "记录每日咖啡并给建议",
+      },
+      purpose: "帮助用户记录咖啡因摄入",
+      design: {
+        pages: ["首页", "统计"],
+        interactions: ["添加记录", "查看趋势"],
+      },
+      delivery: {
+        app: { root: "app", entry: "index.html" },
+        artifacts: ["agent.yaml", "AGENT_TEMPLATE.json", "app/"],
+      },
+      agent_template: {
+        metadata: templateSpec.metadata,
+        model: templateSpec.model,
+        prompt: templateSpec.prompt,
+        available_members: templateSpec.available_members,
+      },
+    };
+    const doc = specDocument(appSpec, "app");
+    expect(doc.view).toBe("app");
+    if (doc.view !== "app") return;
+    expect(doc.title).toBe("咖啡记录助手");
+    expect(doc.design).toEqual({
+      title: "咖啡记录助手",
+      description: "记录每日咖啡并给建议",
+      purpose: "帮助用户记录咖啡因摄入",
+      entry: "app/index.html",
+      pages: ["首页", "统计"],
+      interactions: ["添加记录", "查看趋势"],
+      deliverables: ["agent.yaml", "AGENT_TEMPLATE.json", "app/"],
+    });
+    expect(doc.model.identity).toBe("homechef.coffee_coach");
+    expect(doc.model.systemPrompt).toBe("你是一位中餐大厨。");
+  });
+
   it("模板预览模型对缺字段/半成品防御式取值，不崩", () => {
     const doc = specDocument({ metadata: {}, available_members: [] }, "agent_template");
     expect(doc.view).toBe("template");
@@ -468,8 +510,9 @@ describe("deriveWorkshopState", () => {
       ],
       boundary: null,
       progress,
-      kind: "agent_template",
+      kind: "app",
     });
+    expect(state.artifacts.appPackage?.package_root).toBe("coffee-coach-app");
     expect(state.artifacts.files).toEqual([
       "coffee-coach-app/agent.yaml",
       "coffee-coach-app/app-src/src/App.vue",
@@ -617,7 +660,7 @@ describe("ghrah-spec parsing", () => {
     expect(result).toMatchObject({ status: "valid", kind: "skill", value: { kind: "skill" } });
   });
 
-  it.each(["app", "workbench-app-agent", "future-kind"])(
+  it.each(["workbench-app-agent", "future-kind"])(
     "accepts %s as a generic Spec and preserves its fields",
     (kind) => {
       const value = { kind, title: "App", app: { entry: "index.html" } };

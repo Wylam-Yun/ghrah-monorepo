@@ -82,6 +82,23 @@ abilities:
   - type: end_task
 """
 
+AGENT_CORE_CONTROL_YAML = """\
+manifest: agent
+version: "2"
+metadata:
+  namespace: w1
+  name: consumer
+  description: W1 control duplication
+model:
+  endpoint_name: default
+system_prompt: Use the selected tools.
+max_iterations: 5
+abilities:
+  - type: conversation
+  - type: end_task
+  - ref: ghrah.core.session_info
+"""
+
 DEPLOY = AccessIdentity("project", "deployment", "control", True, "deployment")
 
 AGENT_SCOPED_YAML = """\
@@ -587,6 +604,17 @@ async def test_core_member_is_admitted(store, tmp_path):
     outcome = await tool.execute(make_call(arguments={}), make_services())
     error = str(outcome.data.get("error", ""))
     assert "backend is not supported by the admission layer" not in error
+
+
+async def test_duplicate_control_members_instantiate_once(store, tmp_path):
+    """自动元工具与显式控制成员重叠时，同一个 Ability 只能注册一次。"""
+    assembly, resolved = _resolved(AGENT_CORE_CONTROL_YAML)
+    result = await _materializer(store, assembly, tmp_path).materialize(
+        agent="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", resolved=resolved
+    )
+    names = [item.name for item in result.abilities]
+    assert names.count("conversation") == 1
+    assert names.count("end_task") == 1
 
 
 async def test_migrated_agent_starts_from_existing_facts_without_policy(store, tmp_path):

@@ -1339,6 +1339,8 @@ class StartupGrantMaterializer:
     ) -> AuthorizedToolTable:
         """把选定成员实例化成工具，并把固定 schema、权限范围与接纳绑到包装层。"""
         definitions = {instance.alias: instance for instance in instances}
+        control = list({item.ability_name: item for item in control}.values())
+        control_members = {item.ability_name.rpartition(".")[2] for item in control}
         abilities: list[Any] = instantiate_resolved_abilities(
             control,
             workspace_root=self._workspace_root,
@@ -1351,6 +1353,8 @@ class StartupGrantMaterializer:
             shell_allow_lookup=self._shell_allow_lookup,
         )
         for binding in bindings:
+            if binding.member in control_members:
+                continue
             instance = definitions[binding.alias]
             address = f"operations/{binding.member}"
             visible, available = desired[binding.alias].axes[address]

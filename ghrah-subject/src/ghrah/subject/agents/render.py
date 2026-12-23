@@ -233,7 +233,7 @@ def _config(template: AgentTemplateConfig) -> AgentAssemblyConfig:
         ),
         prompt=AgentAssemblyPrompt(system_prompt=prompt),
         limits=AgentAssemblyLimits(
-            max_iterations=policy.max_iterations,
+            max_iterations=-1,
             communication_timeout=policy.communication_timeout,
         ),
         context=context,

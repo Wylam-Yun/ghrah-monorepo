@@ -28,9 +28,11 @@ from ghrah.subject.ability_creator.hub_upload import publish_to_hub
 from ghrah.subject.ability_creator.service import (
     CreatorError,
     CreatorService,
+    build_agent_app_bundle,
     build_agent_bundle,
     creator_draft_root,
 )
+from ghrah.subject.project.paths import ProjectPaths
 from ghrah.subject.runtime.service_keys import (
     CORE_CATALOG_SERVICE,
     CORE_PORT_SERVICE,
@@ -38,6 +40,7 @@ from ghrah.subject.runtime.service_keys import (
     PROJECT_MANAGER,
     ROOM_MANAGER,
     TEMPLATE_STORE,
+    WORKSPACE_MANAGER,
 )
 from ghrah.subject.template_store.service import AgentTemplateService
 from ghrah.subject.template_store.store import TemplateConflictError, TemplateNotFoundError
@@ -117,6 +120,7 @@ class AbilityCreatorUnit(SubjectUnit):
         self._catalog: Any | None = None
         self._core_ports: Any | None = None
         self._projects: Any | None = None
+        self._workspaces: Any | None = None
         self._rooms: Any | None = None
         install_root = getattr(getattr(config, "ability", None), "install_root", None)
         db_path = getattr(getattr(config, "persistence", None), "db_path", "")
@@ -131,6 +135,7 @@ class AbilityCreatorUnit(SubjectUnit):
                     CORE_PORT_SERVICE,
                     OBSERVER_ENDPOINT,
                     PROJECT_MANAGER,
+                    WORKSPACE_MANAGER,
                 }
             ),
             routes=RouteSpec(commands=ABILITY_CREATOR_COMMANDS),
@@ -155,6 +160,7 @@ class AbilityCreatorUnit(SubjectUnit):
         self._catalog = ctx.get(CORE_CATALOG_SERVICE.name)
         self._core_ports = ctx.get(CORE_PORT_SERVICE.name)
         self._projects = ctx.get(PROJECT_MANAGER.name)
+        self._workspaces = ctx.get(WORKSPACE_MANAGER.name)
         # ROOM_MANAGER 不进 requires（自组装流水线里本单元排在 room 单元之前，
         # 硬依赖会卡住整条装配线）：初始化时顺手取，取不到留 None，用的时候
         # 再从上下文取一次。
@@ -177,6 +183,8 @@ class AbilityCreatorUnit(SubjectUnit):
         self._catalog = None
         self._core_ports = None
         self._rooms = None
+        self._workspaces = None
+        self._projects = None
         self._ctx = None
 
     async def _endpoint_of(self, project_id: str, agent_id: str) -> str | None:
@@ -197,6 +205,29 @@ class AbilityCreatorUnit(SubjectUnit):
             logger.warning("ability creator: 读取 Agent %s 的模型端点失败", agent_id, exc_info=True)
             return None
         return getattr(getattr(view, "model", None), "endpoint_name", None) or None
+
+    async def _project_workspace_root(self, project_id: str) -> Path:
+        """返回项目默认工作区根，用于读取应用型工坊任务的真实构建文件。"""
+        if self._projects is None:
+            raise RuntimeError("project manager is unavailable")
+        result = await self._projects.handle_command("project_get", {"project_id": project_id})
+        project = (result.get("data") or {}).get("project", {})
+        workspaces = project.get("workspaces") or []
+        default = next(
+            (
+                item
+                for item in workspaces
+                if isinstance(item, dict) and item.get("default_for_agents") is True
+            ),
+            workspaces[0] if workspaces else None,
+        )
+        workspace_id = default.get("workspace_id") if isinstance(default, dict) else None
+        if not workspace_id or self._workspaces is None:
+            raise AbilityApiError("workspace_unavailable", "项目没有可用工作区", status=404)
+        record = self._workspaces.get_record(workspace_id)
+        if record is None or record.deleted_at is not None:
+            raise AbilityApiError("workspace_unavailable", "工作区不存在或已删除", status=404)
+        return ProjectPaths.from_locator(record.locator).root
 
     async def handle_command(
         self,
@@ -579,6 +610,12 @@ def _truncate_node_texts(node: dict[str, Any]) -> dict[str, Any]:
 _CREATOR_ERROR_STATUS: dict[str, int] = {
     "invalid_request": 400,
     "invalid_path": 400,
+    "app_manifest_missing": 404,
+    "app_manifest_invalid": 400,
+    "app_kind_mismatch": 400,
+    "app_contract_missing": 400,
+    "app_entry_missing": 404,
+    "app_template_missing": 404,
     "draft_not_found": 404,
     "file_not_found": 404,
     "package_not_found": 404,
@@ -606,6 +643,17 @@ def _creator_error(error: CreatorError) -> AbilityApiError:
         error.message,
         status=_CREATOR_ERROR_STATUS.get(error.code, 500),
     )
+
+
+def _safe_workspace_path(root: Path, relative: str) -> Path:
+    """把请求中的相对包路径限制在项目工作区内。"""
+    value = (relative or "").strip()
+    if not value or value.startswith("/") or "\x00" in value:
+        raise AbilityApiError("invalid_request", "package_root 必须是工作区内相对路径")
+    target = (root / value).resolve()
+    if target != root and root not in target.parents:
+        raise AbilityApiError("invalid_request", "package_root 不得越出工作区")
+    return target
 
 
 def build_ability_creator_router(*, config: Any, unit: AbilityCreatorUnit) -> APIRouter:
@@ -746,6 +794,35 @@ def build_ability_creator_router(*, config: Any, unit: AbilityCreatorUnit) -> AP
             raise _creator_error(error) from error
         metadata = document.get("metadata") or {}
         filename = f"{metadata.get('namespace')}.{metadata.get('name')}-agent.zip"
+        return Response(
+            content=blob,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @router.get("/projects/{project_id}/export/agent-app/{template_id}")
+    async def _export_agent_app_bundle(
+        request: Request, project_id: str, template_id: str, package_root: str = Query()
+    ) -> Response:
+        _guard(request, config)
+        if unit._templates is None:
+            raise AbilityApiError("capability_unavailable", "模板库未初始化")
+        try:
+            workspace_root = await unit._project_workspace_root(project_id)
+            package_path = _safe_workspace_path(workspace_root, package_root)
+        except AbilityApiError:
+            raise
+        except Exception as error:  # noqa: BLE001 - project manager 错误统一折成 workspace 错
+            raise AbilityApiError("workspace_unavailable", str(error)) from error
+        try:
+            record = await unit._templates.get(template_id)
+            blob = build_agent_app_bundle(record.config().document(), record.revision, package_path)
+        except TemplateNotFoundError as error:
+            raise AbilityApiError("not_found", f"模板不存在: {template_id}") from error
+        except CreatorError as error:
+            raise _creator_error(error) from error
+        metadata = record.config().document().get("metadata") or {}
+        filename = f"{metadata.get('namespace')}.{metadata.get('name')}-app.zip"
         return Response(
             content=blob,
             media_type="application/zip",

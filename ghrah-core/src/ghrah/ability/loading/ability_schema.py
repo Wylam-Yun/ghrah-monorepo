@@ -198,6 +198,7 @@ _V1_SKILL_KEYS = frozenset(
 _OPERATION_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SKILL_KEY_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _RESOURCE_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_LEGACY_HYPHENATED_RESOURCE_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9]*(?:-[a-z0-9]+)+$")
 """资源键由相对路径派生（去后缀、``/`` → ``-``），允许数字开头与点号。"""
 
 
@@ -764,7 +765,11 @@ class AbilityDefinition(BaseModel):
                 raise ValueError("非法技能键")
         for skill in self.skills.values():
             for mapping in (skill.assets, skill.references, skill.scripts):
-                if any(not _RESOURCE_KEY_PATTERN.fullmatch(key) for key in mapping):
+                if any(
+                    not _RESOURCE_KEY_PATTERN.fullmatch(key)
+                    and not _LEGACY_HYPHENATED_RESOURCE_KEY_PATTERN.fullmatch(key)
+                    for key in mapping
+                ):
                     raise ValueError("非法附件键")
         if not self.operations and not self.skills:
             raise ValueError("包必须至少有一个成员（Operation 或 Skill）")

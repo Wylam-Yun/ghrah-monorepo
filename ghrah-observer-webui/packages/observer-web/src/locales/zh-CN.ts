@@ -405,7 +405,7 @@ export default {
     readonlyPast: "正在只读回看已走过的节点。",
     staleSnapshot: "生成内容基于旧版 Spec，已过期。",
     immutableNote: "已装进实例的包撤不回来；已启动的 Agent 不会跟随模板新修订自动变化。",
-    kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent 模板" },
+    kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent 模板", app: "应用" },
     nodes: {
       requirements: "需求",
       spec: "Spec",
@@ -460,6 +460,12 @@ export default {
       edit: "编辑",
       save: "保存并发给构造 Agent",
       example: "输入输出例子",
+      app: {
+        purpose: "用途",
+        pages: "页面",
+        interactions: "交互",
+        deliverables: "交付物",
+      },
       field: {
         title: "标题",
         namespace: "命名空间",

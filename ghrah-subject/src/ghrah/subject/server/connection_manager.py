@@ -20,7 +20,7 @@ import asyncio
 import logging
 from typing import Any
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,11 @@ class ConnectionManager:
             raise ValueError(f"Session {session_id} already connected")
 
         await websocket.accept()
+        previous_id = self._client_ids.get(client_id) if client_id is not None else None
+        previous = self._connections.get(previous_id) if previous_id is not None else None
+        if previous_id is not None:
+            self.disconnect(previous_id)
+
         self._connections[session_id] = websocket
         self._subscriptions[session_id] = {"*"}
         self._event_subscriptions[session_id] = set()
@@ -69,6 +74,11 @@ class ConnectionManager:
             f"Observer session connected: {session_id}"
             f"{f', client_id={client_id}' if client_id else ''}"
         )
+        if previous is not None:
+            try:
+                await previous.close()
+            except RuntimeError, OSError, WebSocketDisconnect:
+                logger.debug("Previous Observer socket %s already closed", previous_id)
 
     def disconnect(self, session_id: str) -> None:
         """注销 WebSocket 连接。"""
@@ -79,20 +89,6 @@ class ConnectionManager:
         for cid in stale_cids:
             del self._client_ids[cid]
         logger.info(f"Observer session disconnected: {session_id}")
-
-    def disconnect_by_client_id(self, client_id: str) -> str | None:
-        """根据 client_id 断开旧 session。
-
-        Returns:
-            被断开的 session_id，如果没有找到返回 None
-        """
-        old_session_id = self._client_ids.pop(client_id, None)
-        if old_session_id is None:
-            return None
-        if old_session_id in self._connections:
-            self.disconnect(old_session_id)
-            logger.info(f"Evicted stale session {old_session_id} for client_id={client_id}")
-        return old_session_id
 
     def get_connection(self, session_id: str) -> WebSocket | None:
         """获取指定 session 的 WebSocket 连接。"""

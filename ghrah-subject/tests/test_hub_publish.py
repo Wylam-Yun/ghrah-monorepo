@@ -26,14 +26,13 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_package_import_endpoint import MANIFEST, PING_SOURCE
 
 from ghrah.subject.ability_creator.hub_upload import publish_to_hub, sha256_hex
 from ghrah.subject.ability_creator.service import CreatorError, CreatorService
 from ghrah.subject.config import SubjectConfig
 from ghrah.subject.units.ability_control import register_ability_control_error_handlers
 from ghrah.subject.units.ability_creator import build_ability_creator_router
-
-from test_package_import_endpoint import MANIFEST, PING_SOURCE
 
 
 def _package_zip(manifest: str = MANIFEST, source: str = PING_SOURCE) -> bytes:
@@ -56,7 +55,9 @@ class MockHub:
             def log_message(self, *_args: Any) -> None:
                 pass
 
-            def _send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
+            def _send(
+                self, status: int, body: bytes, content_type: str = "application/json"
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
@@ -78,9 +79,7 @@ class MockHub:
                         # multipart 段：头部与内容以空行分隔，尾部 \r\n 剥掉。
                         file_bytes = part.split(b"\r\n\r\n", 1)[-1].rstrip(b"\r\n")
                     elif b'name="uploaded_by"' in part:
-                        uploaded_by = (
-                            part.split(b"\r\n\r\n", 1)[-1].rstrip(b"\r\n").decode("utf-8")
-                        )
+                        uploaded_by = part.split(b"\r\n\r\n", 1)[-1].rstrip(b"\r\n").decode("utf-8")
                 identity = hub._identity_of(file_bytes)
                 hub.uploads.append({"uploaded_by": uploaded_by, "size": len(file_bytes)})
                 if identity is None:
@@ -241,9 +240,7 @@ async def test_publish_hub_unreachable(tmp_path: Path) -> None:
 # ───────────────────── HTTP 端点层 ─────────────────────
 
 
-def _endpoint_client(
-    tmp_path: Path, *, hub_url: str = ""
-) -> tuple[TestClient, CreatorService]:
+def _endpoint_client(tmp_path: Path, *, hub_url: str = "") -> tuple[TestClient, CreatorService]:
     install_root = tmp_path / "ability"
     install_root.mkdir(parents=True)
     service = CreatorService(draft_root=tmp_path / "drafts", install_root=install_root)

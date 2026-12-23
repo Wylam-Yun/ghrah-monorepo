@@ -159,7 +159,7 @@ def _build_config(spec: AgentAssemblySpec, workspace_root: str | None) -> AgentC
         endpoint_name=config.model.endpoint_name,
         description=config.description,
         system_prompt=config.prompt.system_prompt,
-        max_iterations=config.limits.max_iterations,
+        max_iterations=-1,
         communication_timeout=config.limits.communication_timeout,
         window=window,
         context=_build_context(spec),
@@ -372,7 +372,7 @@ def prepare_member_requests(
 ) -> tuple[list[dict[str, Any]], list[ResolvedAbility]]:
     """一次解析产出运行成员和逐成员快照输入，恢复时只接受已有版本证据。"""
     if not isinstance(source, BuiltinAbilitySource):
-        return members, _resolve_catalog_members(source, members)
+        return _resolve_catalog_members(source, members)
 
     requests: list[dict[str, Any]] = []
     resolved: list[ResolvedAbility] = []
@@ -503,14 +503,31 @@ def prepare_member_requests(
             wire["package_digest"] = capture.digest
             requests.append(wire)
             resolved.append(_resolved_member(manifest, request, version=version, capture=capture))
-    return requests, resolved
+    return _deduplicate_member_requests(requests, resolved)
+
+
+def _deduplicate_member_requests(
+    requests: list[dict[str, Any]], resolved: list[ResolvedAbility]
+) -> tuple[list[dict[str, Any]], list[ResolvedAbility]]:
+    """按成员全名同步去重：wire 请求与解析结果必须保留同一首次出现。"""
+    seen: set[str] = set()
+    unique_requests: list[dict[str, Any]] = []
+    unique_resolved: list[ResolvedAbility] = []
+    for request, ability in zip(requests, resolved, strict=True):
+        if ability.ability_name in seen:
+            continue
+        seen.add(ability.ability_name)
+        unique_requests.append(request)
+        unique_resolved.append(ability)
+    return unique_requests, unique_resolved
 
 
 def _resolve_catalog_members(
     source: BuiltinAbilitySource, members: list[dict[str, Any]]
-) -> list[ResolvedAbility]:
+) -> tuple[list[dict[str, Any]], list[ResolvedAbility]]:
     """兼容仅提供清单查询的能力目录。"""
     resolved: list[ResolvedAbility] = []
+    requests: list[dict[str, Any]] = []
     for item in members:
         raw = item.get("permissions")
         request = AgentMemberPermissions.model_validate(raw) if raw is not None else None
@@ -524,12 +541,21 @@ def _resolve_catalog_members(
             except Exception as error:  # noqa: BLE001 — 统一折成装配错误
                 raise AssemblyError(f"package not resolvable: {package}: {error}") from error
             for manifest in manifests:
+                requests.append(
+                    {
+                        **item,
+                        "member": manifest.full_name,
+                        "type": "skill" if manifest.implementation.type == "skill" else "operation",
+                        "whole_container": False,
+                    }
+                )
                 resolved.append(_resolved_member(manifest, request, version=item.get("version")))
             continue
         # 入参先过 Core 的成员实体：全名/类型/版本层/轴在这里统一校验一次。
         entity = parse_spec_member(item)
+        requests.append(item)
         resolved.append(_resolve_member(source, entity.member, request, version=entity.version))
-    return resolved
+    return _deduplicate_member_requests(requests, resolved)
 
 
 def config_to_snapshot(config: AgentConfig) -> dict[str, Any]:
@@ -540,7 +566,7 @@ def config_to_snapshot(config: AgentConfig) -> dict[str, Any]:
         "endpoint_name": config.endpoint_name,
         "description": config.description,
         "system_prompt": config.system_prompt,
-        "max_iterations": config.max_iterations,
+        "max_iterations": -1,
         "communication_timeout": config.communication_timeout,
         "window": asdict(config.window) if config.window is not None else None,
         "context": asdict(config.context) if config.context is not None else None,
@@ -566,7 +592,7 @@ def config_from_snapshot(data: dict[str, Any]) -> AgentConfig:
         endpoint_name=data.get("endpoint_name"),
         description=str(data.get("description") or ""),
         system_prompt=str(data.get("system_prompt") or ""),
-        max_iterations=int(data.get("max_iterations", -1)),
+        max_iterations=-1,
         communication_timeout=float(data.get("communication_timeout", 300.0)),
         window=WindowConfig(**window) if isinstance(window, dict) else None,
         context=ContextConfig(**context) if isinstance(context, dict) else None,

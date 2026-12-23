@@ -174,7 +174,7 @@ function sortTree(nodes: WorkshopArtifactNode[]) {
 export interface WorkshopArtifactTreeInput {
   /** 任务产出的文件路径（来自 derived.artifacts.files）。 */
   files: readonly string[];
-  /** 任务类型：agent_template 任务出现虚拟模板节点。 */
+  /** 任务类型：模板类任务出现虚拟模板节点。 */
   kind: WorkshopArtifactKind;
   /** 任务实际推进到的节点：决定 spec:current 的归属和各阶段门控。 */
   currentNode: WorkshopNodeKey;
@@ -215,7 +215,7 @@ export function buildWorkshopArtifactTree(
   ];
 
   const artifactChildren: WorkshopArtifactNode[] = buildFileTree(input.files, input.furthestNode);
-  if (input.kind === "agent_template") {
+  if (input.kind === "agent_template" || input.kind === "app") {
     artifactChildren.unshift({
       id: "artifact:agent-template",
       labelKey: "workshop.ide.agentTemplate",
@@ -309,7 +309,7 @@ export function defaultArtifactForNode(
     case "generation":
       return files.length > 0 ? `file:${files[0]}` : "validation:current";
     case "review":
-      if (kind === "agent_template") return "artifact:agent-template";
+      if (kind === "agent_template" || kind === "app") return "artifact:agent-template";
       return files.length > 0 ? `file:${files[0]}` : "artifact:empty";
     case "testing":
       return "testing:trace";

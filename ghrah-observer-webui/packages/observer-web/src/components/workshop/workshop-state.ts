@@ -87,10 +87,21 @@ export interface WorkshopArtifacts {
   packageInfo: Record<string, unknown> | null;
   files: string[];
   authoredFiles: Array<{ path: string; member: string; tool: string }>;
+  appPackage: Record<string, unknown> | null;
   install: Record<string, unknown> | null;
   template: Record<string, unknown> | null;
   savedTemplate: Record<string, unknown> | null;
   createdAgent: Record<string, unknown> | null;
+}
+
+export interface AppSpecDesign {
+  title: string;
+  description: string;
+  purpose: string;
+  entry: string;
+  pages: string[];
+  interactions: string[];
+  deliverables: string[];
 }
 
 export interface DerivedWorkshopState {
@@ -223,6 +234,8 @@ function specPreviewKind(value: Record<string, unknown>): WorkshopArtifactKind |
     case "agent-template":
     case "template":
       return "agent_template";
+    case "app":
+      return "app";
     case undefined:
       return value.metadata !== undefined && value.available_members !== undefined
         ? "agent_template"
@@ -322,7 +335,28 @@ export type SpecDocument =
       example: { input: string; output: string };
     }
   | { view: "template"; kind: "agent_template"; title: string; model: TemplatePreviewModel }
+  | { view: "app"; kind: "app"; title: string; design: AppSpecDesign; model: TemplatePreviewModel }
   | { view: "raw"; title: string };
+
+function textList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String).filter(Boolean) : [];
+}
+
+function appSpecDesign(spec: Record<string, unknown>): AppSpecDesign {
+  const metadata = asRecord(spec.metadata);
+  const design = asRecord(spec.design);
+  const delivery = asRecord(spec.delivery);
+  const entry = asRecord(delivery.app);
+  return {
+    title: text(metadata.title),
+    description: text(metadata.description),
+    purpose: text(spec.purpose),
+    entry: [text(entry.root), text(entry.entry)].filter(Boolean).join("/"),
+    pages: textList(design.pages),
+    interactions: textList(design.interactions),
+    deliverables: textList(delivery.artifacts),
+  };
+}
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -382,6 +416,17 @@ export function specDocument(
     const model = templatePreviewModel(spec);
     return { view: "template", kind: "agent_template", title: model.title, model };
   }
+  if (kind === "app") {
+    const design = appSpecDesign(spec);
+    const template = appTemplateOf(spec);
+    return {
+      view: "app",
+      kind: "app",
+      title: design.title,
+      design,
+      model: templatePreviewModel(template),
+    };
+  }
   const tags = Array.isArray(spec.tags) ? spec.tags.map(String) : [];
   return {
     view: "document",
@@ -419,6 +464,20 @@ export function applySpecEdits(
   spec: Record<string, unknown>,
   edits: SpecEdits,
 ): Record<string, unknown> {
+  if (spec.kind === "app") {
+    const next: Record<string, unknown> = { ...spec };
+    const metadata = { ...asRecord(spec.metadata) };
+    const prompt = { ...asRecord(asRecord(spec.agent_template).prompt) };
+    const title = nonBlank(edits.title);
+    if (title) metadata.title = title;
+    const description = nonBlank(edits.description);
+    if (description) metadata.description = description;
+    const systemPrompt = nonBlank(edits.body);
+    if (systemPrompt) prompt.system_prompt = systemPrompt;
+    next.metadata = metadata;
+    next.agent_template = { ...asRecord(spec.agent_template), prompt };
+    return next;
+  }
   // Agent 模板的可编辑字段住在嵌套对象里（metadata.title/description、prompt.system_prompt），
   // 顶层没有这些键——走顶层写入会平白污染模板请求体。嵌套对象必须拷贝覆盖，不突变输入。
   if (spec.metadata !== undefined && spec.available_members !== undefined) {
@@ -455,6 +514,18 @@ export function applySpecEdits(
   const body = nonBlank(edits.body);
   if (body) next.body = body;
   return next;
+}
+
+function appTemplateOf(spec: Record<string, unknown>): Record<string, unknown> {
+  const template = asRecord(spec.agent_template);
+  const metadata = { ...asRecord(template.metadata), ...asRecord(spec.metadata) };
+  const prompt = asRecord(template.prompt);
+  return {
+    ...template,
+    metadata,
+    prompt,
+    available_members: template.available_members ?? [],
+  };
 }
 
 export function parseGhrahSpecTexts(texts: readonly string[]): SpecParseResult {
@@ -565,7 +636,8 @@ function validationSummary(
   events: readonly WorkshopToolEvent[],
   kind: WorkshopArtifactKind,
 ): ValidationSummary {
-  const tool = kind === "agent_template" ? "author_template" : "validate_artifact";
+  const tool =
+    kind === "agent_template" || kind === "app" ? "author_template" : "validate_artifact";
   const relevant = events.filter((event) => event.tool === tool);
   const latest = relevant.at(-1) ?? null;
   const data = latest?.data ?? {};
@@ -629,6 +701,11 @@ function deriveArtifacts(events: readonly WorkshopToolEvent[]): WorkshopArtifact
         .filter((path) => !/(^|\/)(?:pnpm-lock\.yaml|\.DS_Store)$/u.test(path)),
     ),
   ];
+  // 应用由工作区文件构建，不会产生能力包草稿的 build_package 回执。
+  const manifest = generatedFiles
+    .slice()
+    .reverse()
+    .find(({ path }) => path === "agent.yaml" || path.endsWith("/agent.yaml"));
   const draftId =
     (typeof draft?.draft_id === "string" && draft.draft_id) ||
     events
@@ -654,6 +731,9 @@ function deriveArtifacts(events: readonly WorkshopToolEvent[]): WorkshopArtifact
     packageInfo: (draft?.package as Record<string, unknown> | undefined) ?? null,
     files,
     authoredFiles,
+    appPackage: manifest
+      ? { package_root: manifest.path.slice(0, -"agent.yaml".length).replace(/\/$/u, "") || "." }
+      : build,
     install: successData(latestEvent(events, "install_package")),
     template: successData(latestEvent(events, "author_template"))?.template as Record<
       string,

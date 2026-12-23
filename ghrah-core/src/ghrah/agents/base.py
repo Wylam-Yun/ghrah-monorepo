@@ -818,7 +818,7 @@ class ActorAgent:
                     last_action = cm.active_head
                     if checkpoint is not None:
                         self._iteration_state.iteration = checkpoint.iteration
-                        self._iteration_state.max_iterations = checkpoint.max_iterations
+                        self._iteration_state.max_iterations = -1
                         last_action = next(
                             (
                                 node
@@ -1358,9 +1358,7 @@ class ActorAgent:
         cm = self._context_manager
         accumulated_data = dict(checkpoint.accumulated_data) if checkpoint else {}
         emergency_halvings = checkpoint.emergency_halvings if checkpoint else 0
-        if checkpoint is not None and (
-            checkpoint.max_iterations_hook_pending or checkpoint.closing_ability is not None
-        ):
+        if checkpoint is not None and (checkpoint.closing_ability is not None):
             await self._finish_at_iteration_limit(
                 accumulated_data,
                 emergency_halvings,

@@ -11,9 +11,22 @@ from typing import Any
 import pytest
 
 from ghrah.ability.access import AbilityAccessStore, GrantPolicy
+from ghrah.ability.loading import ability_roots
 from ghrah.core.unit import CoreUnitConfig
 from ghrah.manifest.agent import AbilityRef, AgentManifest
 from ghrah.manifest.parser import parse_agent_manifest
+
+
+@pytest.fixture
+def skill_builtin_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """用退役的纯 Skill 包覆盖测试内置目录，保留内核 Skill 的装载覆盖。"""
+    root = ability_roots.path_root(
+        Path(__file__).parents[1] / "fixtures" / "builtin",
+        rank=ability_roots.BUILTIN_ROOT_RANK,
+        source=ability_roots.BUILTIN_ROOT_SOURCE,
+        required=True,
+    )
+    monkeypatch.setattr(ability_roots, "builtin_root", lambda: root)
 
 
 class _TestAgentStore:

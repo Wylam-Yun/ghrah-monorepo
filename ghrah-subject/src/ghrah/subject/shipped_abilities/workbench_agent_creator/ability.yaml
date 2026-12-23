@@ -99,8 +99,8 @@ members:
       template-package:
         path: skills/workbench-app-agent/assets/template/package.json
         media_type: application/json
-        size: 503
-        digest: sha256:ce0b604fa143783b40e11b10362fa3adbfe80e0e4b2ff7923bcc3a7e6da7aa7c
+        size: 500
+        digest: sha256:a43eb2b831a5e096fdaca5267d6c20a15f9fc6aba93aa36b8a1640347d4fd6ae
       template-src-app:
         path: skills/workbench-app-agent/assets/template/src/app.vue
         media_type: application/octet-stream
@@ -111,6 +111,26 @@ members:
         media_type: application/octet-stream
         size: 93
         digest: sha256:bdb8c34a6fa4b660f7ff5647d069ed5aa2f49ee1656abbfd0c1c5538065270b6
+      template-vendor-workbench-app-sdk-index:
+        path: skills/workbench-app-agent/assets/template/vendor/workbench-app-sdk/index.js
+        media_type: application/octet-stream
+        size: 9122
+        digest: sha256:96d2ab0f3b7f9da1dd55e9705b99638a763ce6c82099f39d627e42d19f7b6918
+      template-vendor-workbench-app-sdk-index-d:
+        path: skills/workbench-app-agent/assets/template/vendor/workbench-app-sdk/index.d.ts
+        media_type: application/octet-stream
+        size: 2408
+        digest: sha256:0b742fef8b789e28006804ad108d0262d2902a8e6920e15caf58c99d68ee1283
+      template-vendor-workbench-app-sdk-package:
+        path: skills/workbench-app-agent/assets/template/vendor/workbench-app-sdk/package.json
+        media_type: application/json
+        size: 584
+        digest: sha256:a49469749e6f96c23471944143d232631a7db1255cef8078a130af51e681f81e
+      template-vendor-workbench-app-sdk-readme:
+        path: skills/workbench-app-agent/assets/template/vendor/workbench-app-sdk/README.md
+        media_type: text/markdown
+        size: 1642
+        digest: sha256:f5b33c10e748170e43f8ca6d386a230aa7740fc1531181eafb6703361b9b5164
       template-vite-config:
         path: skills/workbench-app-agent/assets/template/vite.config.js
         media_type: application/octet-stream

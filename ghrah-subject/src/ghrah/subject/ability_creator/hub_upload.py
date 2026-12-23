@@ -18,7 +18,6 @@ Hub 原生行为——接受幂等还是 409 拒绝。本模块因此对两种�
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -62,7 +61,7 @@ async def _download_registered(
             if response.status != 200:
                 return None
             return await response.read()
-    except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+    except TimeoutError, aiohttp.ClientError, OSError:
         return None
 
 
@@ -99,17 +98,13 @@ async def publish_to_hub(
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             form = aiohttp.FormData()
-            form.add_field(
-                "file", blob, filename=filename, content_type="application/zip"
-            )
+            form.add_field("file", blob, filename=filename, content_type="application/zip")
             form.add_field("uploaded_by", uploaded_by)
             try:
-                async with session.post(
-                    _api(base_url, "/packages"), data=form
-                ) as response:
+                async with session.post(_api(base_url, "/packages"), data=form) as response:
                     status = response.status
                     body = await response.read()
-            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+            except (TimeoutError, aiohttp.ClientError, OSError) as error:
                 raise CreatorError(
                     "hub_unreachable", f"Hub 连接失败: {type(error).__name__}: {error}"
                 ) from error
@@ -121,7 +116,7 @@ async def publish_to_hub(
                     parsed = json.loads(body.decode("utf-8", errors="replace"))
                     if isinstance(parsed, dict):
                         result["hub_receipt"] = parsed
-                except (ValueError, UnicodeDecodeError):
+                except ValueError, UnicodeDecodeError:
                     pass
                 return result
 
@@ -146,7 +141,7 @@ async def publish_to_hub(
             )
     except CreatorError:
         raise
-    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+    except (TimeoutError, aiohttp.ClientError, OSError) as error:
         raise CreatorError(
             "hub_unreachable", f"Hub 连接失败: {type(error).__name__}: {error}"
         ) from error

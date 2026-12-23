@@ -69,6 +69,7 @@ export class ServerClient {
   protected _onReconnectedCallbacks: Array<() => void> = [];
 
   private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     protected _serverUrl: string,
@@ -113,11 +114,18 @@ export class ServerClient {
 
   async disconnect(): Promise<void> {
     this._running = false;
-    this._clearHeartbeat();
-    if (this._ws !== null) {
-      this._ws.close();
-      this._ws = null;
+    if (this._reconnectTimer !== null) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
     }
+    this._reconnectAttempt = 0;
+    this._clearHeartbeat();
+    const ws = this._ws;
+    this._ws = null;
+    if (ws === null) return;
+    const wasOpen = ws.readyState === WS_OPEN;
+    ws.close();
+    if (wasOpen) this._notifyDisconnected();
   }
 
   async send(message: ServerMessage): Promise<void> {
@@ -214,12 +222,15 @@ export class ServerClient {
     return delay + jitter;
   }
 
-  protected async _doConnect(url: string): Promise<void> {
+  protected async _doConnect(url: string): Promise<WebSocketLike> {
     return new Promise((resolve, reject) => {
       const ws = this._wsFactory(url);
+      this._ws = ws;
+      let opened = false;
 
       ws.onopen = () => {
-        this._ws = ws;
+        if (this._ws !== ws) return;
+        opened = true;
         this._resetConnectionState();
         this._startHeartbeat();
         const isReconnect = this._reconnectAttempt > 0;
@@ -229,43 +240,56 @@ export class ServerClient {
           this._notifyConnected();
         }
         this._reconnectAttempt = 0;
-        resolve();
+        resolve(ws);
       };
 
       ws.onmessage = (event) => {
-        this._processMessage(event.data);
+        if (this._ws === ws) this._processMessage(event.data);
       };
 
       ws.onclose = () => {
+        if (!opened) reject(new ConnectionError("WebSocket closed before connecting"));
+        if (this._ws !== ws) return;
         this._ws = null;
         this._clearHeartbeat();
+        if (!opened) return;
         this._notifyDisconnected();
-        if (this._running) {
-          this._scheduleReconnect();
-        }
+        this._scheduleReconnect();
       };
 
       ws.onerror = () => {
-        if (this._ws === null || this._ws.readyState !== WS_OPEN) {
-          reject(new ConnectionError("Failed to connect to server"));
-        }
+        if (opened || this._ws !== ws) return;
+        this._ws = null;
+        reject(new ConnectionError("Failed to connect to server"));
+        ws.close();
       };
     });
   }
 
-  protected async _scheduleReconnect(): Promise<void> {
+  protected _scheduleReconnect(): void {
+    if (!this._running || this._ws !== null || this._reconnectTimer !== null) return;
     this._reconnectAttempt++;
     const delay = this._reconnectDelay();
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._running && this._ws === null) void this._reconnect();
+    }, delay);
     this._notifyReconnecting();
-    await new Promise((r) => setTimeout(r, delay));
-    if (!this._running) return;
+  }
+
+  private async _reconnect(): Promise<void> {
+    let socket: WebSocketLike | undefined;
     try {
-      const url = this._buildUrl();
-      await this._doConnect(url);
+      socket = await this._doConnect(this._buildUrl());
+      if (this._ws !== socket) return;
       await this._resubscribe();
-      await this._syncInitialState();
+      if (this._ws === socket) await this._syncInitialState();
     } catch {
-      this._scheduleReconnect();
+      if (socket !== undefined && this._ws === socket) {
+        socket.close();
+      } else {
+        this._scheduleReconnect();
+      }
     }
   }
 

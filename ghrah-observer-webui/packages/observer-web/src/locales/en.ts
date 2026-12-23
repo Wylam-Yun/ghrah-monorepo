@@ -428,7 +428,7 @@ export default {
     staleSnapshot: "Generated content is based on an older Spec and is stale.",
     immutableNote:
       "Installed packages cannot be withdrawn, and running agents do not follow new template revisions automatically.",
-    kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent template" },
+    kinds: { skill: "Skill", operation: "Operation", agent_template: "Agent template", app: "App" },
     nodes: {
       requirements: "Requirements",
       spec: "Spec",
@@ -485,6 +485,12 @@ export default {
       edit: "Edit",
       save: "Save and send to builder",
       example: "Input / output example",
+      app: {
+        purpose: "Purpose",
+        pages: "Pages",
+        interactions: "Interactions",
+        deliverables: "Deliverables",
+      },
       field: {
         title: "Title",
         namespace: "Namespace",

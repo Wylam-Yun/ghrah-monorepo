@@ -26,6 +26,7 @@ from importlib import resources
 from typing import Any
 
 from ghrah.subject.core_cluster.registry import ABILITY_CREATOR_VERSION
+from ghrah.subject.shipped_agent_templates.workshop_members import workshop_kernel_members
 
 __all__ = [
     "BUILDER_TEMPLATE_DESCRIPTION",
@@ -93,48 +94,9 @@ _WORKBENCH_SKILL_MEMBERS: tuple[tuple[str, str], ...] = (
     ("material-html", "ghrah.workbench_agent_creator.material-html"),
 )
 
-_KERNEL_MEMBERS: tuple[tuple[str, str], ...] = (
-    ("conversation", "ghrah.core.conversation"),
-    ("end_task", "ghrah.core.end_task"),
-    ("load_skill", "ghrah.core.load_skill"),
-)
-
-_KERNEL_OPERATION_PACKAGES: tuple[tuple[str, str], ...] = (
-    ("shell", "ghrah.shell.execute_command"),
-    ("fs", "ghrah.fs.delete_file"),
-    ("fs", "ghrah.fs.edit_file"),
-    ("fs", "ghrah.fs.list_directory"),
-    ("fs", "ghrah.fs.move_file"),
-    ("fs", "ghrah.fs.read_file"),
-    ("fs", "ghrah.fs.search_files"),
-    ("fs", "ghrah.fs.write_file"),
-)
-
 
 def _member_entries() -> list[dict[str, Any]]:
-    members: list[dict[str, Any]] = []
-    for _key, full_name in _KERNEL_MEMBERS:
-        members.append(
-            {
-                "namespace": "ghrah",
-                "name": "core",
-                "member": full_name,
-                "type": "operation",
-                "version": None,
-                "ability_type": "kernel",
-            }
-        )
-    for name, full_name in _KERNEL_OPERATION_PACKAGES:
-        members.append(
-            {
-                "namespace": "ghrah",
-                "name": name,
-                "member": full_name,
-                "type": "operation",
-                "version": None,
-                "ability_type": "kernel",
-            }
-        )
+    members = workshop_kernel_members()
     for key in _BUILDER_OPERATION_KEYS:
         members.append(
             {
@@ -160,9 +122,7 @@ def _member_entries() -> list[dict[str, Any]]:
     return members
 
 
-#: 模板 ``available_members`` 出厂值：3 个控制/读取成员 + 8 个 shell/fs 内核工具
-#: + 15 个构造工具 + 2 个
-#: Workbench 开发手册 skill。预装包按版本引用（external）。
+#: 共享内核成员、15 个构造工具和 2 份 Workbench 手册。
 BUILDER_MEMBERS: list[dict[str, Any]] = _member_entries()
 
 

@@ -138,15 +138,11 @@ skill 不参与工具面（不产 tool schema）；它由 `load_skill` 按需把
 
 ```text
 ghrah-core/src/ghrah/ability/builtin/          # 内置树根（随源码分发）
-├── ability-builder/                           # 纯 skill 包：只有 skills/
-│   ├── ability.yaml
-│   └── skills/ability-package-development-guide/SKILL.md
 ├── cluster/                                   # operation 包
 │   ├── ability.yaml
 │   └── operations/*.py
 ├── core/                                      # 元工具 + 循环控制成员
 ├── fs/                                        # 文件读写
-├── mcp/                                       # MCP 接入相关
 └── shell/                                     # 命令执行
 ```
 

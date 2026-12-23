@@ -613,7 +613,7 @@ def test_cli_rejects_missing_output(tmp_path: Path) -> None:
 
 def test_builtin_package_can_be_rebuilt(tmp_path: Path) -> None:
     """内置规范包可用 ``--builtin`` 重建并通过 ``--check``。"""
-    source = Path(__file__).parents[3] / "src" / "ghrah" / "ability" / "builtin" / "ability-builder"
+    source = Path(__file__).parents[2] / "fixtures" / "builtin" / "ability-builder"
     root = tmp_path / "ability-builder"
     shutil.copytree(source, root)
     first = build(root, builtin=True)

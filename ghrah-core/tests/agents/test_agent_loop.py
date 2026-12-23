@@ -29,6 +29,7 @@ from ghrah.ability.execution.invocation import OperationCall
 from ghrah.chat.content import ReasoningBlock, TextBlock, ToolCallBlock
 from ghrah.chat.format import LLMResponse
 from ghrah.chat.message import ChatMessage
+from ghrah.context.turn_pause import PauseCheckpoint
 from ghrah.core.config import AgentConfig
 from ghrah.core.events import CoreEventType
 from ghrah.core.exceptions import AgentError, HookError
@@ -569,6 +570,70 @@ class TestDriveLoop:
         assert agent._iteration_state.is_unlimited is True
 
     @pytest.mark.asyncio
+    async def test_legacy_pause_checkpoint_restores_unlimited_iterations(self) -> None:
+        """旧检查点的正数预算与待收尾标记不得恢复运行时上限。"""
+
+        class FailingMaxIterationsHook(Hook):
+            """旧上限标记被误消费时让测试立即失败。"""
+
+            hook_point = HookPoint.ON_MAX_ITERATIONS
+
+            async def should_trigger(
+                self, call: OperationCall, services: ExecutionServices
+            ) -> bool:
+                return True
+
+            async def execute(
+                self,
+                call: OperationCall,
+                services: ExecutionServices,
+                result: ActionResult | None = None,
+            ) -> HookResult:
+                raise AssertionError("legacy max-iterations marker was replayed")
+
+        agent = _create_agent()
+        agent.register_ability(MockAbility(name="conversation"))
+        closing_ability = MockAbility(name="closing")
+        agent.register_ability(closing_ability)
+        agent._all_hooks.append(FailingMaxIterationsHook())
+        mock_llm = _make_mock_llm("reply")
+        mock_llm.generate.side_effect = [
+            LLMResponse(content_blocks=[TextBlock(text="first")]),
+            RuntimeError("legacy checkpoint did not resume normally"),
+        ]
+        agent._llm = mock_llm
+        agent._all_hooks.append(
+            MockHook(hook_point=HookPoint.AFTER_ACTION, result=HookResult.stop())
+        )
+        agent._iteration_state.max_iterations = -1
+        agent._iteration_state.reset()
+
+        legacy_checkpoint = PauseCheckpoint(
+            node_id="legacy-node",
+            branch_id="legacy-branch",
+            iteration=29,
+            max_iterations=30,
+            accumulated_data={},
+            emergency_halvings=0,
+            max_iterations_hook_pending=True,
+        )
+        await agent._drive_loop(checkpoint=legacy_checkpoint)
+        assert agent._iteration_state.max_iterations == -1
+        assert mock_llm.generate.call_count == 1
+
+        closing_checkpoint = PauseCheckpoint(
+            node_id="closing-node",
+            branch_id="closing-branch",
+            iteration=29,
+            max_iterations=30,
+            accumulated_data={},
+            emergency_halvings=0,
+            closing_ability="closing",
+        )
+        await agent._drive_loop(checkpoint=closing_checkpoint)
+        assert closing_ability.execute_count == 1
+
+    @pytest.mark.asyncio
     async def test_toolcall_end_task_stops_loop(self) -> None:
         """LLM 通过 toolcall 调用 end_task 后应只执行一次并终止循环。"""
         from ghrah.ability.builtin.core.operations.end_task import EndTaskAbility
@@ -850,6 +915,43 @@ class TestReceiveIntegration:
         assert reply.content == "Hello!"
         assert reply.type == MessageType.RESULT
         assert reply.reply_to == message.id
+
+    @pytest.mark.asyncio
+    async def test_receive_text_reply_without_conversation_does_not_close(self) -> None:
+        """缺 conversation 时纯文本轮必须留下 no_action 而不是成功收尾。"""
+        agent = _create_agent()
+        agent.register_ability(MockAbility(name="read_file"))
+        agent._iteration_state.max_iterations = 1
+        agent._iteration_state.reset()
+
+        mock_llm = _make_mock_llm("unclosed reply")
+        agent._llm = mock_llm
+
+        await agent._drive_loop()
+
+        assert mock_llm.generate.call_count == 1
+        assert agent._context_manager.active_head.ability_names == ["no_action"]
+        assert agent._iteration_state.last_action_result is None
+
+    @pytest.mark.asyncio
+    async def test_receive_text_reply_with_conversation_closes_turn(self) -> None:
+        """conversation 能力负责把纯文本响应转成 RESULT 并触发轮次收尾。"""
+        from ghrah.ability.builtin.core.operations.conversation import ConversationAbility
+
+        agent = _create_agent()
+        agent.register_ability(ConversationAbility())
+        agent._iteration_state.max_iterations = -1
+        agent._iteration_state.reset()
+
+        mock_llm = _make_mock_llm("final answer")
+        agent._llm = mock_llm
+
+        message = _make_message("hi")
+        reply = await agent.receive(message)
+
+        assert mock_llm.generate.call_count == 1
+        assert reply.content == "final answer"
+        assert reply.type == MessageType.RESULT
 
     @pytest.mark.asyncio
     async def test_receive_no_ability_raises_error(self) -> None:
@@ -2090,6 +2192,7 @@ class TestCompactionDecisionSeam:
         agent.register_ability(MockAbility(name="conversation"))
         mock_llm = _make_mock_llm_with_usage(input_tokens=1200)
         agent._llm = mock_llm
+        agent._all_hooks.append(StopAfterOneHook())
         agent._iteration_state.reset()
         await agent._drive_loop()
 
@@ -2108,6 +2211,7 @@ class TestCompactionDecisionSeam:
         agent.register_ability(MockAbility(name="conversation"))
         agent._context_manager.record_window_occupied(500)
         agent._llm = _make_mock_llm("no usage response")
+        agent._all_hooks.append(StopAfterOneHook())
         agent._iteration_state.reset()
         await agent._drive_loop()
 
@@ -2163,6 +2267,7 @@ class TestCompactionDecisionSeam:
         agent.register_ability(MockAbility(name="conversation"))
         mock_llm = _make_mock_llm_with_usage(input_tokens=900)
         agent._llm = mock_llm
+        agent._all_hooks.append(StopAfterOneHook())
         agent._iteration_state.reset()
         await agent._drive_loop()
 
@@ -2181,6 +2286,7 @@ class TestCompactionDecisionSeam:
         agent.register_ability(MockAbility(name="conversation"))
         mock_llm = _make_mock_llm_with_usage(input_tokens=100)
         agent._llm = mock_llm
+        agent._all_hooks.append(StopAfterOneHook())
         agent._iteration_state.reset()
         await agent._drive_loop()
 

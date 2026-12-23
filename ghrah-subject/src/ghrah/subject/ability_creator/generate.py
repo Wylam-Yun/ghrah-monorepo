@@ -13,8 +13,9 @@ Operation 有两条生成路径：
   函数体来自本模块内的模板。
 - **custom**（``recipe == "custom"``）：调用方提交函数体源码。落盘前经
   :func:`validate_custom_code` 做 **AST 静态检查**（只解析、永不执行）：
-  语法必须可解析、import 限定在白名单、模块级结构必须满足 Operation ABI。
-  动态行为（执行后果）不在本层保证——那是沙箱与 HITL 安装闸门的责任。
+  语法必须可解析、模块级结构必须满足 Operation ABI。import 不设白名单；
+  检测到的风险能力会写入 ``EFFECTS``，供审阅页、包元数据与 HITL 安装闸
+  门展示，本层不提供执行沙箱。
 """
 
 from __future__ import annotations
@@ -202,7 +203,8 @@ def render_operation_module(spec: Mapping[str, Any]) -> str:
     """按固定配方或 custom 源码渲染 ``operations/<key>.py`` 全文。
 
     custom 路径：函数体来自调用方提交的 ``code``，落盘前经
-    :func:`validate_custom_code` 的 AST 静态检查。
+    :func:`validate_custom_code` 的 AST 静态检查；检测到的风险能力写入
+    ``EFFECTS``。
     """
     recipe = validate_operation_spec(spec)
     title = spec["title"].strip()
@@ -220,12 +222,13 @@ def render_operation_module(spec: Mapping[str, Any]) -> str:
         code = spec.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ArtifactError("code", "recipe 为 custom 时必须提供函数体源码")
-        validate_custom_code(code)
+        effects = validate_custom_code(code)
         return (
             _CUSTOM_OPERATION_HEADER.format(
                 title=literals["TITLE"],
                 summary=literals["SUMMARY"],
                 tags=literals["TAGS"],
+                effects=json.dumps(effects, ensure_ascii=False),
             )
             + code.strip()
             + "\n"
@@ -259,63 +262,65 @@ PERMISSIONS: dict[str, object] = {{}}
 TITLE = {title}
 SUMMARY = {summary}
 TAGS = {tags}
-EFFECTS: list[str] = []
+EFFECTS: list[str] = {effects}
 TIMEOUT_MS = 30_000
 RESOURCES = {{"paths": []}}
 EXPOSE = True
 '''
 
 
-#: custom 函数体允许 import 的模块白名单：框架类型 + 标准库安全子集 + 纯计算库。
-#: 执行隔离（沙箱）落地前，这是校验期的静态网；沙箱落地后可按需放宽。
-CUSTOM_IMPORT_WHITELIST: frozenset[str] = frozenset(
+#: import 根名与风险能力标签的对应表；仅为静态披露，不是运行期拦截。
+_IMPORT_RISK_TAGS: Mapping[str, str] = {
+    "io": "filesystem:read",
+    "os": "filesystem:read",
+    "pathlib": "filesystem:read",
+    "shutil": "filesystem:write",
+    "tempfile": "filesystem:write",
+    "subprocess": "shell:execute",
+    "ctypes": "shell:execute",
+    "aiohttp": "net:request",
+    "http": "net:request",
+    "httpx": "net:request",
+    "requests": "net:request",
+    "socket": "net:request",
+    "ssl": "net:request",
+    "urllib": "net:request",
+    "importlib": "dynamic:exec",
+}
+
+#: 会直接触发动态导入或代码执行的内置名；仅覆盖一眼可判定的调用形式。
+_DYNAMIC_EXECUTION_NAMES = frozenset(
     {
-        # 框架
-        "ghrah",
-        "pydantic",
-        # 标准库：纯计算/文本/数据
-        "json",
-        "re",
-        "math",
-        "statistics",
-        "collections",
-        "itertools",
-        "functools",
-        "dataclasses",
-        "typing",
-        "datetime",
-        "time",
-        "unicodedata",
-        "textwrap",
-        "hashlib",
-        "base64",
-        "uuid",
-        "random",
-        "html",
-        "urllib.parse",
-        # 常用纯计算三方库
-        "numpy",
+        "__import__",
+        "builtins.__import__",
+        "builtins.eval",
+        "builtins.exec",
+        "eval",
+        "exec",
+        "os.system",
+        "os.popen",
     }
 )
 
 
-def validate_custom_code(code: str) -> None:
-    """对 custom 函数体做 **AST 静态检查**：只解析，永不执行。
+def validate_custom_code(code: str) -> list[str]:
+    """对 custom 函数体做 **AST 静态检查**，并返回风险能力标签。
 
-    检查五类问题，任何一条命中即抛 :class:`ArtifactError`：
+    检查四类问题，任何一条命中即抛 :class:`ArtifactError`：
 
     1. 语法不可解析；
-    2. import 了白名单外的模块（含 ``from x import y``、相对 import、
-       ``__import__``/``importlib`` 动态导入）；
-    3. 缺少 Operation ABI 的三要素：``Input`` / ``Output`` 类定义、
+    2. 缺少 Operation ABI 的三要素：``Input`` / ``Output`` 类定义、
        ``async def execute(call, services)``；
-    4. 模块级出现了函数/类定义与赋值以外的语句（如顶层 ``print``、
+    3. 模块级出现了函数/类定义与赋值以外的语句（如顶层 ``print``、
        顶层调用），防在校验期 import 时产生副作用。
-    5. ``execute`` 的返回值不是 ``ActionResult`` 信封（2026-12-14 真机
+    4. ``execute`` 的返回值不是 ``ActionResult`` 信封（2026-12-14 真机
        「生成 Google 链接」三用例全挂的教训：custom 函数体返回 ``Output``
        模型，core 运行期信封检查才报 ``Operation must return
        ActionResult``，校验期不拦等于把必挂的代码放进安装）。``Output``
        模型是给校验期用的 schema，不是返回值。
+
+    import 与调用能力只做非阻断披露：检测结果写入生成模块的
+    ``EFFECTS``。本函数不执行源码，也不声称覆盖所有动态行为。
     """
     try:
         tree = ast.parse(code)
@@ -359,20 +364,34 @@ def validate_custom_code(code: str) -> None:
             if not ok
         ]
         raise ArtifactError("code", f"缺少 Operation ABI 必备结构：{missing}")
+    return _scan_effect_tags(tree)
 
 
 def _check_custom_import(node: ast.Import | ast.ImportFrom) -> None:
-    if isinstance(node, ast.Import):
-        modules = [alias.name for alias in node.names]
-    else:
-        # 相对 import（level > 0）一律拒绝：目标不可静态判定。
-        if node.level > 0:
-            raise ArtifactError("code", "不允许相对 import")
-        modules = [node.module or ""]
-    for module in modules:
-        root = module.split(".")[0]
-        if root not in CUSTOM_IMPORT_WHITELIST and module not in CUSTOM_IMPORT_WHITELIST:
-            raise ArtifactError("code", f"不允许 import {module}（白名单外的模块）")
+    # 相对 import（level > 0）一律拒绝：standalone 模块没有稳定包上下文，目标无法安全解析。
+    if isinstance(node, ast.ImportFrom) and node.level > 0:
+        raise ArtifactError("code", "不允许相对 import")
+
+
+def _scan_effect_tags(tree: ast.Module) -> list[str]:
+    """从 AST 静态读取风险能力标签，返回排序去重后的 ``EFFECTS`` 列表。"""
+    effects: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                effect = _IMPORT_RISK_TAGS.get(alias.name.split(".", 1)[0])
+                if effect is not None:
+                    effects.add(effect)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                effect = _IMPORT_RISK_TAGS.get(node.module.split(".", 1)[0])
+                if effect is not None:
+                    effects.add(effect)
+        elif isinstance(node, ast.Call):
+            name = _dotted_name(node.func)
+            if name in _DYNAMIC_EXECUTION_NAMES:
+                effects.add("dynamic:exec")
+    return sorted(effects)
 
 
 #: 返回值被允许的「直接信封构造」形式。core 的运行期信封检查

@@ -98,10 +98,12 @@ def test_operation_members_are_listed(tmp_path):
 def test_v2_definition_facts_are_populated():
     """schema v2（members 列表 + data 包装）也要取证到正文与成员声明。"""
 
-    package = Path(str(resources.files("ghrah.ability.builtin"))) / "ability-builder"
-    task, facts = build_task(package=package)
+    package = (
+        Path(str(resources.files("ghrah.subject.shipped_abilities"))) / "workbench_agent_creator"
+    )
+    task, facts = build_task(package=package, skill="material-html")
 
-    assert task.skill.body == "skills/ability-package-development-guide/SKILL.md"
+    assert task.skill.body == "skills/material-html/SKILL.md"
     assert facts.body_text
     assert facts.body_chars == len(facts.body_text)
     assert facts.declared["body"]["path"] == task.skill.body

@@ -226,8 +226,7 @@ class BuiltinAbilitySource:
             for item in self._builtin_package_members(package):
                 if item.full_name == full_name:
                     return AbilityManifest.model_validate(item.model_dump())
-        # 内置技能成员不在 ``_manifests``（那张表是工具面）；技能包（例如
-        # ``ghrah.ability-builder``）只有技能，必须单独投影，否则整包解析不到。
+        # 内置技能成员不在 ``_manifests``（那张表是工具面）；纯技能包需单独投影。
         skill_manifest = self._builtin_skill_manifests().get(full_name)
         if skill_manifest is not None:
             return AbilityManifest.model_validate(skill_manifest.model_dump())

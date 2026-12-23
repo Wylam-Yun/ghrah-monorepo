@@ -126,6 +126,64 @@ describe("ServerClient", () => {
     });
   });
 
+  it("retries a failed WebSocket handshake once and syncs once after recovery", async () => {
+    const first = createMockWs();
+    const failed = createMockWs();
+    const recovered = createMockWs();
+    const sockets = [first, failed, recovered];
+    const wsFactory = vi.fn(() => sockets.shift() ?? createMockWs());
+    const sync = vi.fn(async () => {});
+    class TestClient extends ServerClient {
+      protected override _syncInitialState = sync;
+    }
+    client = new TestClient("ws://localhost:8080/ws", "observer", {
+      initialReconnectDelay: 1,
+      maxReconnectDelay: 1,
+      wsFactory,
+    });
+    const onReconnected = vi.fn();
+    client.onReconnected(onReconnected);
+    const connect = client.connect();
+    first.onopen!();
+    await connect;
+
+    first.close();
+    first.onclose!();
+    await vi.advanceTimersByTimeAsync(3);
+    failed.onerror!(new Event("error"));
+    failed.close();
+    failed.onclose?.();
+    await vi.advanceTimersByTimeAsync(3);
+
+    expect(wsFactory).toHaveBeenCalledTimes(3);
+    recovered.onopen!();
+    await vi.advanceTimersByTimeAsync(3);
+    expect(onReconnected).toHaveBeenCalledOnce();
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(client.connected).toBe(true);
+    await client.disconnect();
+  });
+
+  it("closes the pending handshake when disconnecting during a retry", async () => {
+    const pending = createMockWs();
+    const wsFactory = vi.fn().mockReturnValueOnce(mockWs).mockReturnValue(pending);
+    client = new ServerClient("ws://localhost:8080/ws", "observer", {
+      initialReconnectDelay: 1,
+      maxReconnectDelay: 1,
+      wsFactory,
+    });
+    await connectClient(client);
+    mockWs.close();
+    mockWs.onclose!();
+    await vi.advanceTimersByTimeAsync(3);
+    await client.disconnect();
+
+    expect(pending.readyState).toBe(WS_CLOSED);
+    pending.onclose?.();
+    await vi.advanceTimersByTimeAsync(3);
+    expect(wsFactory).toHaveBeenCalledTimes(2);
+  });
+
   describe("send()", () => {
     it("throws ConnectionError when not connected", async () => {
       client = createClientWithMockWs();

@@ -90,7 +90,7 @@ class ObserverServer:
         """
         session_id = uuid.uuid4().hex[:16]
 
-        client_id = websocket.query_params.get("client_id")
+        client_id = websocket.query_params.get("client_id") or None
 
         last_seq_id = 0
         try:
@@ -99,13 +99,10 @@ class ObserverServer:
         except ValueError, TypeError:
             last_seq_id = 0
 
-        if client_id:
-            evicted = self._connection_manager.disconnect_by_client_id(client_id)
-            if evicted:
-                logger.info(f"Evicted stale session {evicted} for client_id={client_id}")
-
         try:
             await self._connection_manager.connect(session_id, websocket, client_id=client_id)
+            if self._connection_manager.get_connection(session_id) is not websocket:
+                return
             logger.info(f"Observer WebSocket session established: {session_id}")
 
             welcome_msg = create_command_result(
@@ -155,6 +152,8 @@ class ObserverServer:
                 break
             except Exception as e:
                 logger.warning(f"Failed to receive message from {session_id}: {e}")
+                break
+            if self._connection_manager.get_connection(session_id) is not websocket:
                 break
 
             try:

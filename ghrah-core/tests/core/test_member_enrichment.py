@@ -98,6 +98,7 @@ def test_kernel_member_gets_data_from_builtin_tree() -> None:
     assert (member.axes.visible, member.axes.bind) == (True, False)
 
 
+@pytest.mark.usefixtures("skill_builtin_tree")
 def test_kernel_skill_keeps_media_type_and_path() -> None:
     members = resolve_member_entities(
         [

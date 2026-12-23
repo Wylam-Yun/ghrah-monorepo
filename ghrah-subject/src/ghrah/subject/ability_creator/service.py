@@ -445,14 +445,6 @@ class CreatorService:
                 "detail": "必需的控制成员齐全" if not missing else f"缺少 {missing}",
             }
         )
-        checks.append(
-            {
-                "name": "max_iterations",
-                "ok": request["context_policy"]["max_iterations"] == -1
-                or request["context_policy"]["max_iterations"] > 0,
-                "detail": f"max_iterations={request['context_policy']['max_iterations']}",
-            }
-        )
         checks.append(_store_acceptance(request))
         return {
             "template": request,
@@ -603,6 +595,62 @@ class CreatorService:
 _IDENTITY_SEGMENT = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
+def _safe_package_path(root: Path, relative: str, label: str) -> Path:
+    """把应用包内相对路径约束在包根内，返回绝对路径。"""
+    value = (relative or "").strip().replace("\\", "/")
+    if not value or value.startswith("/") or "\x00" in value:
+        raise CreatorError("invalid_path", f"{label} 必须是包内相对路径", path=label)
+    parts = [part for part in value.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise CreatorError("invalid_path", f"{label} 不得越出包目录", path=label)
+    target = (root / Path(*parts)).resolve()
+    if target != root and root not in target.parents:
+        raise CreatorError("invalid_path", f"{label} 不得越出包目录", path=label)
+    return target
+
+
+def _validate_app_package(root: Path) -> None:
+    """校验 Workbench 应用包的最小结构与入口契约。"""
+    import yaml
+
+    manifest_path = _safe_package_path(root, "agent.yaml", "manifest")
+    if not manifest_path.is_file():
+        raise CreatorError("app_manifest_missing", "应用包缺少 agent.yaml")
+    try:
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as error:
+        raise CreatorError("app_manifest_invalid", f"agent.yaml 不可解析: {error}") from error
+    if not isinstance(manifest, Mapping) or manifest.get("format") != "ghrah.agent-package":
+        raise CreatorError("app_manifest_invalid", "agent.yaml 不是 ghrah.agent-package")
+    if manifest.get("kind") != "app":
+        raise CreatorError("app_kind_mismatch", "应用包必须声明 kind: app")
+    app = manifest.get("app")
+    if not isinstance(app, Mapping):
+        raise CreatorError("app_contract_missing", "kind: app 缺少 app 段")
+    app_root = app.get("root")
+    app_entry = app.get("entry")
+    if not isinstance(app_root, str) or not isinstance(app_entry, str):
+        raise CreatorError("app_contract_missing", "应用包必须声明 app.root 与 app.entry")
+    entry_path = _safe_package_path(root, f"{app_root}/{app_entry}", "app.entry")
+    if not entry_path.is_file():
+        raise CreatorError("app_entry_missing", f"应用入口不存在: {app_root}/{app_entry}")
+    template_member = next(
+        (
+            item
+            for item in manifest.get("members", [])
+            if isinstance(item, Mapping) and item.get("type") == "agent-template"
+        ),
+        None,
+    )
+    template_path = "AGENT_TEMPLATE.json"
+    if isinstance(template_member, Mapping):
+        data = template_member.get("data")
+        if isinstance(data, Mapping) and isinstance(data.get("path"), str):
+            template_path = data["path"]
+    if not _safe_package_path(root, template_path, "agent-template").is_file():
+        raise CreatorError("app_template_missing", f"应用模板不存在: {template_path}")
+
+
 def build_agent_bundle(document: Mapping[str, Any], revision: int) -> bytes:
     """把一份模板文档打成 ``ghrah.agent-package`` zip（内存中组装，不落临时文件）。
 
@@ -671,4 +719,50 @@ def build_agent_bundle(document: Mapping[str, Any], revision: int) -> bytes:
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("agent.yaml", manifest_text)
         archive.writestr("AGENT_TEMPLATE.json", document_text)
+    return buffer.getvalue()
+
+
+def build_agent_app_bundle(
+    document: Mapping[str, Any],
+    revision: int,
+    package_root: Path,
+) -> bytes:
+    """把模板文档与真实工作区应用产物打成 Workbench 可导入的 ``kind: app`` 包。
+
+    ``package_root`` 必须是项目工作区内应用包目录，包含 Workbench 契约的
+    ``agent.yaml``、``AGENT_TEMPLATE.json`` 与 ``app/``。入口先按 Workbench
+    语义核对，再复制清单声明的应用资源；模板文档由模板库回执原样写入。
+    """
+    _validate_app_package(package_root)
+    metadata = document.get("metadata") or {}
+    namespace = str(metadata.get("namespace") or "")
+    name = str(metadata.get("name") or "")
+    if not _IDENTITY_SEGMENT.fullmatch(namespace) or not _IDENTITY_SEGMENT.fullmatch(name):
+        raise CreatorError("invalid_request", f"模板身份非法，无法导出: {namespace!r}.{name!r}")
+    import yaml
+
+    manifest_text = (package_root / "agent.yaml").read_text(encoding="utf-8")
+    manifest = yaml.safe_load(manifest_text)
+    manifest["kind"] = "app"
+    manifest["identity"]["namespace"] = namespace
+    manifest["identity"]["name"] = name
+    manifest["identity"]["version"] = f"0.1.{max(int(revision) - 1, 0)}"
+    for member in manifest.get("members", []):
+        if isinstance(member, Mapping) and member.get("type") == "agent-template":
+            member["member"] = f"{namespace}.{name}"
+            member["data"]["path"] = "AGENT_TEMPLATE.json"
+    manifest_text = yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True)
+    document_text = json.dumps(dict(document), ensure_ascii=False, indent=2) + "\n"
+    excluded = {"agent.yaml", "AGENT_TEMPLATE.json"}
+    app_root = str(manifest.get("app", {}).get("root", "app"))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("agent.yaml", manifest_text)
+        archive.writestr("AGENT_TEMPLATE.json", document_text)
+        for path in sorted(package_root.rglob("*")):
+            if not path.is_file() or path.name in excluded and path.parent == package_root:
+                continue
+            relative = path.relative_to(package_root).as_posix()
+            if relative.startswith(f"{app_root}/"):
+                archive.write(_safe_package_path(package_root, relative, "asset"), relative)
     return buffer.getvalue()

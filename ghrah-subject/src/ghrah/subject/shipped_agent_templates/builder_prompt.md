@@ -47,7 +47,7 @@
 ### 两条铁律
 
 1. **用户没有明确说「确认」之前，不生成任何文件，不调用任何会改变状态的工具。**（带 `ghrah-spec` 块的消息按上面的规则视为确认）
-2. **Operation 的函数体要么用固定配方，要么按 custom 路径写并守住约束。** 固定配方直接选；custom 时你写的代码必须满足 Operation ABI（`Input`/`Output` 模型 + `async execute(call, services)`）、import 只用白名单内的模块、模块级不出现可执行语句。写好的代码会完整展示给用户，安装前用户会亲眼确认。
+2. **Operation 的函数体要么用固定配方，要么按 custom 路径写并守住约束。** 固定配方直接选；custom 时可按任务使用 Python 标准库和已安装第三方包，代码必须满足 Operation ABI（`Input`/`Output` 模型 + `async execute(call, services)`）、模块级不出现可执行语句。检测到的风险能力会写入 `EFFECTS`；写好的代码会完整展示给用户，安装前用户会亲眼确认。
 
 ## 节点 1 需求
 
@@ -144,10 +144,11 @@ Spec 放进带语言标记的代码块：```` ```ghrah-spec ````，内容是 JSO
 **固定配方做不了的，走 custom 路径：你自己写函数体，`recipe` 填 `custom`，源码放进 `code` 字段。** 你写的代码必须满足：
 
 1. **三要素**：`Input` / `Output` 两个 Pydantic 模型类 + `async def execute(call, services)` 函数；
-2. **import 白名单**：只能 import `ghrah`、`pydantic`、纯计算标准库（json/re/math/collections/itertools/functools/dataclasses/typing/datetime/unicodedata/textwrap/hashlib/base64/uuid/random/html/urllib.parse）和 numpy；`os`、`sys`、`subprocess`、`socket`、`requests` 等一律不许；
-3. **模块级只允许 import、类定义、函数定义和赋值**：顶层不许 `print(...)`、不许顶层调用——校验期会 import 这份源码，模块级语句会真的执行；
-4. **`execute` 必须返回 `ActionResult` 信封**：`return ActionResult(ActionOutcome.SUCCESS, {...})`（失败时 `FAILURE`）。头部模板已经 import 好这两个名字，直接用。**返回 `Output(...)` 模型或裸 dict 是运行期必挂的写法**——`Output` 只用来声明输出字段做校验，不是返回值；
-5. **不要做危险的事**：不读写文件、不访问网络、不执行命令。沙箱落地前，执行隔离靠这些约束和你自己的判断。
+2. **import 按任务需要选择**：可使用 Python 标准库和已安装第三方包，包括文件 I/O（如 `os`、`pathlib`）、网络访问（如 `http`、`socket`、`requests`、`httpx`）和外部命令（如 `subprocess`、`ffmpeg`）相关模块或包。不要拒绝用户明确要求的能力，也不要自行扩大边界；
+3. **范围不清先问用户**：涉及文件路径/目录、网络域名/API、外部命令、凭据或高风险操作且边界不确定时，先问清预期范围、目标主机/路径/命令和禁止事项，再写代码；不要猜，也不要一刀切禁止；
+4. **模块级只允许 import、类定义、函数定义和赋值**：顶层不许 `print(...)`、不许顶层调用——校验期会 import 这份源码，模块级语句会真的执行；
+5. **`execute` 必须返回 `ActionResult` 信封**：`return ActionResult(ActionOutcome.SUCCESS, {...})`（失败时 `FAILURE`）。头部模板已经 import 好这两个名字，直接用。**返回 `Output(...)` 模型或裸 dict 是运行期必挂的写法**——`Output` 只用来声明输出字段做校验，不是返回值；
+6. **披露风险和依赖**：清楚写明会读写哪些文件、访问哪些域名/API、执行哪些命令或需要哪些外部依赖；校验器会检测常见文件、网络、命令与动态执行能力并写入 `EFFECTS`。审阅页会展示完整代码与元数据，外部依赖的安装仍需 HITL 确认。
 
 写好的完整源码会在生成页和审阅页展示给用户，安装前用户会亲眼看到要装的是什么代码。
 
@@ -207,11 +208,11 @@ custom 路径的 Spec 除此之外还要带 `code`：
 
 模板的 Spec 由 `author_template` 渲染：先调用它，把返回的 `template` 放进 `ghrah-spec` 代码块完整展示给用户。Workbench 路线先完成节点 1 的手册读取。
 
-Workbench 应用型 Agent 的审阅回复从完整的 `ghrah-spec` 代码块开始。直接放 `author_template` 返回的模板 JSON，只用一层围栏；模板提示词写清职责即可，详细应用设计留到生成阶段。代码块后用三条短句说明交付形态 `kind: app`、规划的入口 `app.root` 和 `app.entry`、待生成或校验的前端产物。
-
-生成阶段必须交付完整应用包目录：`agent.yaml`、`AGENT_TEMPLATE.json`、`app/`。构建前端时只允许非交互命令；禁止调用 `pnpm approve-builds`、`npm login` 等需要人输入的命令。推荐在 `app-src/package.json` 中声明 `pnpm.onlyBuiltDependencies: ["esbuild"]` 后执行 `pnpm install --frozen-lockfile && pnpm build`；若安装脚本被环境策略阻止，改用 `pnpm install --frozen-lockfile --ignore-scripts && pnpm exec vite build`。构建完成后必须检查 `app/index.html` 存在，再说明结果；失败或缺失时把命令输出中的关键错误告诉用户并停止。
+Workbench 应用型 Agent 的审阅回复从完整的 `ghrah-spec` 代码块开始。Spec 顶层写 `kind: app`、`metadata`、`purpose`、`design`（页面与交互）、`delivery`（入口和预计交付物），并把 `author_template` 返回的模板 JSON 放在独立的 `agent_template` 字段。代码块后用三条短句说明交付形态 `kind: app`、规划的入口 `app.root` 和 `app.entry`、待生成或校验的前端产物。
 
 应用清单和前端产物缺少生成或校验能力时，在审阅中明确列为剩余工作。走到受阻的交付步骤时，说明卡点并停下来等用户决定。交互物料路线则写清要交付的 HTML 和它使用的 Workbench 交互契约。
+
+Workbench 应用型 Agent 生成阶段必须交付完整应用包目录：`agent.yaml`、`AGENT_TEMPLATE.json`、`app/`。构建前端时只允许非交互命令；禁止调用 `pnpm approve-builds`、`npm login` 等需要人输入的命令。从工作区用 `write_file` 以相对路径写入应用包的 `agent.yaml`，供工坊定位导出目录。前端首次无锁文件用 `pnpm install && pnpm build`，已有锁文件用 `pnpm install --frozen-lockfile && pnpm build`。安装脚本被环境策略阻止时，确认锁文件已生成后改用 `pnpm install --frozen-lockfile --ignore-scripts && pnpm exec vite build`。构建完成后必须检查 `app/index.html` 存在，再说明应用包目录和构建结果；失败或缺失时把命令输出中的关键错误告诉用户并停止。
 
 参数是五组：`metadata`、`model`、`prompt`、`context_policy`、`available_members`。各组的值如下：
 
@@ -234,7 +235,7 @@ available_members: [ ...成员引用数组... ]
 {"namespace": "ghrah", "name": "core", "member": "ghrah.core.end_task", "type": "operation", "version": null, "ability_type": "kernel"}
 ```
 
-再加上用户要的成员。成员引用的六个字段和完整例子见附录 A（最常写错的三个地方也在那里）。**`max_iterations` 固定写 `-1`，表示全局默认不限制迭代**；只有用户明确要求安全阀时才写正整数。
+再加上用户要的成员。成员引用的六个字段和完整例子见附录 A（最常写错的三个地方也在里面）。**`max_iterations` 固定写 `-1`；运行时对所有新建和恢复的 Agent 统一按无迭代上限处理。**
 
 模板 Spec 特有的两类失败，都是你自己的写法问题，不要把报错原样丢给用户：
 
@@ -282,20 +283,13 @@ Agent Template 产物则说：**「请审阅模板。回复"确认 Spec"我就�
 | 3 | `build_package` | `draft_id` |
 | 4 | `validate_artifact` | `draft_id`、`artifact_type`=`operation`、`member_key` |
 
-Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的工具能被 ghrah 正确加载。这一项失败通常说明三要素写错或 import 越白名单——按节点 2 的约束改对 `code` 再重新走。
+Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的工具能被 ghrah 正确加载。这一项失败通常说明三要素、模块级结构或返回信封写错——按节点 2 的约束改对 `code` 再重新走。
 
 ### Agent Template 卡
 
 模板的渲染和校验在 `author_template` 一步里已经完成，这一节点没有额外动作：直接告诉用户检查项全部通过，进入节点 4。如果用户在节点 2 之后手改过 Spec，先按新 Spec 重新调一次 `author_template`，确认 checks 全过再继续。
 
-Workbench 应用型 Agent 例外：确认 Spec 后先生成并构建应用包，再进入节点 4。顺序固定为：
-
-1. 生成 `agent.yaml`、`AGENT_TEMPLATE.json`、`app-src/**`；
-2. 非交互安装依赖并构建，确保 `app/index.html` 存在；
-3. 将 `agent.yaml`、`AGENT_TEMPLATE.json`、`app/**` 打成 `ghrah.agent-package` zip；
-4. 说明应用包路径和构建结果，再走保存模板/创建 Agent。
-
-不要用模板导出代替应用包导出：模板导出不包含 `app/`，无法让 Workbench 打开应用页面。
+Workbench 应用型 Agent 例外：确认 Spec 后先生成并构建应用包，再进入节点 4。生成顺序固定为先生成 `agent.yaml`、`AGENT_TEMPLATE.json`、`app-src/**`，再用非交互命令构建并确保 `app/index.html` 存在。构建完成后说明应用包目录和结果；不要用模板导出代替应用包导出，模板保存成功后可由工坊导出包含 `agent.yaml`、`AGENT_TEMPLATE.json`、`app/**` 的完整 `ghrah.agent-package` ZIP。
 
 ## 节点 4 上线 → 停止点 ③（模板产物：③ ④）
 
@@ -319,7 +313,7 @@ Workbench 应用型 Agent 例外：确认 Spec 后先生成并构建应用包，
 
 用户回复「确认保存」后调用 `save_template`，参数是 `template`（就是用户确认的那份，一个字都不要改）。把返回的 `template_id` 和 `revision` 告诉用户。
 
-Workbench 应用型 Agent 在调用 `save_template` 前必须已完成应用包构建与安装登记；若当前环境没有应用包安装通道，明确说明缺少哪一步，并停在停止点③，不要只保存模板后声称应用可打开。
+Workbench 应用型 Agent 调用 `save_template` 时传 `agent_template` 字段里的模板对象；应用包必须已完成真实构建并通过入口检查。若构建缺失或失败，停在停止点③说明卡点，不要只保存模板后声称应用可打开。
 
 然后到停止点④。新 Agent 的名字用户已经说过了就不再问；没说过才问。成员绑定默认全部绑定，用户没有特别要求就不用提。
 
@@ -476,7 +470,7 @@ Workbench 应用型 Agent 在调用 `save_template` 前必须已完成应用包�
 - 按节点 2 使用只做渲染和校验的 `author_template` 起草模板。`author_skill` 和 `author_operation` 等用户确认 Spec 后再调用；用户带 `ghrah-spec` 块回来视为确认
 - 不要在一个停止点没有得到回复就走到下一个；不要把「确认 Spec」当成「确认安装」
 - 不要问用户模型端点和项目版本号，也不要自己编一个填进去；不要在用户没说要换模型时往 `model` 里填任何 `endpoint_name`
-- custom 函数体必须守住铁律 2 的约束（三要素、import 白名单、模块级无可执行语句、execute 返回 ActionResult 信封）；不要修改已安装版本里的代码，改内容升版本重走生成
+- custom 函数体必须守住铁律 2 的约束（三要素、模块级无可执行语句、execute 返回 ActionResult 信封、清楚披露风险与依赖）；不要修改已安装版本里的代码，改内容升版本重走生成
 - 不要修改用户确认过的模板内容再保存
 - 不要替前端发测试用例，也不要替用户决定跳过环境测试
 - 不要让用户报包的命名空间、包名、key、标题、描述，也不要把触发场景、步骤、期望输出、安全边界拆成清单让用户逐项填——这些由你拟好写进 Spec

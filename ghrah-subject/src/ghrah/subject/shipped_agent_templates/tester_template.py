@@ -10,7 +10,7 @@
 
 与构造模板的差异：
 
-- 成员只有 5 个 kernel 成员（对话/收尾/工具执行/技能加载/工具发现），
+- 显式列出 Core 全部成员和文件、命令工具，
   无 external 成员、无版本耦合；
 - ``context_policy`` 显式关闭迭代与通信超时限制（用户 2026-12-17 决定：
   测试 Agent 不写死 ``max_iterations``/``communication_timeout``——
@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from importlib import resources
 from typing import Any
+
+from ghrah.subject.shipped_agent_templates.workshop_members import workshop_kernel_members
 
 __all__ = [
     "TESTER_MEMBERS",
@@ -41,7 +43,7 @@ TESTER_TEMPLATE_NAMESPACE = "ghrah"
 TESTER_TEMPLATE_NAME = "ability_tester"
 TESTER_TEMPLATE_IDENTITY = f"{TESTER_TEMPLATE_NAMESPACE}.{TESTER_TEMPLATE_NAME}"
 TESTER_TEMPLATE_TITLE = "Ability Tester"
-TESTER_TEMPLATE_DESCRIPTION = "能力工坊环境测试的标准模板（干净、无预挂成员，被测成员按任务挂载）"
+TESTER_TEMPLATE_DESCRIPTION = "能力工坊环境测试的标准模板（无预挂业务成员，被测成员按任务挂载）"
 
 _TESTER_PROMPT_TEXT: str | None = None
 
@@ -60,57 +62,8 @@ def _load_prompt() -> str:
     return _TESTER_PROMPT_TEXT
 
 
-#: 测试 Agent 的 kernel 成员：对话与收尾是循环必备；execute_tool 执行被挂载的
-#: Operation 工具；load_skill 读取被挂载的 Skill；search_tools 是内置发现入口
-#: （装配层固定其轴为「不可见但绑定」）。shell/fs 是环境测试的宿主工程工具。
-_TESTER_KERNEL_MEMBER_NAMES: tuple[str, ...] = (
-    "conversation",
-    "end_task",
-    "execute_tool",
-    "load_skill",
-    "search_tools",
-)
-_TESTER_KERNEL_OPERATION_PACKAGES: tuple[tuple[str, str], ...] = (
-    ("shell", "ghrah.shell.execute_command"),
-    ("fs", "ghrah.fs.delete_file"),
-    ("fs", "ghrah.fs.edit_file"),
-    ("fs", "ghrah.fs.list_directory"),
-    ("fs", "ghrah.fs.move_file"),
-    ("fs", "ghrah.fs.read_file"),
-    ("fs", "ghrah.fs.search_files"),
-    ("fs", "ghrah.fs.write_file"),
-)
-
-
-def _member_entries() -> list[dict[str, Any]]:
-    members: list[dict[str, Any]] = [
-        {
-            "namespace": "ghrah",
-            "name": "core",
-            "member": f"ghrah.core.{key}",
-            "type": "operation",
-            "version": None,
-            "ability_type": "kernel",
-        }
-        for key in _TESTER_KERNEL_MEMBER_NAMES
-    ]
-    members.extend(
-        {
-            "namespace": "ghrah",
-            "name": name,
-            "member": full_name,
-            "type": "operation",
-            "version": None,
-            "ability_type": "kernel",
-        }
-        for name, full_name in _TESTER_KERNEL_OPERATION_PACKAGES
-    )
-    return members
-
-
-#: 模板 ``available_members`` 出厂值：5 个控制/发现 kernel 成员 + 8 个
-#: shell/fs 内核工具，无 external。
-TESTER_MEMBERS: list[dict[str, Any]] = _member_entries()
+#: 只申请共享内核成员，被测业务能力由工坊按任务挂载。
+TESTER_MEMBERS: list[dict[str, Any]] = workshop_kernel_members()
 
 
 def tester_template_create_payload() -> dict[str, Any]:

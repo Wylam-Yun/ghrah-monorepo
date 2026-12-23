@@ -1,6 +1,6 @@
 # 能力包开发指南
 
-> **已被取代（2026-11-04）**：作者面规范改由内置 Ability 包 `ghrah.ability-builder`（`ghrah.ability-builder@0.1.1`，源在 `ghrah-core/src/ghrah/ability/builtin/ability-builder/`）的 `skills/ability-package-development-guide/SKILL.md` 承载；本文保留作历史参考，不再更新。文中“`skills/SKILL.md` 单 skill”等写法属于旧版，已被 v1 两段式取代。
+> 本文仅供历史参考。旧版 `ghrah.ability-builder` 指南已移至 [测试样例](../ghrah-core/tests/fixtures/builtin/ability-builder/skills/ability-package-development-guide/SKILL.md)。能力工坊的制造流程见 [构造 Agent 系统提示词](../ghrah-subject/src/ghrah/subject/shipped_agent_templates/builder_prompt.md)。
 
 | 项 | 内容 |
 | --- | --- |
@@ -9,7 +9,7 @@
 | 校准基线 | `ghrah-monorepo` @ `f8ff157`（2026-10-28），`ghrah-core` 0.2.0a0 |
 | 读者 | 要新增一个工具（能力）、要改现有能力行为、要给能力加权限或审批的开发者 |
 | 取代 | `package技术文档.md`、`package增量开发指引.md`（归档至 `docs/archive/`） |
-| 被取代 | `ghrah.ability-builder` 包（`ghrah.ability-builder@0.1.1`，内置包 `builtin/ability-builder/`）的 `skills/ability-package-development-guide/SKILL.md`；作者面规范以该包正文为准 |
+| 现行规范 | 成员定义、包布局和运行时数据分别见下方三份文档 |
 | 相关文档 | `ghrah-11-member-spec.md`（成员定义）、`ghrah-12-ability-package-layout.md`（包结构）、`ghrah-13-ability-data-store.md`（运行期数据底座） |
 
 ## 0. 现状速查（2026-11-23，先看这一节）
@@ -27,7 +27,7 @@
 5. 运行：Agent 启动时由 Core 捕获并提交版本/内容，之后只读关系库
 ```
 
-现行规范以这三份为准：`ghrah-11`（成员与命名/两轴）、`ghrah-12`（包目录/`ability.yaml`/lock/构建安装职责）、`ghrah-13`（SQLite 权威与启动提交）。作者面教程以内置技能 `ghrah.ability-builder@0.1.1` 的 `SKILL.md` 为准。
+现行规范以这三份为准：`ghrah-11`（成员与命名/两轴）、`ghrah-12`（包目录/`ability.yaml`/lock/构建安装职责）、`ghrah-13`（SQLite 权威与启动提交）。
 
 **下方 §2「五分钟最小可行包」、§4「`ability.yaml` 字段表」、§5「实现脚本模板」是旧格式样例，仅作历史参考，不要复制。**
 

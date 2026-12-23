@@ -14,6 +14,15 @@ export function agentBundleExportPath(templateId: string): string {
   return `/api/v1/ability-creator/export/agent-bundle/${encodeURIComponent(templateId)}`;
 }
 
+export function agentAppBundleExportPath(
+  projectId: string,
+  templateId: string,
+  packageRoot: string,
+): string {
+  const query = new URLSearchParams({ package_root: packageRoot });
+  return `/api/v1/ability-creator/projects/${encodeURIComponent(projectId)}/export/agent-app/${encodeURIComponent(templateId)}?${query.toString()}`;
+}
+
 export async function downloadAuthenticatedFile(path: string, filename: string): Promise<void> {
   const connection = useConnectionStore();
   const base = connection.httpBaseUrl.endsWith("/")

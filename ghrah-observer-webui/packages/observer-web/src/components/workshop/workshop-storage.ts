@@ -155,7 +155,9 @@ function isNode(value: unknown): value is WorkshopNodeKey {
 }
 
 function isKind(value: unknown): value is WorkshopArtifactKind {
-  return value === "skill" || value === "operation" || value === "agent_template";
+  return (
+    value === "skill" || value === "operation" || value === "agent_template" || value === "app"
+  );
 }
 
 function parseTask(value: unknown, projectId: string): WorkshopTaskRecord | null {

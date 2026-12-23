@@ -156,9 +156,9 @@ ability/                        能力域根：来源装配与共享契约
 | `paths.py` / `digest.py` / `schema.py` | 可移植路径校验、整树摘要、schema 元字段剥离 | `check_relative_path`、`tree_digest`、`strip_schema_metadata` | 现行 |
 | `sources/mcp.py` | MCP 源探测与快照安装/刷新 | `install_mcp`、`refresh_mcp` | 现行 |
 
-### 3.7 `builtin/` — 6 个内核件
+### 3.7 `builtin/` — 4 个内核件
 
-目录形态固定：`builtin/<包>/{ability.yaml,operations/,skills/}`。共 **26 个 operation + 1 个 skill**。
+目录形态固定：`builtin/<包>/{ability.yaml,operations/,skills/}`。共 **25 个 operation**。
 
 | 包 | operation | 成员要点 | 状态 |
 | --- | --- | --- | --- |
@@ -166,9 +166,8 @@ ability/                        能力域根：来源装配与共享契约
 | `core` | 10 | `conversation`、`end_task`、`session_info`、`load_skill`、`recall_context`、`search_tools`、`describe_tool`、`execute_tool`、`bind_member`、`unbind_member` | 现行 |
 | `cluster` | 7 | `spawn_agent`、`terminate_agent`、`query_agents`、`query_manifests`、`send`、`send_message`、`broadcast_message` | 现行 |
 | `shell` | 1 | `execute_command` | 现行 |
-| `ability-builder` | 0 | 1 个技能：`ability-package-development-guide`（能力包开发指南） | 现行 |
 
-`core` 包的 5 个元工具是**固定通道**：工具面收窄后，模型仍能发现、描述、执行、绑定/解绑成员（见 §8.3）。`ability-builder` 只有技能成员，是"纯技能包"的样板。
+`core` 包的 5 个元工具是**固定通道**：工具面收窄后，模型仍能发现、描述、执行、绑定/解绑成员（见 §8.3）。旧开发指南仅作为测试样例保存在 `ghrah-core/tests/fixtures/builtin/ability-builder/`。
 
 ### 3.8 横切层
 

@@ -18,9 +18,9 @@ import zipfile
 from pathlib import Path
 
 import yaml
-from ghrah.subject.ability_creator.service import CreatorService
-
 from test_package_import_endpoint import make_client, package_zip
+
+from ghrah.subject.ability_creator.service import CreatorService
 
 
 def _tree(root: Path) -> dict[str, bytes]:

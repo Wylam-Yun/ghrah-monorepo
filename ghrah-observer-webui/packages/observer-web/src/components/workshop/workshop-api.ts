@@ -131,7 +131,11 @@ export async function registerTestTarget(
 }
 
 // 路径构造已上移到 src/utils/download.ts（能力配置页共用）；re-export 保持本模块形状。
-export { agentBundleExportPath, packageExportPath } from "@/utils/download";
+export {
+  agentAppBundleExportPath,
+  agentBundleExportPath,
+  packageExportPath,
+} from "@/utils/download";
 
 export async function downloadWorkshopExport(path: string, filename: string): Promise<void> {
   // 实现已上移到 src/utils/download.ts（能力配置页导出按钮共用同一通道）。

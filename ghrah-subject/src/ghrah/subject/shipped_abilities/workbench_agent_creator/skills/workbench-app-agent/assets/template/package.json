@@ -9,7 +9,7 @@
     "package:agent": "rm -rf app && cp -R dist app && zip -r tool-app-1.0.0.zip agent.yaml agent_template.json app"
   },
   "dependencies": {
-    "@ghrah/workbench-app-sdk": "file:../../../../sdk/workbench-app",
+    "@ghrah/workbench-app-sdk": "file:./vendor/workbench-app-sdk",
     "vue": "^3.5.0"
   },
   "devDependencies": {

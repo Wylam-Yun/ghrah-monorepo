@@ -195,6 +195,8 @@ _CORE_ARGUMENTS: dict[str, Any] = {
     "search_tools": _core_no_arguments,
     "describe_tool": lambda args: _required_str(args, "name"),
     "execute_tool": lambda args: _required_str(args, "name"),
+    "bind_member": lambda args: _required_str(args, "name"),
+    "unbind_member": lambda args: _required_str(args, "name"),
     "load_skill": _core_load_skill,
     "recall_context": _core_recall_context,
     "session_info": _core_no_arguments,

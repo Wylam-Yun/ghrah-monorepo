@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from ghrah.core.agents.assembly import resolve_members
+from ghrah.core.agents.assembly import prepare_member_requests, resolve_members
 from ghrah.manifest.ability import AbilityManifest, AbilityMetadata
 from ghrah.manifest.errors import ManifestNotFoundError
 from ghrah.manifest.types import ImplementationDef, PermissionFlags
@@ -54,6 +54,9 @@ class _Source:
             raise ManifestNotFoundError(full_name)
         return matched
 
+    def is_builtin_package(self, full_name: str) -> bool:
+        return full_name == "ghrah.core"
+
 
 def test_whole_container_expands_into_all_members() -> None:
     resolved = resolve_members(
@@ -78,6 +81,45 @@ def test_explicit_member_still_resolves() -> None:
         [{"member": "acme.demo.ping"}],
     )
     assert [item.ability_name for item in resolved] == ["acme.demo.ping"]
+
+
+def test_duplicate_member_requests_resolve_once() -> None:
+    """显式请求与整包展开重复时只装配一次，避免同名 Ability 注册冲突。"""
+    resolved = resolve_members(
+        _Source(),  # type: ignore[arg-type]
+        [
+            {"member": "ghrah.core.end_task"},
+            {"member": "ghrah.core", "whole_container": True},
+        ],
+    )
+    assert [item.ability_name for item in resolved] == ["ghrah.core.end_task"]
+
+
+def test_duplicate_member_requests_keep_expanded_wire_request_in_lockstep() -> None:
+    """重复项在中间时，wire 请求也按同名去重，不能只截断列表长度。"""
+    requests, resolved = prepare_member_requests(
+        _Source(),  # type: ignore[arg-type]
+        [
+            {"member": "ghrah.core", "whole_container": True},
+            {"member": "ghrah.core.end_task"},
+        ],
+    )
+    assert [item.ability_name for item in resolved] == ["ghrah.core.end_task"]
+    assert [request["member"] for request in requests] == ["ghrah.core.end_task"]
+
+
+def test_duplicate_member_requests_in_full_assembly_keep_expanded_wire_request() -> None:
+    """内置包走捕获装配路径：重复项在中间时 wire 与 resolved 必须逐项对齐。"""
+    requests, resolved = prepare_member_requests(
+        _Source(),  # type: ignore[arg-type]
+        [
+            {"member": "ghrah.core", "whole_container": True},
+            {"member": "ghrah.core.end_task"},
+        ],
+        restoring=True,
+    )
+    assert [item.ability_name for item in resolved] == ["ghrah.core.end_task"]
+    assert [request["member"] for request in requests] == ["ghrah.core.end_task"]
 
 
 def test_unknown_package_fails_with_a_stable_message() -> None:

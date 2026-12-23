@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -40,6 +41,7 @@ from ghrah.subject.ability_creator.generate import (
 from ghrah.subject.ability_creator.service import (
     CreatorError,
     CreatorService,
+    build_agent_app_bundle,
     build_agent_bundle,
 )
 from ghrah.subject.core_cluster.registry import (
@@ -310,8 +312,8 @@ def test_operation_is_rendered_from_a_fixed_recipe_only() -> None:
 #
 # 背景（2026-12-14，用户）：固定配方把 Operation 的能力上限钉死在开发者预写的模板上，
 # 真机第一撞墙（「打开 Google 网址」）即暴露。放开函数体，护栏换位：AST 静态检查
-# （语法/import 白名单/三要素/模块级无可执行语句）+ 审阅页完整展示 + HITL 安装闸门；
-# 执行隔离沙箱另立项。
+# （语法/三要素/模块级无可执行语句）+ 风险标签披露 + 审阅页完整展示 + HITL 安装闸门；
+# import 白名单已移除，执行隔离沙箱不属于这一层。
 
 
 _CUSTOM_CODE = """
@@ -361,7 +363,7 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
     """custom 路径：合法函数体渲染成模块，AST 检查全过。
 
     覆盖真机「打开 Google 网址」撞墙的三个缺口：``from urllib.parse import``
-    （带子模块的白名单条目）、模块级普通同步 ``def`` 辅助函数、
+    的网络风险披露、模块级普通同步 ``def`` 辅助函数、
     ``execute`` 返回 ``ActionResult`` 信封（返回 ``Output`` 模型是运行期
     必挂：core 信封检查报 ``Operation must return ActionResult``）。
     """
@@ -373,30 +375,51 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
     assert '''"custom"''' in source
     # 三要素保留在渲染产物里。
     assert "class Input" in source and "class Output" in source
-    # 辅助函数与白名单子模块 import 原样保留。
+    # 辅助函数与网络子模块 import 原样保留。
     assert "from urllib.parse import urlencode" in source
     assert "def _encode_query" in source
+    # 网络相关 import 是非阻断披露，写入生成模块的 EFFECTS。
+    assert 'EFFECTS: list[str] = ["net:request"]' in source
     # 信封返回保留。
     assert "ActionResult(ActionOutcome.SUCCESS" in source
+
+
+@pytest.mark.parametrize(
+    ("label", "code", "expected_effects"),
+    [
+        ("文件系统 import", "import os\nimport pathlib", ["filesystem:read"]),
+        ("命令执行 import", "import subprocess", ["shell:execute"]),
+        ("网络 import", "import urllib", ["net:request"]),
+        (
+            "网络三方库 import",
+            "import requests",
+            ["net:request"],
+        ),
+        (
+            "动态 import",
+            "import importlib",
+            ["dynamic:exec"],
+        ),
+    ],
+)
+def test_custom_operation_allows_and_discloses_risk_imports(
+    label: str, code: str, expected_effects: list[str]
+) -> None:
+    """custom Operation 可用标准库/三方包，并在 EFFECTS 中披露风险能力。"""
+    full_code = code + _CUSTOM_CODE.replace("from urllib.parse import urlencode\n\n", "")
+    spec = {**OPERATION_SPEC, "recipe": "custom", "code": full_code}
+    source = render_operation_module(spec)
+    rendered_effects = json.loads(
+        re.search(r"^EFFECTS: list\[str\] = (.+)$", source, re.MULTILINE).group(1)
+    )
+    assert rendered_effects == expected_effects, label
 
 
 @pytest.mark.parametrize(
     ("label", "code"),
     [
         ("语法错误", "def ("),
-        ("import 白名单外", "import os"),
-        ("import 白名单外 from", "from subprocess import run"),
         ("相对 import", "from . import x"),
-        (
-            # 同根但不在白名单的子模块：精确匹配修好后必须仍被拒。
-            "import 白名单外子模块",
-            "from urllib.robotparser import RobotFileParser",
-        ),
-        (
-            # 只 import 根模块（urllib 裸名不在白名单）同样要拒。
-            "import 白名单外根名",
-            "import urllib",
-        ),
         ("缺 Input", _CUSTOM_CODE.replace("class Input(BaseModel):", "class InputX(BaseModel):")),
         (
             "缺 Output",
@@ -439,7 +462,7 @@ def test_custom_operation_renders_and_passes_static_checks() -> None:
     ],
 )
 def test_custom_operation_static_checks_reject_bad_code(label: str, code: str) -> None:
-    """AST 静态检查的负向用例：语法、import、三要素、模块级语句、返回信封。"""
+    """AST 静态检查的负向用例：语法、相对 import、三要素、模块级语句、返回信封。"""
     spec = {**OPERATION_SPEC, "recipe": "custom", "code": code}
     with pytest.raises(ArtifactError) as caught:
         render_operation_module(spec)
@@ -1829,6 +1852,122 @@ async def test_package_archive_rejects_path_shaped_inputs(tmp_path: Path) -> Non
         service.build_package_archive("..", "x", "0.1.0")
     with pytest.raises(CreatorError):
         service.build_package_archive("demo", "x", "not-semver")
+
+
+async def test_app_export_resolves_default_workspace_mount(unit, tmp_path: Path) -> None:
+    """项目只携带挂载 ID，导出应从登记表解析默认工作区。"""
+    from unittest.mock import AsyncMock, Mock
+
+    creator, _, _ = unit
+    mounts = [{"workspace_id": "other"}, {"workspace_id": "main", "default_for_agents": True}]
+    creator._projects = SimpleNamespace(
+        handle_command=AsyncMock(return_value={"data": {"project": {"workspaces": mounts}}})
+    )
+    record = SimpleNamespace(locator=tmp_path.as_uri(), deleted_at=None)
+    creator._workspaces = SimpleNamespace(get_record=Mock(return_value=record))
+    assert await creator._project_workspace_root("project") == tmp_path.resolve()
+    creator._workspaces.get_record.assert_called_once_with("main")
+
+
+def test_agent_app_bundle_includes_real_build_files(tmp_path: Path) -> None:
+    """应用导出必须携带真实入口资源，并保持 Workbench ``kind: app`` 契约。"""
+    import io as _io
+    import zipfile as _zipfile
+
+    package_root = tmp_path / "coffee-coach-app"
+    (package_root / "app" / "assets").mkdir(parents=True)
+    manifest = {
+        "format": "ghrah.agent-package",
+        "schema_version": "1",
+        "kind": "app",
+        "identity": {"namespace": "old", "name": "old_name", "version": "0.0.1"},
+        "title": "Coffee Coach",
+        "description": "咖啡记录应用",
+        "app": {"root": "app", "entry": "index.html"},
+        "members": [
+            {
+                "type": "agent-template",
+                "member": "old.old_name",
+                "data": {"path": "AGENT_TEMPLATE.json"},
+            }
+        ],
+        "dependencies": [],
+    }
+    (package_root / "agent.yaml").write_text(
+        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    (package_root / "AGENT_TEMPLATE.json").write_text("{}", encoding="utf-8")
+    (package_root / "app" / "index.html").write_text(
+        '<!doctype html><script type="module" src="assets/app.js"></script>',
+        encoding="utf-8",
+    )
+    (package_root / "app" / "assets" / "app.js").write_text(
+        'console.log("coffee")', encoding="utf-8"
+    )
+    (package_root / "app-src").mkdir()
+    (package_root / "app-src" / "App.vue").write_text("<template />", encoding="utf-8")
+    document = {
+        "metadata": {
+            "namespace": "demo",
+            "name": "coffee_coach",
+            "title": "Coffee Coach",
+            "description": "咖啡记录应用",
+        },
+        "model": {"endpoint_name": "glm-5.4", "model_overrides": None},
+        "prompt": {"system_prompt": "你管理咖啡记录。"},
+        "context_policy": {"max_iterations": 30},
+        "available_members": CONTROL_MEMBERS,
+        "permission_request": {},
+        "path_request": [],
+    }
+    blob = build_agent_app_bundle(document, 2, package_root)
+    with _zipfile.ZipFile(_io.BytesIO(blob)) as archive:
+        names = sorted(archive.namelist())
+        assert names == [
+            "AGENT_TEMPLATE.json",
+            "agent.yaml",
+            "app/assets/app.js",
+            "app/index.html",
+        ]
+        exported_manifest = yaml.safe_load(archive.read("agent.yaml").decode("utf-8"))
+        assert exported_manifest["kind"] == "app"
+        assert exported_manifest["identity"] == {
+            "namespace": "demo",
+            "name": "coffee_coach",
+            "version": "0.1.1",
+        }
+        assert exported_manifest["app"] == {"root": "app", "entry": "index.html"}
+        assert exported_manifest["members"][0]["member"] == "demo.coffee_coach"
+        body = yaml.safe_load(archive.read("AGENT_TEMPLATE.json").decode("utf-8"))
+        assert body["prompt"]["system_prompt"] == "你管理咖啡记录。"
+
+
+def test_agent_app_bundle_rejects_missing_entry(tmp_path: Path) -> None:
+    package_root = tmp_path / "app-agent"
+    (package_root / "app").mkdir(parents=True)
+    manifest = {
+        "format": "ghrah.agent-package",
+        "schema_version": "1",
+        "kind": "app",
+        "identity": {"namespace": "demo", "name": "coffee_coach", "version": "0.1.0"},
+        "app": {"root": "app", "entry": "index.html"},
+        "members": [
+            {
+                "type": "agent-template",
+                "member": "demo.coffee_coach",
+                "data": {"path": "missing.json"},
+            }
+        ],
+        "dependencies": [],
+    }
+    (package_root / "agent.yaml").write_text(
+        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(CreatorError) as caught:
+        build_agent_app_bundle(
+            {"metadata": {"namespace": "demo", "name": "coffee_coach"}}, 1, package_root
+        )
+    assert caught.value.code == "app_entry_missing"
 
 
 def test_agent_bundle_matches_the_workbench_format() -> None:

@@ -122,7 +122,7 @@ def test_external_source_package_identity_follows_operation_code(tmp_path: Path)
 
 
 def test_content_only_package_uses_content_identity() -> None:
-    root = _package_root("ability-builder")
+    root = Path(__file__).parents[1] / "fixtures" / "builtin" / "ability-builder"
     version = capture_ability_version(
         (root / "ability.yaml").read_text(encoding="utf-8"), root=root
     )

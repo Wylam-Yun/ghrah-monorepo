@@ -953,7 +953,7 @@ Agent 的**自动拉起不在 Core**：Core 只负责「被要求时拉起/停�
 
 ### 8.2 内置包与预装包
 
-`ghrah-core/src/ghrah/ability/builtin/` 有 6 个包、27 个成员：
+`ghrah-core/src/ghrah/ability/builtin/` 有 4 个包、25 个成员：
 
 | 包 | 成员数 | 内容 |
 | --- | --- | --- |
@@ -961,9 +961,8 @@ Agent 的**自动拉起不在 Core**：Core 只负责「被要求时拉起/停�
 | `ghrah.cluster` | 7 | `spawn_agent`、`terminate_agent`、`send`、`send_message`、`broadcast_message`、`query_agents`、`query_manifests` |
 | `ghrah.fs` | 7 | 读、写、编辑、移动、删除、列目录、搜文件 |
 | `ghrah.shell` | 1 | `execute_command` |
-| `ghrah.ability-builder` | 1 | 纯技能包：`ability-package-development-guide`（skill） |
 
-合计 **25 个 operation + 1 个 skill**。另有发行版预装包 `ghrah.project_agent_manage`（`ghrah-subject/src/ghrah/subject/shipped_abilities/`，4 个 operation：add / get / list / remove project agent），由 `ShippedAbilityUnit` 在启动时补齐，属 external 能力件。
+发行版在 `ghrah-subject/src/ghrah/subject/shipped_abilities/` 提供三个预装包。`ghrah.project_agent_manage` 提供 4 个项目管理操作，`ghrah.ability_creator` 提供 15 个构造操作，`ghrah.workbench_agent_creator` 提供 2 份 Workbench 手册。
 
 ### 8.3 扫描、漂移与启动提交
 

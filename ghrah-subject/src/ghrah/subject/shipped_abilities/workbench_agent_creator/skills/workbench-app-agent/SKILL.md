@@ -104,11 +104,16 @@ dependencies:
 
 ## 4. SDK
 
-安装：
+模板已内置本地 SDK：
 
-```sh
-pnpm add @ghrah/workbench-app-sdk
+```text
+vendor/workbench-app-sdk/
 ```
+
+`package.json` 中的依赖是 `file:./vendor/workbench-app-sdk`。复制模板后直接运行
+`pnpm install`；不要从公共 npm 安装 `@ghrah/workbench-app-sdk`。生成
+`pnpm-lock.yaml` 后，后续构建统一使用 `pnpm install --frozen-lockfile`。若安装
+脚本被环境策略阻止，改用 `pnpm install --frozen-lockfile --ignore-scripts`。
 
 入口：
 

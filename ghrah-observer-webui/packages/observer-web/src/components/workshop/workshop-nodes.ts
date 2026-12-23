@@ -12,7 +12,7 @@ export const WORKSHOP_NODE_KEYS = [
 ] as const;
 
 export type WorkshopNodeKey = (typeof WORKSHOP_NODE_KEYS)[number];
-export type WorkshopArtifactKind = "skill" | "operation" | "agent_template";
+export type WorkshopArtifactKind = "skill" | "operation" | "agent_template" | "app";
 
 export interface WorkshopNodeDefinition {
   key: WorkshopNodeKey;
@@ -39,7 +39,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
     order: 1,
     skillSection: "## \u8282\u70b9 1 \u9700\u6c42",
     tools: [],
-    branchTools: { skill: [], operation: [], agent_template: [] },
+    branchTools: { skill: [], operation: [], agent_template: [], app: [] },
     completion: "first-ghrah-spec-block",
   },
   {
@@ -47,7 +47,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
     order: 2,
     skillSection: "## \u8282\u70b9 2 Spec → \u505c\u6b62\u70b9 ②",
     tools: ["author_template"],
-    branchTools: { skill: [], operation: [], agent_template: ["author_template"] },
+    branchTools: { skill: [], operation: [], agent_template: ["author_template"], app: [] },
     completion: "user-confirms-spec",
   },
   {
@@ -66,6 +66,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
       skill: ["create_draft", "author_skill", "build_package", "validate_artifact"],
       operation: ["create_draft", "author_operation", "build_package", "validate_artifact"],
       agent_template: ["author_template"],
+      app: ["author_template", "build_package"],
     },
     completion: "validation-passed",
   },
@@ -79,6 +80,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
       skill: ["install_package"],
       operation: ["install_package"],
       agent_template: ["save_template", "instantiate_agent"],
+      app: ["save_template", "instantiate_agent"],
     },
     completion: "install-or-instantiate-succeeded",
   },
@@ -91,6 +93,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
       skill: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
       operation: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
       agent_template: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
+      app: ["read_trace", "room_inspect", "update_template", "recreate_agent"],
     },
     completion: "user-finishes-testing",
   },
@@ -99,7 +102,7 @@ export const WORKSHOP_NODES: WorkshopNodeDefinition[] = [
     order: 6,
     skillSection: "## \u8282\u70b9 6 \u4ea4\u4ed8",
     tools: [],
-    branchTools: { skill: [], operation: [], agent_template: [] },
+    branchTools: { skill: [], operation: [], agent_template: [], app: [] },
     completion: "user-finishes-delivery",
   },
 ];

@@ -9,7 +9,8 @@
       "branchTools": {
         "skill": [],
         "operation": [],
-        "agent_template": []
+        "agent_template": [],
+        "app": []
       },
       "completion": "first-ghrah-spec-block"
     },
@@ -17,15 +18,12 @@
       "key": "spec",
       "order": 2,
       "skillSection": "## 节点 2 Spec → 停止点 ②",
-      "tools": [
-        "author_template"
-      ],
+      "tools": ["author_template"],
       "branchTools": {
         "skill": [],
         "operation": [],
-        "agent_template": [
-          "author_template"
-        ]
+        "agent_template": ["author_template"],
+        "app": []
       },
       "completion": "user-confirms-spec"
     },
@@ -54,9 +52,8 @@
           "build_package",
           "validate_artifact"
         ],
-        "agent_template": [
-          "author_template"
-        ]
+        "agent_template": ["author_template"],
+        "app": ["author_template", "build_package"]
       },
       "completion": "validation-passed"
     },
@@ -64,22 +61,12 @@
       "key": "review",
       "order": 4,
       "skillSection": "## 节点 4 上线 → 停止点 ③（模板产物：③ ④）",
-      "tools": [
-        "install_package",
-        "save_template",
-        "instantiate_agent"
-      ],
+      "tools": ["install_package", "save_template", "instantiate_agent"],
       "branchTools": {
-        "skill": [
-          "install_package"
-        ],
-        "operation": [
-          "install_package"
-        ],
-        "agent_template": [
-          "save_template",
-          "instantiate_agent"
-        ]
+        "skill": ["install_package"],
+        "operation": ["install_package"],
+        "agent_template": ["save_template", "instantiate_agent"],
+        "app": ["save_template", "instantiate_agent"]
       },
       "completion": "install-or-instantiate-succeeded"
     },
@@ -111,6 +98,12 @@
           "room_inspect",
           "update_template",
           "recreate_agent"
+        ],
+        "app": [
+          "read_trace",
+          "room_inspect",
+          "update_template",
+          "recreate_agent"
         ]
       },
       "completion": "user-finishes-testing"
@@ -123,7 +116,8 @@
       "branchTools": {
         "skill": [],
         "operation": [],
-        "agent_template": []
+        "agent_template": [],
+        "app": []
       },
       "completion": "user-finishes-delivery"
     }
@@ -132,9 +126,7 @@
     {
       "id": "requirements-missing",
       "marker": "①",
-      "phrases": [
-        "请回答上面的问题，我再起草 Spec。"
-      ]
+      "phrases": ["请回答上面的问题，我再起草 Spec。"]
     },
     {
       "id": "spec-review",

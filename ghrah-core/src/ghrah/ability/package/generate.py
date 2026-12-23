@@ -391,10 +391,14 @@ def _attach_resources(
                 continue
             rel_in_role = rel[len(role_prefix) :]
             key = derive_resource_key(rel_in_role)
+            key = key.lower()
             if tolerant:
                 key = _tolerant_key(key)
             if not key:
                 raise BuildError(f"skills/{name}/{role}: 资源键为空: {rel}")
+            if key in table:
+                key = derive_resource_key(rel_in_role)
+                key = key.lower()
             if key in table:
                 raise BuildError(f"skills/{name}/{role}: 资源键冲突 {key!r}")
             if role == "scripts" and not rel.endswith(".py"):

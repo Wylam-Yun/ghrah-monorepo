@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -49,6 +50,19 @@ async def test_observer_endpoint_composes_existing_server_components() -> None:
         assert ctx.get(OBSERVER_ENDPOINT.name) is unit
         assert ctx.get(OBSERVER_EVENT_BUS.name) is not unit.observer_event_bus
         assert any(getattr(route, "path", None) == "/observer" for route in unit.app.routes)
+
+
+async def test_replacing_observer_session_closes_previous_websocket() -> None:
+    manager = ConnectionManager()
+    previous = AsyncMock()
+    replacement = AsyncMock()
+    await manager.connect("previous", previous, client_id="observer")
+    await manager.connect("replacement", replacement, client_id="observer")
+
+    previous.close.assert_awaited_once()
+    assert manager.active_sessions == ["replacement"]
+    manager.disconnect("previous")
+    assert manager.get_connection("replacement") is replacement
 
 
 async def test_unified_events_forward_to_observer_event_bus() -> None:

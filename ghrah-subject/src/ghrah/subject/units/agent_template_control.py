@@ -118,7 +118,7 @@ async def _ensure_shipped_template(
             payload["model"] = {"endpoint_name": endpoint}
         else:
             logger.warning(
-                "%s: agentconf 无 LLM 端点，模板端点留空（建 Agent 前需先在「模型与 MCP」配置端点）",
+                "%s: agentconf 无 LLM 端点，模板端点留空（创建前需在「模型与 MCP」配置端点）",
                 label,
             )
         record = await service.create(payload)

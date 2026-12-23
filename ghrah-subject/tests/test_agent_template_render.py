@@ -167,6 +167,48 @@ def test_initial_bindings_mark_only_the_selected_members() -> None:
     assert axes["ghrah.fs.write_file"].visible is True
 
 
+def test_core_control_members_are_rendered_and_bound() -> None:
+    """控制成员必须进入装配输入；它们负责纯文本轮收尾，不能按旧口径丢弃。"""
+    rendered = render_assembly(
+        _template(
+            available_members=[
+                {
+                    "namespace": "ghrah",
+                    "name": "core",
+                    "member": "ghrah.core.conversation",
+                    "type": "operation",
+                    "version": None,
+                    "ability_type": "kernel",
+                },
+                {
+                    "namespace": "ghrah",
+                    "name": "core",
+                    "member": "ghrah.core.end_task",
+                    "type": "operation",
+                    "version": None,
+                    "ability_type": "kernel",
+                },
+            ]
+        ),
+        agent_name="ability-builder",
+        workspaces=_WORKSPACES,
+        granted=[
+            _granted(
+                package="ghrah.core",
+                alias="core",
+                instance_id="c" * 32,
+                operations=("conversation", "end_task"),
+            )
+        ],
+        initial_bindings=(),
+    )
+
+    members = {item.member: item for item in rendered.spec.members}
+    assert set(members) == {"ghrah.core.conversation", "ghrah.core.end_task"}
+    assert members["ghrah.core.conversation"].axes.available is True
+    assert members["ghrah.core.end_task"].axes.available is True
+
+
 def test_unknown_initial_binding_fails_closed() -> None:
     """初始绑定只能选这次真正装上的成员；写错名字要报错而不是静默忽略。"""
     with pytest.raises(RenderError) as error:
