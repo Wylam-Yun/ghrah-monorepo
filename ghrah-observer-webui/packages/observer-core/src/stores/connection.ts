@@ -9,11 +9,26 @@ import { deriveHttpBase } from "../http.js";
 
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
 
+function readWsQueryParam(): string {
+  const search = (globalThis as { window?: { location?: { search?: string } } }).window?.location
+    ?.search;
+  if (!search) return "";
+  const match = /[?&]ws=([^&]*)/u.exec(search);
+  if (!match?.[1]) return "";
+  try {
+    return decodeURIComponent(match[1]).trim();
+  } catch {
+    return "";
+  }
+}
+
 export const useConnectionStore = defineStore("ghrah-connection", () => {
   const state = ref<ConnectionState>("disconnected");
+  const injectedUrl = readWsQueryParam();
   const serverUrl = ref(
-    (import.meta.env?.VITE_GHRAH_SUBJECT_WS_URL as string | undefined) ??
-      (globalThis as { __GHRAH_SUBJECT_WS_URL__?: string }).__GHRAH_SUBJECT_WS_URL__ ??
+    injectedUrl ||
+      (import.meta.env?.VITE_GHRAH_SUBJECT_WS_URL as string | undefined) ||
+      (globalThis as { __GHRAH_SUBJECT_WS_URL__?: string }).__GHRAH_SUBJECT_WS_URL__ ||
       "ws://localhost:4112/ws",
   );
   const apiToken = ref<string | undefined>(

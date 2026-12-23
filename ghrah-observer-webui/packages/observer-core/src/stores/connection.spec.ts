@@ -32,6 +32,13 @@ describe("useConnectionStore", () => {
     expect(store.serverUrl).toBe("ws://127.0.0.1:4222/ws");
   });
 
+  it("uses the ws query parameter from the desktop shell", () => {
+    vi.stubGlobal("window", { location: { search: "?ws=ws%3A%2F%2F127.0.0.1%3A4223%2Fws" } });
+    const store = useConnectionStore();
+    expect(store.serverUrl).toBe("ws://127.0.0.1:4223/ws");
+    expect(store.httpBaseUrl).toBe("http://127.0.0.1:4223");
+  });
+
   it("env var wins over injected global", () => {
     vi.stubEnv("VITE_GHRAH_SUBJECT_WS_URL", "ws://env:4113/ws");
     vi.stubGlobal("__GHRAH_SUBJECT_WS_URL__", "ws://injected:4222/ws");
