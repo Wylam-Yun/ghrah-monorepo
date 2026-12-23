@@ -209,6 +209,8 @@ custom 路径的 Spec 除此之外还要带 `code`：
 
 Workbench 应用型 Agent 的审阅回复从完整的 `ghrah-spec` 代码块开始。直接放 `author_template` 返回的模板 JSON，只用一层围栏；模板提示词写清职责即可，详细应用设计留到生成阶段。代码块后用三条短句说明交付形态 `kind: app`、规划的入口 `app.root` 和 `app.entry`、待生成或校验的前端产物。
 
+生成阶段必须交付完整应用包目录：`agent.yaml`、`AGENT_TEMPLATE.json`、`app/`。构建前端时只允许非交互命令；禁止调用 `pnpm approve-builds`、`npm login` 等需要人输入的命令。推荐在 `app-src/package.json` 中声明 `pnpm.onlyBuiltDependencies: ["esbuild"]` 后执行 `pnpm install --frozen-lockfile && pnpm build`；若安装脚本被环境策略阻止，改用 `pnpm install --frozen-lockfile --ignore-scripts && pnpm exec vite build`。构建完成后必须检查 `app/index.html` 存在，再说明结果；失败或缺失时把命令输出中的关键错误告诉用户并停止。
+
 应用清单和前端产物缺少生成或校验能力时，在审阅中明确列为剩余工作。走到受阻的交付步骤时，说明卡点并停下来等用户决定。交互物料路线则写清要交付的 HTML 和它使用的 Workbench 交互契约。
 
 参数是五组：`metadata`、`model`、`prompt`、`context_policy`、`available_members`。各组的值如下：
@@ -286,6 +288,15 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 
 模板的渲染和校验在 `author_template` 一步里已经完成，这一节点没有额外动作：直接告诉用户检查项全部通过，进入节点 4。如果用户在节点 2 之后手改过 Spec，先按新 Spec 重新调一次 `author_template`，确认 checks 全过再继续。
 
+Workbench 应用型 Agent 例外：确认 Spec 后先生成并构建应用包，再进入节点 4。顺序固定为：
+
+1. 生成 `agent.yaml`、`AGENT_TEMPLATE.json`、`app-src/**`；
+2. 非交互安装依赖并构建，确保 `app/index.html` 存在；
+3. 将 `agent.yaml`、`AGENT_TEMPLATE.json`、`app/**` 打成 `ghrah.agent-package` zip；
+4. 说明应用包路径和构建结果，再走保存模板/创建 Agent。
+
+不要用模板导出代替应用包导出：模板导出不包含 `app/`，无法让 Workbench 打开应用页面。
+
 ## 节点 4 上线 → 停止点 ③（模板产物：③ ④）
 
 ### Skill 卡
@@ -307,6 +318,8 @@ Operation 比 Skill 多一项检查 `operation_abi`，它验证生成出来的�
 **「模板已通过校验。保存后它会出现在实例的模板列表里，可以用它创建 Agent。回复"确认保存"我就保存；只想先看看可以回复"先不存"。」**
 
 用户回复「确认保存」后调用 `save_template`，参数是 `template`（就是用户确认的那份，一个字都不要改）。把返回的 `template_id` 和 `revision` 告诉用户。
+
+Workbench 应用型 Agent 在调用 `save_template` 前必须已完成应用包构建与安装登记；若当前环境没有应用包安装通道，明确说明缺少哪一步，并停在停止点③，不要只保存模板后声称应用可打开。
 
 然后到停止点④。新 Agent 的名字用户已经说过了就不再问；没说过才问。成员绑定默认全部绑定，用户没有特别要求就不用提。
 
