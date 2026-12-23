@@ -65,6 +65,7 @@ __all__ = [
     "AgentTemplateControlUnit",
     "build_agent_template_control_router",
     "ensure_builder_template",
+    "ensure_general_template",
     "ensure_tester_template",
 ]
 
@@ -179,6 +180,26 @@ async def ensure_tester_template(service: AgentTemplateService) -> None:
         namespace=TESTER_TEMPLATE_NAMESPACE,
         name=TESTER_TEMPLATE_NAME,
         create_payload=tester_template_create_payload,
+    )
+
+
+async def ensure_general_template(service: AgentTemplateService) -> None:
+    """启动期种入通用助手模板（``ghrah.general_assistant``）的出厂拷贝。
+
+    出厂数据在 ``shipped_agent_templates/general_template.py``；幂等语义见
+    :func:`_ensure_shipped_template`。
+    """
+    from ghrah.subject.shipped_agent_templates.general_template import (
+        GENERAL_TEMPLATE_NAME,
+        GENERAL_TEMPLATE_NAMESPACE,
+        general_template_create_payload,
+    )
+
+    await _ensure_shipped_template(
+        service,
+        namespace=GENERAL_TEMPLATE_NAMESPACE,
+        name=GENERAL_TEMPLATE_NAME,
+        create_payload=general_template_create_payload,
     )
 
 
@@ -508,6 +529,7 @@ class AgentTemplateControlUnit(SubjectUnit):
         self._service = service
         await ensure_builder_template(service)
         await ensure_tester_template(service)
+        await ensure_general_template(service)
         router = build_agent_template_control_router(
             config=self._config, service=service, catalog=catalog
         )
